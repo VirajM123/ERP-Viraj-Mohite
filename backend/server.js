@@ -17221,7 +17221,7 @@ app.get(
       }).select("Bills").lean() : [];
       const bills = excludeBillsInOtherLoads(candidateBills, activeLoads, editingLoad?._id);
       const codes = [...new Set(bills.flatMap((bill) => (bill.items || []).map((item) => String(item.productCode || item.ProdCode || item.code || "").trim())).filter(Boolean))];
-      const products = codes.length ? await Product.find({ distributorId, firmId, productCode: { $in: codes } }).select("productCode boxPack weight").lean() : [];
+      const products = codes.length ? await Product.find({ distributorId, firmId, productCode: { $in: codes } }).select("productCode boxPack basicUnit weight").lean() : [];
       const weightedBills = bills.map((bill) => ({ ...bill, loadWeight: calculateLoadWeight([bill], products) }));
 
       res.json({
@@ -20833,7 +20833,7 @@ app.get("/api/print-load", ensureConnection, securityRouter.authorizeRequest("SA
     }).filter(Boolean);
     const salesBills = billConditions.length ? await SalesHeader.find({ distributorId, firmId, isActive: true, $or: billConditions }).lean() : [];
     const codes = [...new Set(salesBills.flatMap((bill) => (bill.items || []).map((item) => String(item.productCode || item.ProdCode || item.code || "").trim())).filter(Boolean))];
-    const products = codes.length ? await Product.find({ distributorId, firmId, productCode: { $in: codes } }).select("productCode productName boxPack hsn shortCode weight").lean() : [];
+    const products = codes.length ? await Product.find({ distributorId, firmId, productCode: { $in: codes } }).select("productCode productName boxPack basicUnit hsn shortCode weight").lean() : [];
     const totalWeight = salesBills.length === loadBills.length
       ? calculateLoadWeight(salesBills, products, withFreeQty !== "no")
       : null;

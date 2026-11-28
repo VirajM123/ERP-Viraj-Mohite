@@ -386,6 +386,12 @@ if (menu === "PDC Docket") {
   const [pdcDocketItems, setPDCDocketItems] = useState([]);
   const [pdcDocketBanks, setPDCDocketBanks] = useState([]);
   const [pdcDocketBanksStatus, setPDCDocketBanksStatus] = useState("idle");
+  const [pdcDocketChequesStatus, setPDCDocketChequesStatus] = useState("idle");
+  const [pdcDocketChequesMessage, setPDCDocketChequesMessage] = useState("");
+  const pdcChequeLoadTimerRef = useRef(null);
+  const pdcChequeLoadControllerRef = useRef(null);
+  const pdcChequeLoadRequestRef = useRef(0);
+  const pdcDocketClearingDateRef = useRef("");
   useEffect(() => {
     if (activeTransaction !== "PDC Docket" || transactionFormMode?.["PDC Docket"] !== true) return undefined;
     const controller = new AbortController();
@@ -408,6 +414,16 @@ if (menu === "PDC Docket") {
       });
     return () => controller.abort();
   }, [activeTransaction, transactionFormMode?.["PDC Docket"]]);
+
+  const cancelPDCDocketChequeLoad = () => {
+    pdcChequeLoadRequestRef.current += 1;
+    if (pdcChequeLoadTimerRef.current) {
+      window.clearTimeout(pdcChequeLoadTimerRef.current);
+      pdcChequeLoadTimerRef.current = null;
+    }
+    pdcChequeLoadControllerRef.current?.abort();
+    pdcChequeLoadControllerRef.current = null;
+  };
   // =========================
   // RECEIPT STATES
   // =========================
@@ -5476,6 +5492,7 @@ const saveChequeBounce =
       ...pdcDocketFormData,
       [name]: value
     };
+    pdcDocketClearingDateRef.current = updatedData.clearingDate || "";
 
     if (
       name === "houseBank"
@@ -5520,18 +5537,19 @@ const saveChequeBounce =
       updatedData
     );
 
-    if (
-      [
-        "houseBank",
-        "fromDate",
-        "toDate",
-        "clearingType",
-        "clearingDate"
-      ].includes(name)
-    ) {
-      loadPDCDocketGrid(
-        updatedData
+    if (name === "clearingDate") {
+      // The clearing date is copied onto already loaded rows. It does not
+      // change which cheque is eligible, so do not run another lookup.
+      setPDCDocketItems((previousRows) =>
+        previousRows.map((row) => ({ ...row, clearingDate: value }))
       );
+      return;
+    }
+
+    if (["houseBank", "fromDate", "toDate", "clearingType"].includes(name)) {
+      // A short debounce stops a request for every intermediate date/bank
+      // change. The explicit Load Cheques button remains immediate.
+      loadPDCDocketGrid(updatedData, { debounced: true });
     }
   };
   const savePDCDocket =
@@ -6505,6 +6523,10 @@ const response = await secureFetch(url, {
   ]);
 
   const resetPDCDocketForm = () => {
+  cancelPDCDocketChequeLoad();
+  setPDCDocketChequesStatus("idle");
+  setPDCDocketChequesMessage("");
+  pdcDocketClearingDateRef.current = "";
   setPDCDocketFormData({
     depositDate:
       new Date()
@@ -6556,6 +6578,7 @@ const response = await secureFetch(url, {
   const editPDCDocket = (
     docket
   ) => {
+    pdcDocketClearingDateRef.current = docket.clearingDate || "";
     setEditPDCDocketId(
       docket._id ||
       docket.id ||
@@ -10195,345 +10218,94 @@ setTransactionFormMode((prev) => ({
       : getBankAccountName(matchedAccount);
   };
 
-  const getPdcDateValue = (value) => {
-    if (!value) {
-      return "";
-    }
-
-    const rawValue =
-      String(value).trim();
-
-    if (!rawValue) {
-      return "";
-    }
-
-    // Handles YYYY-MM-DD and ISO dates
-    const isoMatch =
-      rawValue.match(
-        /^(\d{4})-(\d{2})-(\d{2})/
-      );
-
-    if (isoMatch) {
-      return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
-    }
-
-    // Handles DD/MM/YYYY
-    const slashMatch =
-      rawValue.match(
-        /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/
-      );
-
-    if (slashMatch) {
-      const day =
-        String(slashMatch[1])
-          .padStart(2, "0");
-
-      const month =
-        String(slashMatch[2])
-          .padStart(2, "0");
-
-      const year =
-        slashMatch[3];
-
-      return `${year}-${month}-${day}`;
-    }
-
-    // Handles DD-MM-YYYY
-    const dashMatch =
-      rawValue.match(
-        /^(\d{1,2})-(\d{1,2})-(\d{4})$/
-      );
-
-    if (dashMatch) {
-      const day =
-        String(dashMatch[1])
-          .padStart(2, "0");
-
-      const month =
-        String(dashMatch[2])
-          .padStart(2, "0");
-
-      const year =
-        dashMatch[3];
-
-      return `${year}-${month}-${day}`;
-    }
-
-    return "";
-  };
-
-
-  const getPDCDocketReceipts = (
-    formData = pdcDocketFormData
-  ) => {
-    const fromDate =
-      getPdcDateValue(
-        formData.fromDate
-      );
-
-    const toDate =
-      getPdcDateValue(
-        formData.toDate
-      );
-
-    const selectedHouseBank =
-      clean(
-        formData.houseBank ||
-        formData.houseBankName ||
-        formData.bankName
-      );
-
-    const clearingType =
-      clean(
-        formData.clearingType
-      )
-        .replace(/\s+/g, " ");
-
-    /*
-     * Do not load the grid until required
-     * criteria have been entered.
-     */
-    if (
-      !selectedHouseBank ||
-      !fromDate ||
-      !toDate
-    ) {
-      return [];
-    }
-
-    const receipts =
-      Array.isArray(state.receipts)
-        ? state.receipts
-        : [];
-
-    return receipts
-      .filter((receipt) => {
-        const header =
-          receipt?.header ||
-          receipt ||
-          {};
-
-        const chequeNo =
-          String(
-            header.chequeNo || ""
-          ).trim();
-
-        if (!chequeNo) {
-          return false;
-        }
-
-        const chequeDate =
-          getPdcDateValue(
-            header.chequeDate
-          );
-
-        if (!chequeDate) {
-          return false;
-        }
-
-        if (
-          chequeDate < fromDate ||
-          chequeDate > toDate
-        ) {
-          return false;
-        }
-
-        /*
-         * The Receipt Bank/Cash field is the
-         * distributor's receiving bank.
-         */
-        const receiptBank =
-          clean(
-            header.bankCash ||
-            ""
-          );
-
-        /*
-         * Drawer Bank is the customer's cheque bank.
-         */
-        const drawerBank =
-          clean(
-            header.drawerBankName ||
-            header.drawerBank ||
-            ""
-          );
-
-        if (
-          !receiptBank ||
-          receiptBank === "cash"
-        ) {
-          return false;
-        }
-
-        if (
-          clearingType === "same bank"
-        ) {
-          return (
-            receiptBank ===
-            selectedHouseBank &&
-            drawerBank ===
-            selectedHouseBank
-          );
-        }
-
-        if (
-          clearingType === "local bank"
-        ) {
-          return (
-            receiptBank ===
-            selectedHouseBank &&
-            drawerBank !==
-            selectedHouseBank
-          );
-        }
-
-        if (
-          clearingType ===
-          "outside bank"
-        ) {
-          return (
-            receiptBank ===
-            selectedHouseBank
-          );
-        }
-
-        return (
-          receiptBank ===
-          selectedHouseBank
-        );
-      })
-      .map((receipt, index) => {
-        const header =
-          receipt?.header ||
-          receipt ||
-          {};
-
-        const drawerBankName =
-          header.drawerBankName ||
-          header.drawerBank ||
-          "";
-
-        return {
-          id:
-            receipt._id ||
-            receipt.id ||
-            `${header.rno || "REC"}-${index}`,
-
-          selected: true,
-
-          srNo:
-            index + 1,
-
-          chequeNo:
-            header.chequeNo || "",
-
-          chequeDate:
-            header.chequeDate || "",
-
-          amount:
-            Number(
-              header.receiptAmount ||
-              receipt.summary?.totalAdjusted ||
-              0
-            ),
-
-          clearingDate:
-            formData.clearingDate ||
-            "",
-
-          receiptSeries:
-            header.billSeries ||
-            "REC",
-
-          receiptNo:
-            header.rno || "",
-
-          receiptTrnBank:
-            drawerBankName,
-
-          branch:
-            header.drawerBankBranch ||
-            header.branch ||
-            "",
-
-          partyCode:
-            header.partyId ||
-            header.partyCode ||
-            "",
-
-          partyName:
-            header.partyName ||
-            ""
-        };
-      });
-  };
-
   const loadPDCDocketGrid = (
-    formData = pdcDocketFormData
+    formData = pdcDocketFormData,
+    { debounced = false } = {}
   ) => {
-    try {
-      const rows =
-        getPDCDocketReceipts(
-          formData
-        );
+    const houseBank = String(
+      formData.houseBank || formData.houseBankName || formData.bankName || ""
+    ).trim();
+    const fromDate = String(formData.fromDate || "").trim();
+    const toDate = String(formData.toDate || "").trim();
+    pdcDocketClearingDateRef.current = formData.clearingDate || "";
 
-      /*
-       * Load every eligible cheque, but keep it
-       * unselected until the user checks it.
-       */
-      const numberedRows =
-        rows.map(
-          (row, index) => ({
-            ...row,
+    cancelPDCDocketChequeLoad();
+    setPDCDocketItems([]);
+    setPDCDocketFormData((previous) => ({
+      ...previous,
+      totalAmount: "0.00",
+      totalCheques: "0",
+    }));
 
-            srNo:
-              index + 1,
-
-            selected:
-              false
-          })
-        );
-
-      setPDCDocketItems(
-        numberedRows
-      );
-
-      /*
-       * No cheque is selected initially.
-       */
-      setPDCDocketFormData(
-        (previous) => ({
-          ...previous,
-          ...formData,
-
-          totalAmount:
-            "0.00",
-
-          totalCheques:
-            "0"
-        })
-      );
-    } catch (error) {
-      console.error(
-        "LOAD PDC DOCKET GRID ERROR =",
-        error
-      );
-
-      setPDCDocketItems([]);
-
-      setPDCDocketFormData(
-        (previous) => ({
-          ...previous,
-          ...formData,
-
-          totalAmount:
-            "0.00",
-
-          totalCheques:
-            "0"
-        })
-      );
+    if (!houseBank || !fromDate || !toDate) {
+      setPDCDocketChequesStatus("idle");
+      setPDCDocketChequesMessage("Choose a House Bank, From Date and To Date, then load cheques.");
+      return Promise.resolve([]);
     }
+
+    const requestId = ++pdcChequeLoadRequestRef.current;
+    setPDCDocketChequesStatus("loading");
+    setPDCDocketChequesMessage("");
+
+    const requestCheques = async () => {
+      const controller = new AbortController();
+      pdcChequeLoadControllerRef.current = controller;
+
+      try {
+        const query = new URLSearchParams({ houseBank, fromDate, toDate });
+        if (formData.clearingType) query.set("clearingType", formData.clearingType);
+        if (formData.clearingDate) query.set("clearingDate", formData.clearingDate);
+
+        const response = await secureFetch(
+          `${API_URL}/transaction/pdc-docket/eligible-cheques?${query.toString()}`,
+          { signal: controller.signal, cache: "no-store" }
+        );
+        const result = await response.json();
+
+        if (!response.ok || result.success === false) {
+          throw new Error(result.message || "Unable to load PDC cheques.");
+        }
+        if (requestId !== pdcChequeLoadRequestRef.current) return [];
+
+        const rows = Array.isArray(result.data) ? result.data : [];
+        const numberedRows = rows.map((row, index) => ({
+          ...row,
+          srNo: index + 1,
+          clearingDate: pdcDocketClearingDateRef.current,
+          selected: false,
+        }));
+
+        setPDCDocketItems(numberedRows);
+        setPDCDocketChequesStatus("ready");
+        setPDCDocketChequesMessage(
+          numberedRows.length
+            ? `${numberedRows.length} matching cheque${numberedRows.length === 1 ? "" : "s"} loaded. Select the cheques to include in this docket.`
+            : "No matching cheques were found for the selected bank, date range and clearing type."
+        );
+        return numberedRows;
+      } catch (error) {
+        if (error.name === "AbortError" || requestId !== pdcChequeLoadRequestRef.current) return [];
+        console.error("LOAD PDC DOCKET GRID ERROR =", error);
+        setPDCDocketItems([]);
+        setPDCDocketChequesStatus("error");
+        setPDCDocketChequesMessage(error.message || "Unable to load PDC cheques.");
+        return [];
+      } finally {
+        if (requestId === pdcChequeLoadRequestRef.current) {
+          pdcChequeLoadControllerRef.current = null;
+        }
+      }
+    };
+
+    if (debounced) {
+      pdcChequeLoadTimerRef.current = window.setTimeout(() => {
+        pdcChequeLoadTimerRef.current = null;
+        requestCheques();
+      }, 180);
+      return Promise.resolve([]);
+    }
+
+    return requestCheques();
   };
   /* =========================================================
      PDC DOCKET CHEQUE SELECTION
@@ -16245,11 +16017,23 @@ setTransactionFormMode((prev) => ({
             <div className="pdc-grid-heading-actions">
               <div className="pdc-compact-heading-title"><span aria-hidden="true" /> <h3>Cheque Details</h3></div>
               <div className="pdc-grid-count">
-                <span>Total Cheques: <strong>{pdcDocketFormData.totalCheques || 0}</strong></span>
-                <span>Total Amount: <strong>₹{Number(pdcDocketFormData.totalAmount || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong></span>
+                <span>Loaded: <strong>{pdcDocketItems.length}</strong></span>
+                <span>Selected: <strong>{pdcDocketFormData.totalCheques || 0}</strong></span>
+                <span>Selected Amount: <strong>₹{Number(pdcDocketFormData.totalAmount || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong></span>
               </div>
-              <button type="button" className="pdc-load-btn" onClick={() => loadPDCDocketGrid()}>
-                <Plus size={19} /> Load Cheques
+              <button
+                type="button"
+                className="pdc-load-btn"
+                onClick={() => loadPDCDocketGrid()}
+                disabled={
+                  pdcDocketChequesStatus === "loading" ||
+                  !pdcDocketFormData.houseBank ||
+                  !pdcDocketFormData.fromDate ||
+                  !pdcDocketFormData.toDate
+                }
+              >
+                <Plus size={19} />
+                {pdcDocketChequesStatus === "loading" ? "Loading…" : "Load Cheques"}
               </button>
             </div>
           </div>
@@ -16303,8 +16087,16 @@ setTransactionFormMode((prev) => ({
                     >
                       <div className="pdc-empty-state">
                         <span className="pdc-empty-icon"><FileText size={30} /></span>
-                        <strong>No cheques to display</strong>
-                        <span>Select House Bank, Clearing Type, From Date and To Date to load cheques.</span>
+                        <strong>
+                          {pdcDocketChequesStatus === "loading"
+                            ? "Loading matching cheques…"
+                            : pdcDocketChequesStatus === "error"
+                              ? "Unable to load cheques"
+                              : "No cheques to display"}
+                        </strong>
+                        <span>
+                          {pdcDocketChequesMessage || "Select House Bank, Clearing Type, From Date and To Date to load cheques."}
+                        </span>
                       </div>
                     </td>
                   </tr>
@@ -16370,11 +16162,11 @@ setTransactionFormMode((prev) => ({
 
                         <td>{item.clearingDate || "-"}</td>
 
-                        <td>{item.recSeries || "-"}</td>
+                        <td>{item.receiptSeries || "-"}</td>
 
-                        <td>{item.recNo || "-"}</td>
+                        <td>{item.receiptNo || "-"}</td>
 
-                        <td>{item.recTrnBank || "-"}</td>
+                        <td>{item.receiptTrnBank || "-"}</td>
 
                         <td>{item.branch || "-"}</td>
 

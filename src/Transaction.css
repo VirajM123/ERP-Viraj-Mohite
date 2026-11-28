@@ -12552,6 +12552,10 @@ background:#f3f4f6;
   cursor: pointer;
 }
 .transaction-page .pdc-load-btn:hover { background: #ecf3ff; }
+.transaction-page .pdc-load-btn:disabled {
+  cursor: wait;
+  opacity: .62;
+}
 
 .transaction-page .pdc-header-two-rows {
   grid-template-columns: repeat(6, minmax(0, 1fr));

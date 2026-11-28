@@ -1,0 +1,347 @@
+ERP MASTER CHANGES: INVOICES AND REPORTS
+SOURCE-CODE AUDIT AND IMPLEMENTATION PLAN
+Review date: 28 November 2026
+
+PURPOSE AND SCOPE
+=================
+You want a master edit to be reflected immediately when invoices and reports
+are opened or built. This review maps the active master-save, invoice-print,
+report, cache and transaction paths in src/, backend/ and shared/. It covers
+the principal ERP modules and report families; it is a source-code audit, not
+proof that every field, endpoint, browser workflow or deployment has been
+tested. Earlier report inventory files were used as a checklist, then the
+important examples below were checked against current source.
+
+No application code or database records are changed by this report. The
+configured Total_Solution database was reachable during the preceding task,
+but had no records for DIST-1006 / FIRM-2006. Therefore the examples here are
+not a reconciliation against that firm's production documents. Source line
+numbers can shift with future edits; paths and function names identify the
+locations.
+
+EXECUTIVE DECISION
+==================
+Implement immediate refresh of CURRENT master details on operational screens,
+new invoices, and explicitly labelled current-master report views. Preserve
+issued document facts and provide an explicit, separately labelled current
+information view where the business wants updated details on an old invoice.
+Do not silently replace prices, tax facts or accounting history with today's
+master. A master correction to an issued document requires a separate,
+authorized correction process, with before/after audit and reconciliation.
+
+Reason: there are two different questions:
+  1. "What is the customer's or product's name now?" -> live master.
+  2. "What exactly was invoiced on that date?" -> saved invoice snapshot.
+Both are valuable. Mixing them without a label can change a historical print,
+GST classification or reconciliation while the saved invoice amount remains
+the same. Decide the desired policy before changing issued invoice output.
+An accountant should approve the treatment of GST and issued/e-invoices.
+
+FINDINGS: HOW IT WORKS NOW
+==========================
+
+F01  HIGH: A printed invoice already combines current and historical data.
+Evidence: backend/server.js:31401 GET /api/sales/:id/print-details reads the
+saved T_Sal_Header, then separately reads current Register, Mas_Account,
+Mas_Salesman, Mas_Area and OtherAccount; response assembly starts around
+server.js:31730. It returns current party/firm address and GST data, with some
+bill-field fallbacks. src/Dashboard.jsx:2504 fetches print details;
+normalizeInvoicePrintData around 3608 and generateInvoicePreviewHTML around
+3912 render them; party/firm details are selected around 4180-4260. Saved
+invoice item quantities, packing, rates and tax are also used. Some box/bag
+print values are recalculated from saved line fields in normalizeInvoicePrintData.
+Impact: reprinting an old invoice after an account/firm master edit can show
+new identity/address/GST details alongside old commercial values. A preview
+already built in the browser remains a prior rendering until rebuilt.
+Action: agree the original-vs-current output policy; trace single print, load
+Bill Print, PDF, batch printing and saved preview separately. Default a true
+original copy to snapshot values. Clearly mark any live-details copy.
+
+F02  HIGH: Snapshots exist but are not a universal historical source.
+backend/server.js:2601 buildSalesHistoricalSnapshot captures company, party
+and selected product data when creating a sale (call near 12952; saved near
+13185). Purchase also stores historicalSnapshot (server.js:10812, 11547).
+The current sales print-details route above loads live masters instead of
+building its response from that snapshot. Coverage, update handling and
+legacy records without snapshots need a field-by-field audit; do not assume a
+snapshot contains firm, salesman, area, bank, every tax or print field.
+Action: define and version a complete document snapshot for new documents;
+use available verified snapshots for original print. Flag missing historical
+information rather than claiming the current master is historical truth.
+
+F03  CRITICAL: GST reports use current customer master for historical facts.
+backend/gstReports.js:52-66, 176, 210, 271-286 and 361-374 use accountMap
+for current GST number, registration status, address and/or state. GSTR1
+classification uses current registration, and placeOfSupply prefers current
+account state. Changing an account can therefore change old-period report
+classification and details when regenerated. Totals also use saved invoice
+and line values; this is a mixed-source report, not a conclusion that the
+entire tax amount changes.
+Action: decide invoice-date tax identity, source it from verified document
+snapshots where available, reconcile against original/IRN evidence, and label
+unverifiable legacy data. Add explicit correction workflow and test filed,
+unfiled, missing-snapshot and registered/unregistered cases. Do not bulk edit
+existing returns or documents automatically.
+
+F04  HIGH: Master-name policies differ between reports.
+Product Wise Sales uses current Mas_Product.productName where available:
+backend/productSalesReport.js:91-110 and 426-449; other sales paths also
+overwrite with current names at backend/server.js:33234-33238. In contrast,
+Sales Register reads saved bill.PartyName, CompanyName and SalesmanName in
+backend/p0Features.js:635-650. Top-selling product uses saved line name at
+p0Features.js:659 onward. Load reports prefer current party/product names at
+backend/loadReports.js:40-55. Thus the same rename may appear in one report
+and not another after regeneration. Missing master records and name-based
+fallback joins also require attention.
+Action: define each report's current vs transaction-date display and group by
+stable tenant-scoped codes, not mutable names. If showing both, include
+"Name at transaction" and "Current name" separately. Recheck search, filter,
+sort, grouping, totals, export and print against the same chosen source.
+
+F05  HIGH: Current product attributes affect operational results.
+Create Load /api/create-load/sales-bills returns per-bill loadWeight at
+backend/server.js:17069 and 17222-17228; /api/print-load reads products and
+recalculates totalWeight at 20834-20838. backend/printLoadData.js uses current
+master weight/basicUnit. This means regenerated load weights change after a
+master correction; saved invoice rates and packing are separate. The prior
+task's working-tree change is present but has not been checked against the
+specified firm's live invoices. Legacy pack, different units and missing
+weights still need the data-driven acceptance tests described there.
+Action: explicitly label this "current master weight" and test loaded,
+printed, selected and previously generated loads. Decide if historical
+dispatch documents also require a weight-at-dispatch snapshot.
+
+F06  HIGH: Stock and valuation have distinct master and batch sources.
+backend/p0Features.js:982-1024 fetches stock, products and godowns; current
+product/godown names and reorder thresholds are combined with Mas_Stock.Qty,
+PRate, MRP and expiry. Value is labelled current quantity x recorded purchase
+rate. backend/server.js:34228-34258 also uses stock packing, falling back to
+product packing. A product master edit does not automatically alter stock
+batch rate, quantities, expiry or physical stock. Some stock/sales reports
+also use transaction fields and reconstruct historical movements.
+Action: show source and date for current master, batch and historical values;
+keep the existing stock movement and valuation policy separate. Establish
+whether changing product packing should merely update display or requires an
+approved stock conversion; do not assume stock updates itself.
+
+F07  HIGH: Profit/cost can mix invoice, batch and master rates.
+backend/server.js:33648-33654 selects current product name; around 33740-
+33770 its basic-rate path tries saved line and selected-batch purchase rate,
+then current product master purchase-rate fields. That fallback can make a
+historical margin depend on current master data when a saved cost is missing.
+Action: inventory each profit report's exact cost source and cost method;
+show unknown/estimated provenance rather than silently restating history.
+Review accounting diagnosis ERP_ACCOUNTING_DIAGNOSIS_REPORT.md as separate
+prior evidence; validate all claims against current code before remediation.
+
+F08  HIGH: Fresh database reads do not refresh an already open report.
+src/CatalogReport.jsx:70 onward holds rows in React state, populated by
+generate(); exports use those rows. src/Report.jsx:694, 2128, 2304, 3043,
+5110 and other generate handlers hold report-specific state. LoadWiseReport
+also has explicit Generate. A later master edit elsewhere does not itself
+regenerate those rows or an already-built preview. Opening a fresh report or
+pressing Generate may see live fields where that endpoint queries masters;
+saved fields will remain saved. Do not assume every report has a shared
+refresh/invalidation subscription.
+Action: mark affected visible reports stale after a relevant change; safely
+refresh using their last APPLIED filters, preserving sort/page where possible.
+Show last-updated time, progress and failure/retry state. Block or warn before
+exporting stale results; print, CSV, XLSX and PDF must use the same generation.
+
+F09  HIGH: Lookups have cache invalidation, but not a cross-user change bus.
+src/api/client.js:9-40 caches a defined set of tenant-scoped lookups in memory
+for 30 seconds, and clears cache on a trusted mutation before the request;
+generation counters prevent older in-flight lookup results repopulating it.
+This cache deliberately excludes reports. That is useful existing behavior,
+not evidence that every open React form refreshes. No general master-change
+BroadcastChannel, EventSource, WebSocket or Mongo change-stream listener was
+found in the searched active source; loading and session events are separate.
+src/context/ERPContext.jsx:20 onward also loads/persists some transaction
+arrays in localStorage; review consumers before treating them as authoritative.
+Action: add invalidation after a confirmed committed change and handle other
+tabs/users, server edits and imports; keep existing race protection. Include
+logout/firm switch. Inspect other direct requests, form-specific caches and
+bulk/import paths before deciding the final invalidation coverage.
+
+F10  MEDIUM: Master saves update their own lists, not every dependent view.
+Examples: src/Dashboard.jsx saveProduct ~47885 submits the master then calls
+loadProducts; saveAccount ~48396, saveCompany ~46683, saveSalesman ~46236,
+saveArea ~46521, saveGodown ~19164, saveCustomerBank ~19519 and saveGst
+~45861 are separate flows. Mapping, import and backend writes are additional
+paths. A global refresh must be triggered only after success, including
+server-side changes, without discarding unsaved edits in another form.
+
+F11  MEDIUM: Report fields may be missing, rather than merely stale.
+backend/productSalesReport.js:113-115 supplies literal zero for some output
+fields, including weight, and its detailed fallback around 513 also sets
+weight to zero. This cannot become current just by refreshing. Audit whether
+the active report path uses each placeholder and replace with a verified
+source or explicit unavailable value after the intended meaning is agreed.
+
+FIELD POLICY TO APPROVE BEFORE IMPLEMENTATION
+=============================================
+Field / new draft or operational view / issued invoice or tax report:
+
+* Product/customer/company/salesman/area/godown name: current master for new
+  selections and optionally current-name analytics. Preserve original name
+  on original documents; provide current name separately if requested.
+* Customer/firm address, phone, bank and labels: current for new drafts and
+  current-information copies. Freeze original document details where captured;
+  distinguish current contact/delivery address from billed address.
+* GSTIN, registration status, state/place of supply, HSN, tax rate and IRN:
+  new drafts use valid current/effective configuration; issued document and
+  historical GST reports use verified transaction-date facts and authorized
+  corrections. Never silently reconstruct an old filed return from today's
+  master as if it were the original. Confirm policy with the accountant.
+* Selling/purchase rates, MRP, discount/scheme, invoice quantity, free qty,
+  pack, batch, taxable value, tax and net: current defaults for new entries;
+  posted invoice values remain transaction facts. Master edits do not repost
+  journals, reallocate outstanding or reverse/reissue stock.
+* Product weight/basic unit: current for an explicitly current dispatch view;
+  consider capturing weight-at-dispatch for reproducible old loads. Weight
+  unit and physical conversion must be explicit and validated.
+* Group/category/company/area/salesman mappings: decide historical assignment
+  vs today's organization per report. Preserve transaction assignments for
+  historical attribution and offer a clearly labelled current grouping.
+* Product active status, credit limits, due days, reorder levels, bank setup,
+  print settings and permissions: current operational settings; refresh the
+  affected consumers, without reinterpreting posted balances or rights.
+
+IMPLEMENTATION PLAN, IN PRIORITY ORDER
+======================================
+
+P0. Define semantics and baseline before writing code.
+  - Obtain approval for original invoice vs current-details copy, current vs
+    historical report dimensions, tax treatment, and target update latency.
+    "Immediately" should mean after successful commit; agree a measurable
+    cross-user target and behavior when offline.
+  - Capture before/after examples, original print/PDF, GST rows, totals,
+    receipts, journal/stock state and report export for a test tenant. Map
+    master -> field -> document -> report -> source -> refresh behavior.
+  - Inventory schema versions, missing snapshot fields, imported documents,
+    duplicated or changed codes, inactive/deleted references and existing
+    output archives. Confirm branch/firm scope and permissions per endpoint.
+
+P1. Build one authoritative change notification path.
+  - On confirmed successful committed master create/update/deactivate and
+    mapping changes, emit an event with authenticated distributorId, firmId,
+    entity type, immutable identifier, changed field categories and monotonic
+    revision. Include direct backend edits and supported bulk/import writes.
+  - Prefer a durable transactional outbox or equivalent commit-coupled change
+    record; publish only after commit, idempotently. Secure subscription by
+    authenticated tenant and permission; never broadcast master values or
+    account data to another firm. Assess infrastructure before choosing SSE,
+    WebSocket or change streams; do not assume replica set availability.
+  - On disconnect/reconnect, check revisions and refetch; use bounded polling
+    or refetch-on-focus as fallback. Same-tab event plus BroadcastChannel can
+    make same-browser updates quick but is not sufficient for another user.
+  - Protect against late responses overwriting fresh results, duplicate events,
+    retry storms and tenant switches. Measure and monitor missed events,
+    reconnects, stale duration, error rates and database load.
+
+P2. Centralize client invalidation and protect drafts.
+  - Extend src/api/client.js cache management with dependency-aware keys and
+    invalidation AFTER success. Keep current mutation invalidation and
+    generation safeguards until the replacement proves equivalent. Do not
+    treat every POST as a committed master change. Cover XHR imports too.
+  - Create shared revision/subscription hooks for master lookup states,
+    selected invoice data, live operational grids, report criteria, open
+    previews and ERPContext/localStorage consumers. Cache keys must include
+    distributor, firm, effective data revision, filters and permissions.
+  - Refetch affected lookup data, update available dropdown labels, preserve
+    selection by stable ID, and mark open documents stale. Do not overwrite
+    user-entered prices, quantities, taxes or unsaved drafts automatically;
+    show what changed and ask the user to reload/apply relevant defaults.
+
+P3. Invoice and document source resolver.
+  - Implement a tenant-scoped, field-level resolver for ORIGINAL and CURRENT
+    views. Preserve sales, purchase, credit/debit note and service semantics.
+    Store a versioned complete snapshot at issue time for new documents, with
+    source identifiers and effective timestamps. Capture only required fields.
+  - Update /sales/:id/print-details and all its single/batch/load print/PDF
+    consumers consistently. Verify print-specific bank/account setup separately.
+    Original view prioritizes saved snapshot; current view joins live masters
+    and is labelled. Both retain saved posted numeric values.
+  - For old documents without a trustworthy snapshot, present provenance and
+    missing fields. Any proposed repair/backfill must be previewed, approved,
+    backed up, idempotent and audited; current values alone are not proof of
+    an old value. No automatic data migration is part of this plan.
+
+P4. Report-by-report source contract and refresh integration.
+  - Start with GST/GSTR1 and official invoice output (F01-F03), then load
+    weights, Sales Register/Party/Product Sales, current stock and valuation,
+    purchase and returns, financial/ledger/outstanding, then distribution,
+    dashboards, service and remaining catalog/master reports.
+  - For every report define transaction-date vs current master mode, source
+    for each column/filter, fallback when absent, grouping identity, revision,
+    report generation timestamp and export/print equivalence. Apply the
+    chosen policy on the server before pagination, sorting and grouping.
+  - Change only affected reports after tests. Refresh currently visible reports
+    with the exact applied filters, not partially edited filter controls.
+    Use a consistent data revision for a generation; if data changes mid-build,
+    discard/retry or mark stale instead of presenting a mixed result.
+  - Large reports: indexed tenant-scoped batched queries, request cancellation,
+    debouncing, visible stale status and bounded concurrency. Avoid an
+    N+1 query per invoice, rebuilding every report after unrelated changes or
+    scanning all historical documents on each master edit.
+
+P5. Sales, purchase, stock and accounting safeguards.
+  - Trace product/account/company/rate/GST edits through invoice create/edit,
+    cancellation, purchase, sales/purchase returns, stock reversal, load,
+    settlements, profit, ledger, outstanding, e-invoice and e-way flows.
+  - Keep financial calculations authoritative from posted facts. A genuine
+    transaction correction goes through the existing authorized edit/reversal
+    or an approved adjustment, with stock/journal/allocation checks. A label
+    refresh must never rewrite T_Sal_Header, Mas_Stock, ledger or tax entries.
+  - Review existing snapshot and audit-event behavior for every save/edit path;
+    add missing history only after tests and an approved correction policy.
+
+P6. Rollout and operations.
+  - Feature flag by tenant/report; deploy backend compatibility first, then
+    clients. Verify indexes/query plans and permissions with representative
+    firm sizes. Pilot on a disposable/staging copy, then one approved firm.
+  - Record event latency and report rebuild duration; make failures visible,
+    monitor tax/stock/ledger reconciliation and retain rollback switches.
+    A rollback must disable live display/refresh without reversing transactions.
+  - No rewriting posted invoices during rollout. Any later historical repair
+    needs a separate scoped plan, backup, dry run, approval and audit trail.
+
+ACCEPTANCE AND REGRESSION MATRIX
+================================
+1. Edit product/customer/company/area/salesman/godown/bank/GST/print setup;
+   test add, edit, deactivate, mapping and bulk import. New drafts and labelled
+   current views update within the agreed latency after commit.
+2. Existing invoice: record original print and values, rename/change address,
+   regenerate. Original remains reproducible; current-details copy clearly
+   identifies updated fields. Verify single, batch/load print and PDF agree.
+3. Change GSTIN, state, HSN and rate in staging; compare old and new invoice,
+   GSTR1 B2B/B2C, HSN and GST register. Confirm no old classification or tax
+   changes without the approved correction process; test missing snapshots.
+4. Change product name, group, category, weight, pack and price; verify each
+   report's selected historical/current policy, filters, grouping, sort,
+   pagination and exports. Load weight must use approved physical-unit rules,
+   including BAG/BOX/PCS/free/multiple batches; compare invoice totals.
+5. Test sales/purchase creation, edit, return and cancellation; reconcile
+   posted amounts, quantities, tax, stock, receipts/payments, outstanding,
+   journals, valuation and profit before/after master-only edits.
+6. Two users, two tabs, two firms and two distributors: changes propagate only
+   where authorized. Test logout, firm switch, direct API and imports, failed
+   saves, reconnect/offline, duplicate/out-of-order events and stale responses.
+7. Mid-build edits, retries and large reports: latest confirmed revision wins;
+   stale or failed reports are labelled; no loss of user draft, filters or
+   selection. Screen, PDF, print, CSV and XLSX represent the same generation.
+8. Previously generated loads, legacy invoices, inactive/missing masters and
+   missing historical snapshots: no fabricated source values; document
+   provenance and verify rollback. Run the existing report, stock, billing,
+   accounting, invoice-print and tenant-isolation suites plus end-to-end tests.
+
+DEPENDENCIES AND ESTIMATION
+===========================
+Do P0 and a representative end-to-end pilot before estimating full rollout.
+Exact effort depends on agreed historical-document rules, number of active
+report variants, missing snapshots, data quality, deployment topology and
+multi-user requirements. A source-only audit cannot guarantee exact timing or
+certify production correctness. The report inventory at
+docs/REPORT_LAYOUT_INVENTORY.md and the earlier
+REPORT_WISE_DATA_AND_MODIFICATION_AUDIT.txt are starting checklists; verify
+every active report and field against current code and real test data.

@@ -29,7 +29,7 @@ test("product master supplies missing pack and unknown BOX quantities are not fa
 });
 
 test("load weight uses master kg per piece, converts boxes, and includes free pieces when requested", () => {
-  const products = [{ productCode: "P", weight: 1, boxPack: 18 }, { productCode: "S", weight: 0.07 }];
+  const products = [{ productCode: "P", weight: 1, boxPack: 18, basicUnit: "PCS" }, { productCode: "S", weight: 0.07, basicUnit: "PCS" }];
   const bills = [{ items: [{ productCode: "P", qty: 180, units: "PCS" }, { productCode: "S", qty: 1, free: 2, units: "PCS" }] }];
   assert.equal(buildPrintLoadProductRows(bills, products)[0].weight, 180);
   assert.equal(calculateLoadWeight(bills, products), 180.21);
@@ -37,6 +37,53 @@ test("load weight uses master kg per piece, converts boxes, and includes free pi
   assert.equal(calculateLoadWeight([{ items: [{ productCode: "P", qty: 10, units: "BOX" }] }], products), 180);
   assert.equal(calculateLoadWeight([{ items: [{ productCode: "P", qty: 1, units: "PCS" }] }], []), null);
   assert.equal(calculateLoadWeight([{ items: [] }], products), null);
+});
+
+test("historical bag packing does not multiply an entire bag's weight", () => {
+  const products = [
+    { productCode: "A", basicUnit: "BAG", weight: 25, boxPack: 1 },
+    { productCode: "B", basicUnit: "BAG", weight: 30, boxPack: 1 },
+  ];
+  const invoice = { NetAmount: 1550, items: [
+    { productCode: "A", qty: 1, units: "BAG", boxPack: 1, amount: 650 },
+    { productCode: "B", qty: 1, units: "BAG", boxPack: 30, selectedBatch: { boxPack: 30 }, rate: 30, amount: 900 },
+  ] };
+  const original = structuredClone(invoice);
+  assert.equal(calculateLoadWeight([invoice], products), 55);
+  assert.deepEqual(buildPrintLoadProductRows([invoice], products).map((row) => row.weight), [25, 30]);
+  assert.equal(invoice.NetAmount, 1550);
+  assert.deepEqual(invoice, original);
+  const thirtyThreeBags = [{ items: [{ productCode: "B", qty: 33, units: "BAG", boxPack: 30 }] }];
+  assert.equal(calculateLoadWeight(thirtyThreeBags, products), 990);
+});
+
+test("basic units, free quantities, multiple batches and invalid conversions", () => {
+  const products = [
+    { productCode: "BAG", basicUnit: "BAG", weight: 30, boxPack: 1 },
+    { productCode: "BOX", basicUnit: "BOX", weight: 12, boxPack: 6 },
+    { productCode: "PCS", basicUnit: "PCS", weight: 0.5, boxPack: 6 },
+    { productCode: "KG", basicUnit: "KG", weight: 1 },
+  ];
+  const bill = { items: [
+    { productCode: "BAG", qty: 1, free: 1, units: "BAG", boxPack: 30 },
+    { productCode: "BOX", qty: 1, units: "BOX", boxPack: 6 },
+    { productCode: "PCS", qty: 2, free: 1, units: "BOX", boxPack: 6 },
+    { productCode: "PCS", qty: 2, units: "PCS", boxPack: 12 },
+    { productCode: "KG", qty: 3, units: "KG" },
+  ] };
+  assert.equal(calculateLoadWeight([bill], products), 82.5);
+  assert.equal(calculateLoadWeight([bill], products, false), 52);
+  assert.equal(calculateLoadWeight([{ items: [{ productCode: "BAG", qty: 1, units: "PCS", boxPack: 30 }] }], products), null);
+  assert.equal(calculateLoadWeight([{ items: [{ productCode: "BAG", qty: 1, units: "BAG" }] }], [{ productCode: "BAG", basicUnit: "BAG", weight: -1 }]), null);
+  assert.equal(calculateLoadWeight([{ items: [{ productCode: "BAG", qty: 1, units: "BAG" }] }], [{ productCode: "BAG", weight: 30 }]), null);
+});
+
+test("selected load total is the sum of independently calculated invoice weights", () => {
+  const products = [{ productCode: "B", basicUnit: "BAG", weight: 30 }];
+  const bills = Array.from({ length: 33 }, (_, i) => ({ BillNo: 116 + i, items: [{ productCode: "B", qty: i % 3 + 1, units: "BAG", boxPack: i % 2 ? 30 : 1 }] }));
+  const individual = bills.map((bill) => calculateLoadWeight([bill], products));
+  assert.equal(individual.length, 33);
+  assert.equal(calculateLoadWeight(bills, products), individual.reduce((a, b) => a + b, 0));
 });
 
 test("party load uses bill, area, salesman and receipt values without double-counting settlement", () => {

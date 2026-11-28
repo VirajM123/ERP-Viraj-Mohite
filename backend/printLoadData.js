@@ -5,6 +5,29 @@ const pick = (obj, keys, fallback = "") => {
   return fallback;
 };
 const number = (value) => Number.isFinite(Number(value)) ? Number(value) : 0;
+const weightUnit = (value) => {
+  const unit = String(value || "").trim().toUpperCase();
+  return ({ PIECE: "PCS", PIECES: "PCS", PC: "PCS", BOXES: "BOX", BAGS: "BAG", KGS: "KG", KILOGRAM: "KG", KILOGRAMS: "KG", LITRE: "LTR", LITER: "LTR", LITRES: "LTR", LITERS: "LTR" })[unit] || unit;
+};
+
+// Weight is recorded per product basic unit. Free quantities are expressed in
+// basic units (the billing screen calls them pieces for piece-based products).
+// A box/bag sold against a PCS master uses the existing invoice pack conversion.
+// Other differing units have no reliable physical conversion in this schema.
+function itemLoadWeight(item, master, pack, includeFree) {
+  const weight = Number(pick(master, ["weight", "Weight"], ""));
+  const basicUnit = weightUnit(pick(master, ["basicUnit", "BasicUnit"], ""));
+  const unit = weightUnit(pick(item, ["units", "unit", "Unit"], ""));
+  const qty = Number(pick(item, ["qty", "Qty", "quantity"], 0));
+  const free = includeFree ? Number(pick(item, ["free", "Free", "freeQty", "FreeQty"], 0)) : 0;
+  if (!Number.isFinite(weight) || weight <= 0 || !basicUnit || !unit ||
+      !Number.isFinite(qty) || qty < 0 || !Number.isFinite(free) || free < 0) return null;
+  if (unit === basicUnit) return (qty + free) * weight;
+  if (basicUnit === "PCS" && isBoxLikeSalesUnit(unit) && Number.isFinite(pack) && pack > 0) {
+    return (qty * pack + free) * weight;
+  }
+  return null;
+}
 export const loadBillKey = (item) => `${String(pick(item, ["BillSeries", "billSeries", "Series", "series"], "")).trim().toUpperCase()}:${String(pick(item, ["BillNo", "billNo"], "")).trim()}`;
 
 export function buildPrintLoadProductRows(bills, products = [], includeFree = true) {
@@ -22,12 +45,15 @@ export function buildPrintLoadProductRows(bills, products = [], includeFree = tr
     if (!rows.has(key)) rows.set(key, {
       productCode: code, prodName: name, mrp, hsnCode: hsn, unitQty: pack, boxPack: pack,
       shortCode: pick(item, ["shortCode", "ShortCode"], master.shortCode || ""),
-      unitWeight: number(pick(master, ["weight", "Weight"], pick(item, ["weight", "Weight"], 0))), qty: 0, freeQty: 0, totalQty: 0, cases: 0, netAmt: 0, discount: 0,
+      unitWeight: number(pick(master, ["weight", "Weight"], 0)), qty: 0, freeQty: 0, totalQty: 0, cases: 0, netAmt: 0, discount: 0, physicalWeight: 0,
     });
     const row = rows.get(key);
     const billed = number(pick(item, ["qty", "Qty", "quantity"], 0));
     const free = number(pick(item, ["free", "Free", "freeQty", "FreeQty"], 0));
     const unit = String(pick(item, ["units", "unit", "Unit"], "")).trim().toUpperCase();
+    const itemWeight = itemLoadWeight(item, master, pack, includeFree);
+    if (itemWeight === null) row.unknownWeight = true;
+    else row.physicalWeight += itemWeight;
     const pieces = isBoxLikeSalesUnit(unit) ? (pack > 0 ? billed * pack : null) : billed;
     if (pieces === null) row.unknownQty = true;
     row.qty += pieces ?? 0;
@@ -42,16 +68,21 @@ export function buildPrintLoadProductRows(bills, products = [], includeFree = tr
     boxPack: row.boxPack > 0 ? row.boxPack : null,
     qty: row.unknownQty ? null : row.qty,
     totalQty: row.unknownQty ? null : row.totalQty,
-    weight: row.unknownQty || row.unitWeight <= 0 ? null : Number((row.totalQty * row.unitWeight).toFixed(3)),
+    weight: row.unknownWeight ? null : Number(row.physicalWeight.toFixed(3)),
     cases: !row.unknownQty && row.unitQty > 0 ? Math.floor((row.totalQty + 1e-9) / row.unitQty) : null,
     sr: index + 1,
   }));
 }
 
 export function calculateLoadWeight(bills, products = [], includeFree = true) {
-  const rows = buildPrintLoadProductRows(bills, products, includeFree);
-  if (bills.some((bill) => !Array.isArray(bill.items) || bill.items.length === 0) || rows.some((row) => row.weight === null)) return null;
-  return Number(rows.reduce((sum, row) => sum + row.weight, 0).toFixed(3));
+  let total = 0;
+  for (const bill of bills) {
+    if (!Array.isArray(bill.items) || bill.items.length === 0) return null;
+    const rows = buildPrintLoadProductRows([bill], products, includeFree);
+    if (rows.some((row) => row.weight === null)) return null;
+    total += Number(rows.reduce((sum, row) => sum + row.weight, 0).toFixed(3));
+  }
+  return Number(total.toFixed(3));
 }
 
 function receiptKind(receipt, settlement) {

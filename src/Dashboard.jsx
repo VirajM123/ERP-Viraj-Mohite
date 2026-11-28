@@ -69135,7 +69135,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                             <div>
                               <span>Total Product Weight</span>
                               <strong>{selectedCreateLoadSummary.totalWeight == null
-                                ? "Unavailable — check product weights"
+                                ? "Unavailable — check product weights and units"
                                 : `${selectedCreateLoadSummary.totalWeight.toLocaleString("en-IN", { maximumFractionDigits: 3 })} kg`}</strong>
                             </div>
 
@@ -69907,7 +69907,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                           <div>
                                             <b>Total Product Weight :</b>{" "}
                                             {printLoadHeader.totalWeight == null
-                                              ? "Unavailable — check product weights and bill details"
+                                              ? "Unavailable — check product weights, units and bill details"
                                               : `${formatPrintLoadNumber(printLoadHeader.totalWeight, 3)} kg`}
                                           </div>
 

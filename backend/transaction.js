@@ -5,6 +5,7 @@ import { postBalancedJournal } from "./accounting.js";
 import { writeAuditEvent } from "./audit.js";
 import { openingOutstanding, openingBillRows, allocateOpening, releaseOpening, reverseOpeningAwareJournal } from './openingBalances.js';
 import { buildPdcDocketUpdate } from "./pdcDocketUpdate.js";
+import { buildEligiblePdcChequeRows, normalizePdcChequeDate } from "./pdcEligibleCheques.js";
 
 export const paymentAmountFromBody = (body) => {
   const amount = Number(body.amount ?? body.drAmt ?? body.crAmt ?? body.summary?.totalDrAmt ?? 0);
@@ -213,6 +214,9 @@ receiptSchema.index({ distributorId: 1, firmId: 1, billSeries: 1, rno: 1 }, { un
 receiptSchema.index({ distributorId: 1, firmId: 1, status: 1, receiptDate: -1, rno: -1 });
 receiptSchema.index({ distributorId: 1, firmId: 1, partyId: 1, status: 1, receiptDate: -1 });
 receiptSchema.index({ distributorId: 1, firmId: 1, chequeNo: 1, status: 1 });
+// PDC looks up cheques by tenant and cheque-date range. Keeping the returned
+// bank value in this index makes the new PDC lookup fast even for large firms.
+receiptSchema.index({ distributorId: 1, firmId: 1, chequeDate: 1, bankCash: 1 });
 receiptSchema.index({ distributorId: 1, firmId: 1, "receiptBills.trnSeries": 1, "receiptBills.trnNo": 1, status: 1 });
 
 /* ==========================
@@ -3570,6 +3574,68 @@ router.delete(
         });
     }
 });
+
+/* =========================================================
+   PDC ELIGIBLE CHEQUES
+
+   This is intentionally separate from GET /receipt.  The PDC form needs a
+   small, current set of cheques, not every receipt ever loaded into browser
+   state.  Tenant scope always comes from the authenticated request.
+   ========================================================= */
+router.get(
+  "/pdc-docket/eligible-cheques",
+  securityRouter.authorizeRequest("TRANSACTIONS", "PDC_DOCKET", "view"),
+  async (req, res) => {
+    try {
+      const houseBank = String(req.query.houseBank || "").trim();
+      const fromDate = normalizePdcChequeDate(req.query.fromDate);
+      const toDate = normalizePdcChequeDate(req.query.toDate);
+      const clearingType = String(req.query.clearingType || "").trim();
+      const clearingDate = String(req.query.clearingDate || "").trim();
+
+      if (!houseBank || !fromDate || !toDate) {
+        return res.status(400).json({
+          success: false,
+          message: "House Bank, From Date and To Date are required to load cheques.",
+        });
+      }
+
+      if (fromDate > toDate) {
+        return res.json({ success: true, data: [], count: 0 });
+      }
+
+      const escapedHouseBank = houseBank.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const bankMatch = new RegExp(`^\\s*${escapedHouseBank}\\s*$`, "i");
+
+      const receipts = await Receipt.find(tenantFilter(req, {
+        status: { $ne: "REVERSED" },
+        chequeNo: { $exists: true, $nin: ["", null] },
+        chequeDate: { $gte: fromDate, $lte: toDate },
+        bankCash: bankMatch,
+      }))
+        .select("_id rno billSeries partyId partyCode partyName bankCash receiptAmount chequeNo chequeDate drawerBankName drawerBank drawerBankBranch branch")
+        .sort({ chequeDate: 1, rno: 1, _id: 1 })
+        .lean();
+
+      const data = buildEligiblePdcChequeRows(receipts, {
+        houseBank,
+        fromDate,
+        toDate,
+        clearingType,
+        clearingDate,
+      });
+
+      res.set("Cache-Control", "no-store");
+      return res.json({ success: true, data, count: data.length });
+    } catch (error) {
+      console.error("PDC eligible-cheque lookup error:", error);
+      return res.status(500).json({
+        success: false,
+        message: "Unable to load PDC cheques.",
+      });
+    }
+  }
+);
 
 router.post(
   "/pdc-docket",

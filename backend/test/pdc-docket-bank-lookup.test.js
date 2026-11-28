@@ -49,6 +49,7 @@ test('opening the PDC form loads banks and selecting one updates the existing do
   assert.equal(status, 'ready'); assert.equal(banks[0].accountName, 'My Bank');
   Object.assign(context, {
     pdcDocketBanks: banks, pdcDocketFormData: { fromDate: '2026-11-01' }, getBankAccountName: (account) => account.accountName || '',
+    pdcDocketClearingDateRef: { current: '' },
     setPDCDocketFormData: (value) => { resultForm = value; }, loadPDCDocketGrid: (value) => { loadedForm = value; },
   });
   vm.runInNewContext(`${transaction.slice(inputStart, inputEnd)}\nhandlePDCDocketInput({ target: { name: 'houseBank', value: 'My Bank' } });`, context);
