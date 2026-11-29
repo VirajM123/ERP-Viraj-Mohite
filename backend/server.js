@@ -20905,6 +20905,7 @@ const settleLoadBillSchema = new mongoose.Schema(
     bankName: String,
     chequeNo: String,
     chequeDate: String,
+    pdcDocketId: { type: String, default: "" },
     micr: String,
     upiId: String,
     transactionNo: String,

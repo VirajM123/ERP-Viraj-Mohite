@@ -1,5 +1,6 @@
 import React, { useState, useCallback, useEffect, useRef } from "react";
 import SearchablePartySelect from "./components/SearchablePartySelect";
+import BankReconciliation from "./BankReconciliation";
 import { secureFetch, usePermission } from "./SecuritySetup";
 import "./Transaction.css";
 import "./VoucherForms.css";
@@ -10239,7 +10240,13 @@ setTransactionFormMode((prev) => ({
 
     if (!houseBank || !fromDate || !toDate) {
       setPDCDocketChequesStatus("idle");
-      setPDCDocketChequesMessage("Choose a House Bank, From Date and To Date, then load cheques.");
+      setPDCDocketChequesMessage("Choose a House Bank and a cheque date range to load cheques.");
+      return Promise.resolve([]);
+    }
+
+    if (fromDate > toDate) {
+      setPDCDocketChequesStatus("error");
+      setPDCDocketChequesMessage("From Cheque Date must be on or before To Cheque Date.");
       return Promise.resolve([]);
     }
 
@@ -10253,6 +10260,7 @@ setTransactionFormMode((prev) => ({
 
       try {
         const query = new URLSearchParams({ houseBank, fromDate, toDate });
+        if (editPDCDocketId) query.set("docketId", editPDCDocketId);
         if (formData.clearingType) query.set("clearingType", formData.clearingType);
         if (formData.clearingDate) query.set("clearingDate", formData.clearingDate);
 
@@ -15814,6 +15822,19 @@ setTransactionFormMode((prev) => ({
 
         <section className="pdc-entry-section">
           <div className="pdc-compact-heading"><span aria-hidden="true" /> <h3>PDC Docket Details</h3></div>
+          <details className="pdc-entry-help">
+            <summary>How to load and select cheques</summary>
+            <ol>
+              <li>Choose the House Bank: this must match the bank selected on the receipt.</li>
+              <li>Enter From Cheque Date and To Cheque Date. Both dates are included; the filter uses the cheque date, not the receipt or deposit date.</li>
+              <li>Choose a Clearing Type. The bank on the customer's cheque is compared with the House Bank as described below.</li>
+              <li>Matching cheques load automatically when the required filters are entered. You can also click Load Cheques. Changing a filter reloads the grid and clears your selection.</li>
+              <li>Select the cheques to include, check the total, and save the docket. Cheques in another active docket are hidden.</li>
+            </ol>
+            <p>Only active receipts with a cheque number, a matching house bank and a cheque date in the selected range are considered. Deposit Date and Clearing Date do not filter the list.</p>
+            <p><strong>Clearing type rules:</strong> Same Bank shows cheques whose drawer bank name matches the House Bank. Local Bank shows those with a different or blank drawer bank name. Outside Bank currently shows both; it does not check location.</p>
+            <p>Clearing Date is an optional date copied to the docket rows. Entering it does not confirm that a cheque has passed.</p>
+          </details>
           <div className="pdc-header-two-rows">
 
             {/* ================= FIRST ROW ================= */}
@@ -15943,7 +15964,7 @@ setTransactionFormMode((prev) => ({
 
             <div className="pdc-field">
               <label>
-                From Date <span>*</span>
+                From Cheque Date <span>*</span>
               </label>
 
               <input
@@ -15958,7 +15979,7 @@ setTransactionFormMode((prev) => ({
 
             <div className="pdc-field">
               <label>
-                To Date <span>*</span>
+                To Cheque Date <span>*</span>
               </label>
 
               <input
@@ -15986,7 +16007,7 @@ setTransactionFormMode((prev) => ({
             </div>
 
             <div className="pdc-field">
-              <label>Clearing Date</label>
+              <label>Clearing Date (optional)</label>
 
               <input
                 type="date"
@@ -16008,6 +16029,13 @@ setTransactionFormMode((prev) => ({
               />
             </div>
           </div>
+          <p className="pdc-filter-explanation" role="status">
+            {pdcDocketFormData.clearingType === "SAME BANK"
+              ? "Same Bank: drawer bank name must match the selected House Bank."
+              : pdcDocketFormData.clearingType === "LOCAL BANK"
+                ? "Local Bank: drawer bank name differs from the House Bank, or is blank; location is not checked."
+                : "Outside Bank: all matching drawer banks are shown; location is not checked."}
+          </p>
         </section>
 
         {/* ================= CHEQUE GRID ================= */}
@@ -16068,7 +16096,7 @@ setTransactionFormMode((prev) => ({
                   <th>Cheque No</th>
                   <th>Cheque Date</th>
                   <th>Amount</th>
-                  <th>Clearing Date</th>
+                  <th>Clearing Date (entered)</th>
                   <th>Rec Series</th>
                   <th>Rec No</th>
                   <th>Rec Trn Bank</th>
@@ -16095,7 +16123,7 @@ setTransactionFormMode((prev) => ({
                               : "No cheques to display"}
                         </strong>
                         <span>
-                          {pdcDocketChequesMessage || "Select House Bank, Clearing Type, From Date and To Date to load cheques."}
+                          {pdcDocketChequesMessage || "Select House Bank and a cheque date range to load cheques."}
                         </span>
                       </div>
                     </td>
@@ -18799,6 +18827,7 @@ setTransactionFormMode((prev) => ({
         (transactionFormMode?.["Collection Voucher"]
           ? renderCollectionVoucherForm()
           : renderCollectionVoucherList())}
+      {activeTransaction === "Bank Reconciliation / Unreconciliation" && <BankReconciliation />}
     </div>
   );
 };

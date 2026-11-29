@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildEligiblePdcChequeRows, normalizePdcChequeDate } from "../pdcEligibleCheques.js";
+import { buildEligiblePdcChequeRows, normalizePdcChequeDate, receiptUsedInDockets } from "../pdcEligibleCheques.js";
 
 test("PDC cheque dates normalize legacy day-first values", () => {
   assert.equal(normalizePdcChequeDate("2026-11-04T10:00:00.000Z"), "2026-11-04");
@@ -40,8 +40,23 @@ test("PDC returns only the requested bank, date range and clearing type", () => 
   assert.deepEqual(localBank.map((row) => row.id), ["local"]);
   assert.deepEqual(outsideBank.map((row) => row.id), ["same", "local"]);
   assert.deepEqual(sameBank[0], {
-    id: "same", srNo: 1, chequeNo: "1001", chequeDate: "2026-11-04", amount: 1250,
+    id: "same", receiptId: "same", srNo: 1, chequeNo: "1001", chequeDate: "2026-11-04", amount: 1250,
     clearingDate: "2026-11-06", receiptSeries: "REC", receiptNo: 11,
     receiptTrnBank: "HDFC MAIN", branch: "", partyCode: "P-1", partyName: "Same Bank Party",
   });
+});
+
+test("active dockets reserve receipt cheques, including legacy rows, without confusing repeated cheque numbers", () => {
+  const receipt = { _id: "receipt-1", rno: 25, chequeNo: " 00123 " };
+  const otherReceipt = { _id: "receipt-2", rno: 26, chequeNo: "00123" };
+  const linked = { _id: "docket-1", status: "ACTIVE", cheques: [{ receiptId: "receipt-1", receiptNo: 25, chequeNo: "00123" }] };
+  const legacy = { _id: "docket-2", status: "ACTIVE", cheques: [{ receiptNo: 25, chequeNo: "00123" }] };
+  assert.equal(receiptUsedInDockets(receipt, [linked]), true);
+  assert.equal(receiptUsedInDockets(otherReceipt, [linked]), false);
+  assert.equal(receiptUsedInDockets(receipt, [legacy]), true);
+  assert.equal(receiptUsedInDockets(otherReceipt, [legacy]), false);
+  assert.equal(receiptUsedInDockets(receipt, [{ ...legacy, status: "REVERSED" }]), false);
+  assert.equal(receiptUsedInDockets(receipt, [linked], "docket-1"), false);
+  assert.equal(receiptUsedInDockets(receipt, [linked, legacy], "docket-1"), true);
+  assert.equal(receiptUsedInDockets(receipt, [{ _id: "unknown", cheques: [{ chequeNo: "00123" }] }]), false);
 });

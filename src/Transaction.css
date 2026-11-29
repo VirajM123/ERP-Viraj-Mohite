@@ -12874,6 +12874,20 @@ background:#f3f4f6;
   overflow: visible;
 }
 .transaction-page .pdc-billing-page .pdc-entry-section { border-bottom: 1px solid #d7e1ee; }
+.transaction-page .pdc-billing-page .pdc-entry-help {
+  margin: 8px 0;
+  padding: 9px 12px;
+  border: 1px solid #cbdcf4;
+  border-radius: 6px;
+  background: #f5f9ff;
+  color: #27436a;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.transaction-page .pdc-billing-page .pdc-entry-help summary { cursor: pointer; font-weight: 600; }
+.transaction-page .pdc-billing-page .pdc-entry-help ol { margin: 8px 0; padding-left: 20px; }
+.transaction-page .pdc-billing-page .pdc-entry-help p { margin: 6px 0 0; }
+.transaction-page .pdc-billing-page .pdc-filter-explanation { margin: 8px 0 0; color: #425a7c; font-size: 12px; line-height: 1.4; }
 .pdc-billing-page .pdc-compact-heading,
 .pdc-billing-page .pdc-grid-heading {
   min-height: 25px;

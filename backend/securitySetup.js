@@ -276,6 +276,12 @@ export default function createSecuritySetupRouter(User) {
           module: "TRANSACTIONS",
           operation: "COLLECTION_VOUCHER",
         },
+        {
+          id: "transaction-bank-reconciliation",
+          name: "Bank Reconciliation / Unreconciliation",
+          module: "TRANSACTIONS",
+          operation: "BANK_RECONCILIATION",
+        },
 
 
       ],

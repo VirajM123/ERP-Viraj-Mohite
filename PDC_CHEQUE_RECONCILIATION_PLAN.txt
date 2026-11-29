@@ -1,0 +1,613 @@
+PDC CHEQUE CLEARING AND BANK RECONCILIATION PLAN
+=================================================
+
+Purpose
+-------
+This document explains how the ERP should handle post-dated cheques (PDCs),
+how a passed cheque should be marked, what reconciliation and unreconciliation
+mean, and what should change in the present receipt and PDC Docket flow.
+
+This is an implementation plan, not an instruction to change past accounting
+data automatically. Before financial postings are changed, the company's
+accountant should approve the chart-of-account names, the cheque-recognition
+policy and treatment of bank charges.
+
+
+1. SIMPLE MEANING OF THE WORDS
+------------------------------
+
+PDC (post-dated cheque)
+  A cheque received from a customer that is dated for a future date, or is not
+  yet ready to be deposited/cleared.
+
+PDC Docket
+  A deposit batch. It tells the bank and staff which received cheques were
+  submitted together. A docket is NOT proof that all cheques passed.
+
+Cheque passed / cleared
+  The bank has confirmed the money was actually credited and the cheque was
+  not returned. In the ERP this should be recorded against EACH cheque, with
+  the actual clearance date and bank-statement reference.
+
+Reconciliation
+  Matching ERP records with an external bank statement. For a cheque, this
+  means matching the cheque shown in the PDC/receipt records to the money
+  appearing in the chosen bank account's statement.
+
+Unreconciliation
+  Removing an incorrect bank-statement match. This is not a normal edit and
+  must require a reason, user, date and audit trail. If reconciliation created
+  an accounting posting, unreconciliation must create its accounting reversal;
+  it must never silently erase history.
+
+Cheque bounce / return / dishonour
+  The bank did not pay the cheque. The customer balance must be reopened as
+  required by the company's policy, and any return charge must be recorded.
+
+
+2. IMPORTANT ANSWER: CAN A PDC DOCKET BE RECONCILED?
+------------------------------------------------------
+
+Yes, but reconcile the individual cheques inside the docket, not only the
+whole docket.
+
+Example:
+
+  Docket PDC-45 contains three cheques: Rs.10,000, Rs.20,000 and Rs.30,000.
+  The bank clears the first two and returns the third.
+
+The correct result is:
+
+  Docket PDC-45 = PARTIALLY CLEARED
+  Cheque 1       = CLEARED / RECONCILED
+  Cheque 2       = CLEARED / RECONCILED
+  Cheque 3       = BOUNCED / RETURNED
+
+The docket becomes CLOSED only when every included cheque has a final outcome
+(cleared, bounced, cancelled, or otherwise formally resolved). One clearing
+date entered on the docket must not automatically mean every cheque passed.
+
+
+3. WHAT THE CURRENT SOFTWARE DOES TODAY
+----------------------------------------
+
+The following observations are from the present codebase:
+
+1. A receipt stores cheque number, cheque date, drawer bank and amount.
+
+2. The PDC Docket screen loads eligible cheque receipts by house bank and
+   cheque-date range, then saves copies of selected cheque details in the
+   PDC docket document.
+
+3. The docket has only document status ACTIVE/REVERSED. Its cheque rows do
+   not have a confirmed lifecycle status such as Pending, Deposited, Cleared
+   or Bounced.
+
+4. The existing "Cleared Dockets" dashboard card counts any docket where a
+   clearing date has been typed. The same date is copied onto cheque rows
+   while the docket is entered. Therefore it is an expected/planned clearing
+   date, not proof of a bank-confirmed clearance.
+
+5. The eligible-cheque lookup does not exclude a cheque that was already put
+   into another active docket. A cheque can therefore be selected twice if
+   staff create two dockets at the same time.
+
+6. PDC docket rows do not save the original receipt ID. Matching only by
+   cheque number is unsafe because cheque numbers can repeat across banks,
+   customers or years.
+
+7. On the current receipt posting path, a bank receipt debits the selected
+   bank/cash account at receipt-save time, even though the cheque may not have
+   cleared. The PDC docket itself does not create a balancing accounting entry.
+
+8. The current Cheque Bounce and PDC Docket routes are separate records; they
+   do not presently provide a full linked clear/bounce/unreconcile lifecycle.
+
+9. The PDC list filter named "PDC Type" offers Clearing/Collection/
+   Discounting, but the PDC entry stores Same Bank/Local Bank/Outside Bank in
+   clearingType. These are different concepts and the filter will be confusing
+   or fail to find the intended dockets.
+
+Conclusion: the current screen can prepare a deposit list, but it cannot
+reliably prove or record that a particular cheque has passed. It needs a
+cheque lifecycle and a bank-reconciliation feature.
+
+
+4. RECOMMENDED BUSINESS FLOW
+----------------------------
+
+Use these statuses for EACH cheque instrument:
+
+  RECEIVED / HELD       Cheque captured in the receipt; not yet submitted.
+  DRAFT_DOCKET          Added to a draft PDC docket; still editable.
+  PRESENTED             Submitted/deposited with the bank.
+  CLEARED               Bank has confirmed the credit.
+  BOUNCED               Bank returned or dishonoured the cheque.
+  CANCELLED             Cheque/docket was cancelled before clearance.
+  REPLACED              Optional future status when a replacement cheque is
+                        received; it links old and new cheques.
+  LEGACY_UNVERIFIED     Used only during migration of old records until staff
+                        verify their actual outcome.
+
+Recommended operational flow:
+
+  1. Enter Receipt
+     - Select payment mode: Cash, Online Transfer, or Cheque/PDC.
+     - For Cheque/PDC, make cheque number, cheque date, drawer bank and
+       selected collection bank mandatory.
+     - Create one Cheque Instrument record linked to the saved receipt.
+     - Initial status = RECEIVED / HELD.
+
+  2. Create PDC Docket
+     - Select only eligible RECEIVED / HELD cheques for the selected house
+       bank and date range.
+     - Save as DRAFT if the cheques have not physically gone to the bank.
+     - Use a separate "Mark Deposited / Present to Bank" action when they are
+       handed to the bank. That action changes each cheque to PRESENTED.
+     - After PRESENTED, the included cheque list and amount cannot be edited.
+       A correction must be a documented reversal/cancellation and replacement
+       action, not a silent edit.
+
+  3. Reconcile bank statement
+     - Import a CSV/Excel bank statement, or enter a statement line manually.
+     - The system suggests matches by house bank, cheque number, gross amount
+       and date window.
+     - User confirms the match. Record statement date, statement reference,
+       statement line ID, actual cleared date and user.
+     - Cheque status becomes CLEARED; docket status is recalculated.
+
+  4. Handle return/bounce
+     - Select the cheque and choose "Mark Bounced/Returned".
+     - Require actual return date, bank return reason/code and supporting
+       reference/memo.
+     - Reopen the relevant customer amount and allocations according to the
+       approved accounting policy. Record bank charges separately.
+     - Cheque status becomes BOUNCED; docket status is recalculated.
+
+  5. Unreconcile an incorrect match
+     - Only a user with an Unreconcile permission can do this.
+     - Require a reason. Retain the original reconciliation event as VOIDED.
+     - Clear the statement-match link, reverse the clearance journal if one
+       was posted, and return the cheque to PRESENTED.
+     - Do not allow unreconciliation after a later bounce/replacement event
+       without reversing those later events first.
+
+
+5. ACCOUNTING DESIGN: RECOMMENDED POLICY
+-----------------------------------------
+
+The recommended design is to add a control account, for example:
+
+  "Cheques in Hand / PDC Clearing"
+
+This prevents the actual bank balance from appearing higher before the bank
+has confirmed the cheque. The accountant should choose the final account codes
+and names.
+
+Recommended postings:
+
+  A. Cheque receipt is accepted
+       Dr  Cheques in Hand / PDC Clearing
+       Cr  Customer / Sundry Debtor
+
+     The receipt may provisionally reduce the customer balance, but reports
+     must clearly show "Cheque received, awaiting clearance" separately from
+     actual cleared bank money.
+
+  B. Cheque is presented in a PDC docket
+       No financial journal is necessary.
+       This is an operational change: HELD -> PRESENTED.
+
+  C. Cheque is confirmed cleared in bank reconciliation
+       Dr  Actual House Bank Account
+       Cr  Cheques in Hand / PDC Clearing
+
+  D. Cheque bounces after it was received but before it cleared
+       Dr  Customer / Sundry Debtor
+       Cr  Cheques in Hand / PDC Clearing
+
+     If the bank separately debits a return charge:
+       Dr  Bank Charges / Cheque Return Expense
+       Cr  Actual House Bank Account
+
+  E. Cleared cheque is unreconciled because the statement match was wrong
+       Dr  Cheques in Hand / PDC Clearing
+       Cr  Actual House Bank Account
+
+Important policy decision:
+
+Some businesses do not consider an invoice paid until a cheque clears. If this
+is the chosen policy, invoice allocation must remain pending until clearing.
+The recommended approach above is less disruptive to the current system:
+allocate on receipt, clearly label it as pending cheque collection, then reopen
+it if the cheque bounces. The business and accountant must select one policy
+before development; both must not be mixed.
+
+The current software instead debits the selected bank as soon as the cheque
+receipt is saved. That is acceptable only if the company deliberately treats
+the selected account as a clearing account, not as the actual bank balance.
+For reliable bank reconciliation, change new cheque receipts to use the PDC
+Clearing account. Do not retrospectively change old journals without an
+accountant-approved migration and reconciliation exercise.
+
+
+6. DATA MODEL TO ADD
+--------------------
+
+Do not make the PDC docket's copied cheque array the source of truth. Add a
+separate source-of-truth collection/table, for example T_ChequeInstrument.
+
+T_ChequeInstrument (one row per cheque receipt)
+  - _id / chequeInstrumentId
+  - distributorId, firmId, company/branch if used
+  - sourceReceiptId (required and unique within firm)
+  - receipt series/no/date; party ID/name (snapshots for display)
+  - chequeNo, chequeDate, grossAmount
+  - drawer bank, branch, MICR
+  - houseBankAccountId and houseBankAccountName
+  - currentDocketId (blank when not docketed)
+  - status (the lifecycle status listed above)
+  - expectedClearingDate (planned; optional)
+  - presentedDate, actualClearanceDate, returnDate
+  - currentReconciliationId
+  - returnReasonCode, returnReason, bankReference
+  - optimistic version / updated timestamp
+
+T_ChequeLifecycleEvent (append-only audit history)
+  - chequeInstrumentId
+  - event type: RECEIVED, DOCKETED, PRESENTED, CLEARED, BOUNCED,
+    CANCELLED, UNRECONCILED, REPLACED
+  - fromStatus, toStatus, effectiveDate
+  - docketId, reconciliationMatchId, statementLineId where relevant
+  - journal source/IDs created by this event
+  - reason, user ID, created date
+
+Extend T_PDCDocket
+  - documentStatus: DRAFT, PRESENTED, PARTIALLY_CLEARED, CLOSED, CANCELLED
+  - expectedClearingDate (rename current ambiguous clearingDate)
+  - actual completion date (derived or stored as audit snapshot)
+  - cheque rows should include chequeInstrumentId and sourceReceiptId.
+  - row statuses should be display snapshots only; the instrument remains the
+    source of truth.
+
+Bank reconciliation records
+  - T_BankStatementImport: bank account, source file, hash, period, importer,
+    imported date and status.
+  - T_BankStatementLine: import ID, line number, transaction date, value date,
+    amount, debit/credit, narration and bank reference.
+  - T_BankReconciliationMatch: statement line <-> cheque instrument mapping,
+    matched gross amount, match method (automatic/manual), confirmation user
+    and status ACTIVE/VOIDED.
+
+Why a separate match table is useful:
+  - A statement may show each cheque separately, or show one combined docket
+    amount.
+  - A combined line can then be allocated to several cheques safely.
+  - A cheque cannot be matched twice, and a bank-statement line cannot be
+    over-allocated.
+
+Essential database rules/indexes
+  - Unique: firm + sourceReceiptId for an instrument.
+  - An active instrument can belong to only one active/draft/presented docket.
+  - An active cheque can have only one active clearance reconciliation.
+  - Unique: bank-statement import + source line number.
+  - All records must be filtered by authenticated distributorId and firmId;
+    never take tenant IDs from the browser as authority.
+  - Amounts must be positive decimal currency values; dates must be valid.
+
+
+7. SCREENS AND MENU LOCATIONS
+-----------------------------
+
+A. Receipt screen (Transactions > Receipt)
+   Add:
+   - Payment mode / instrument type.
+   - Cheque lifecycle badge: Held, Presented, Cleared, Bounced, etc.
+   - Link to the PDC docket and reconciliation record.
+   - Warning: "This receipt is linked to a presented/cleared cheque; use the
+     cheque workflow instead of editing or deleting it."
+
+B. PDC Docket screen (Transactions > PDC Docket)
+   Keep this as the workbench for preparing and depositing batches.
+   Add:
+   - Save Draft and Mark Deposited actions.
+   - Cheque Status and Actual Clearance Date columns.
+   - A "Manage / Reconcile Cheques" action that opens the cheque-level view.
+   - Docket status: Draft, Presented, Partially Cleared, Closed, Cancelled.
+   - A separate Expected Clearing Date field; do not label it just "Clearing
+     Date" because it is not confirmation.
+   - Filters: House Bank, Docket Status, Cheque Status, Deposit Date, Expected
+     Date, Actual Cleared Date, Party, Cheque Number.
+
+C. New screen: Accounts > Bank Reconciliation
+   This should be the main place to confirm passed cheques.
+   Layout:
+   - Choose house bank and statement date range.
+   - Import bank statement / add manual statement line.
+   - Left: unmatched statement lines.
+   - Right: ERP presented cheque candidates.
+   - Suggested match / Confirm / Split allocation / Mark Returned buttons.
+   - Reconciled, unmatched, amount-difference and duplicate-match totals.
+   - "Unreconcile" only for permitted users and only with a reason.
+
+D. Reports
+   Add:
+   - PDC register: Held, Presented, Cleared, Bounced, overdue.
+   - Docket-wise clearance report with individual cheque outcome.
+   - Bank reconciliation statement: bank-book balance, statement balance,
+     matched amount and outstanding cheques.
+   - Cheque bounce report with reasons/charges/recovery status.
+   - Customer outstanding report with separate "pending cheque" amount.
+
+
+8. BACKEND CHANGES IN THIS PROJECT
+----------------------------------
+
+Main affected files/modules
+
+  backend/transaction.js
+    - Current Receipt, PDCDocket and ChequeBounce schemas and routes are here.
+    - Add the Cheque Instrument model/service and lifecycle routes.
+    - Change receipt create/edit/reversal validation for linked cheques.
+    - Change PDC create/update/delete behaviour to use lifecycle service inside
+      a database transaction.
+    - Do not allow a posted/cleared docket's included cheque rows to be edited.
+
+  backend/pdcEligibleCheques.js
+    - Return sourceReceiptId/chequeInstrumentId, not only display fields.
+    - Query only HELD cheques that match the bank/date criteria.
+    - Exclude cheques already locked in another active docket.
+    - Keep Same Bank/Local/Outside Bank only as routing/clearing classification;
+      it is not a reconciliation status.
+
+  backend/pdcDocketUpdate.js
+    - Allow only safe header changes for a DRAFT docket.
+    - Never accept client-submitted cleared/bounced status or totals as truth.
+    - Calculate totals from validated linked instruments on the server.
+
+  New backend module, suggested: backend/chequeLifecycle.js
+    - Validate allowed state transitions.
+    - Reserve/release a cheque for a docket atomically.
+    - Post/reverse approved journals.
+    - Write lifecycle and audit events.
+
+  New backend module, suggested: backend/bankReconciliation.js
+    - Statement import validation and duplicate-file protection.
+    - Matching rules, allocation validation, confirm and unreconcile actions.
+    - Reconciliation totals and exception report.
+
+  backend/accounting.js
+    - Add balanced, idempotent journal source types such as
+      CHEQUE_CLEARANCE, CHEQUE_BOUNCE and CHEQUE_UNRECONCILE.
+    - Use the same reversal protections already used for accounting source
+      journals; do not directly alter historical journal lines.
+
+  Permission configuration / security router
+    - Add a BANK_RECONCILIATION feature with view, import, match, unmatch and
+      close permissions.
+    - Add a PDC_DOCKET action for present/deposit and restrict cancellation of
+      presented dockets.
+
+  src/Transaction.jsx
+    - Update PDC list/form and Receipt form with the fields/actions described
+      in section 7.
+    - Replace current clearing-date-based "Cleared Dockets" counter with a
+      count derived from cheque lifecycle status.
+    - Correct the PDC Type filter mismatch: either filter clearingType using
+      Same/Local/Outside Bank values, or create a genuine PDC purpose field.
+
+  New UI component, suggested: src/BankReconciliation.jsx
+    - The dedicated statement matching screen, loaded from the Accounts menu.
+
+
+9. API DESIGN (SUGGESTED)
+-------------------------
+
+Use explicit commands rather than a generic edit that lets the browser assign
+any status:
+
+  GET  /api/cheques?status=HELD&houseBankId=...
+  GET  /api/cheques/:id/history
+  POST /api/pdc-docket                         Create draft docket
+  POST /api/pdc-docket/:id/present             Mark selected draft cheques
+                                               as presented
+  POST /api/pdc-docket/:id/cancel              Cancel eligible draft docket
+
+  POST /api/bank-reconciliation/import         Import statement
+  GET  /api/bank-reconciliation/candidates     Get safe suggested matches
+  POST /api/bank-reconciliation/matches        Confirm match(es) / clear
+  POST /api/bank-reconciliation/matches/:id/void
+                                               Unreconcile with reason
+  POST /api/cheques/:id/bounce                 Record returned cheque
+
+Every write must:
+  - authenticate and apply tenant scope from the server session;
+  - validate current status and expected document version;
+  - use a database transaction for status, match, journal and audit-event
+    changes together;
+  - be idempotent/retry-safe;
+  - return a clear conflict message if another user processed the cheque
+    first.
+
+
+10. MATCHING RULES AND SAFETY CONTROLS
+--------------------------------------
+
+Automatic match suggestions may use:
+  1. same house bank;
+  2. same credit/debit direction;
+  3. exact gross amount;
+  4. normalized cheque number, if the statement contains one;
+  5. a configurable date tolerance around deposit/expected clearing date.
+
+Automatic matching must only suggest. The system should require confirmation
+when there are multiple candidates, an amount mismatch, a missing cheque
+number or a combined docket credit.
+
+Hard controls:
+  - Never mark a cheque CLEARED merely because an expected clearing date was
+    entered.
+  - Never identify a cheque solely with chequeNo; use instrument/receipt ID.
+  - Do not allow the same cheque in two current dockets.
+  - Do not allow a new match after a cheque is cleared/bounced/cancelled.
+  - Do not change a cleared amount by editing a docket.
+  - Require return reason and return date for bounced cheques.
+  - Require unreconcile reason and authority; retain the original event.
+  - Block changes in a closed accounting period or use an approved adjustment
+    method. Never bypass period control.
+  - Keep import file hash and statement line number so the same statement is
+    not imported twice.
+  - Record user, time, previous state and new state for every lifecycle event.
+
+
+11. WHAT TO DO WITH OLD RECEIPTS AND EXISTING PDC DOCKETS
+----------------------------------------------------------
+
+Do not declare old cheques cleared just because their docket has a clearing
+date. In the current design, that date may be only a planned date.
+
+Safe migration plan:
+
+  1. Take a verified database backup and run migration first on a copy.
+
+  2. Create a Cheque Instrument for every existing active cheque receipt.
+     Give it status LEGACY_UNVERIFIED unless reliable evidence establishes its
+     outcome.
+
+  3. Link a historic docket row only when it matches exactly to one receipt by
+     tenant, receipt number/ID, cheque number, date, amount and bank. Send
+     ambiguous cases to an exception report for manual review.
+
+  4. Import/review the relevant bank statements to mark genuine historical
+     clearances or bounces. Maintain a migration decision log.
+
+  5. Reconcile the opening balance of the new PDC Clearing control account.
+     Existing receipts already debit the bank account, so an accountant must
+     approve any adjustment approach. Do not mass-create clearance journals
+     for historical cheques or the bank balance can be doubled.
+
+  6. Turn on the new receipt/PDC lifecycle only after the migration exceptions
+     and opening controls are reviewed and signed off.
+
+
+12. IMPLEMENTATION PHASES
+-------------------------
+
+Phase 0 - Business decisions (required before coding)
+  - Approve cheque accounting policy: provisional allocation or allocation only
+    after clearing.
+  - Approve PDC Clearing and Bank Charges account codes.
+  - Define which roles can present, clear, bounce and unreconcile.
+  - Obtain example bank statement formats from each bank.
+  - Define closed-period and historical correction policy.
+
+Phase 1 - Data foundation and read-only visibility
+  - Add Cheque Instrument and event models/indexes.
+  - Backfill in a test copy with LEGACY_UNVERIFIED status.
+  - Add receipt/PDC status badges and PDC register report.
+  - No new accounting posting changes yet.
+
+Phase 2 - Safe docket lifecycle
+  - Change eligible-cheque lookup to use instruments and server-side locking.
+  - Add Draft, Present, Cancel and partial-status calculation.
+  - Lock presented docket rows from normal edit/delete.
+
+Phase 3 - Bank reconciliation
+  - Add statement import/manual entry, matching, confirmation and exception
+    review.
+  - Add clear and unreconcile events with permissions and audit logs.
+  - Start with one bank and sample statements before enabling all banks.
+
+Phase 4 - Accounting integration and bounce flow
+  - Move new cheque receipt accounting to PDC Clearing account after accountant
+    approval.
+  - Add clearance, bounce, charge and unreconcile postings.
+  - Reopen customer allocations safely on bounce.
+
+Phase 5 - Migration, reports and release controls
+  - Resolve legacy exceptions and reconcile opening controls.
+  - Release reports, training and period-close controls.
+  - Monitor daily reconciliation exceptions after go-live.
+
+
+13. ACCEPTANCE TESTS BEFORE RELEASE
+-----------------------------------
+
+1. Create a cheque receipt; it appears as HELD and only once in eligible PDC
+   cheques.
+
+2. Add it to a draft docket. A second user cannot add the same cheque to a
+   different active docket.
+
+3. Present a docket. The cheque changes to PRESENTED and the docket cannot be
+   silently edited.
+
+4. Match one statement line to one cheque. It becomes CLEARED, saves bank
+   reference/date and posts exactly one clearance journal.
+
+5. Clear two of three docket cheques. The docket reads PARTIALLY CLEARED;
+   totals by status are correct.
+
+6. Match a combined statement deposit to several docket cheques. Allocation
+   cannot exceed the statement line or cheque amounts.
+
+7. Bounce an uncleared cheque. The customer/outstanding position and clearing
+   account are restored according to approved policy; duplicate bounce is
+   blocked.
+
+8. Unreconcile a mistaken clearance. The original event remains visible,
+   the reversal journal is balanced, and the cheque returns to PRESENTED.
+
+9. Attempt to unreconcile with no permission, no reason, or a closed period;
+   all attempts are blocked.
+
+10. Edit or reverse a receipt linked to a presented/cleared cheque; the system
+    blocks it and tells the user which workflow to use.
+
+11. Test two firms with identical cheque numbers; neither can view or alter
+    the other's data.
+
+12. Import the same statement file twice; duplicate lines are not recreated.
+
+13. Reconcile totals: PDC Clearing control account, outstanding presented
+    cheques, bank statement matches, bounced amounts and bank ledger all agree.
+
+
+14. DAILY USER PROCESS AFTER IMPLEMENTATION
+-------------------------------------------
+
+  Morning:
+    - Enter cheque/PDC receipts as received.
+
+  When sending cheques to the bank:
+    - Create/complete PDC docket and Mark Deposited.
+
+  When bank statement or confirmation arrives:
+    - Open Accounts > Bank Reconciliation.
+    - Select the house bank and period.
+    - Confirm suggested matches or manually match verified items.
+    - Mark returned cheques with the bank return memo/reason.
+
+  End of day:
+    - Review unmatched presented cheques, overdue cheques, bounced cheques,
+      duplicate/amount-difference exceptions and unreconciled bank lines.
+
+  Month end:
+    - Finalize bank reconciliation only after statement balance, bank ledger,
+      PDC Clearing balance and pending-cheque register agree.
+
+
+15. FINAL RECOMMENDATION
+------------------------
+
+Build this as a cheque-level lifecycle plus a dedicated Bank Reconciliation
+screen. Keep PDC Docket as a deposit batch, not as proof of payment.
+
+The correct user action to mark a passed cheque should be:
+
+  Accounts > Bank Reconciliation > match bank-statement line > Confirm Clear
+
+not merely typing a clearing date in the PDC Docket.
+
+That design supports partial clearance, cheque bounce, audit history, correct
+bank balances and a controlled Unreconcile feature.

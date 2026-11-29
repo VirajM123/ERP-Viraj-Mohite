@@ -1,5 +1,18 @@
 const clean = (value) => String(value ?? "").trim().toLowerCase();
 
+// Older dockets did not save a receipt ID. Their receipt number and cheque
+// number are the best available link; do not rely on cheque number alone.
+export const docketRowMatchesReceipt = (row, receipt) => {
+  if (row.receiptId) return String(row.receiptId) === String(receipt._id);
+  return Boolean(String(row.receiptNo || "").trim() && String(row.chequeNo || "").trim()) &&
+    String(row.receiptNo).trim() === String(receipt.rno || "").trim() &&
+    clean(row.chequeNo) === clean(receipt.chequeNo);
+};
+
+export const receiptUsedInDockets = (receipt, dockets, excludeDocketId = "") =>
+  dockets.some((docket) => String(docket._id) !== String(excludeDocketId) &&
+    docket.status !== "REVERSED" && (docket.cheques || []).some((row) => docketRowMatchesReceipt(row, receipt)));
+
 export const normalizePdcChequeDate = (value) => {
   const rawValue = String(value ?? "").trim();
   if (!rawValue) return "";
@@ -36,6 +49,7 @@ export const buildEligiblePdcChequeRows = (receipts, criteria = {}) => {
     })
     .map((receipt, index) => ({
       id: receipt._id || receipt.id || `${receipt.rno || "REC"}-${index}`,
+      receiptId: String(receipt._id || receipt.id || ""),
       srNo: index + 1,
       chequeNo: receipt.chequeNo || "",
       chequeDate: receipt.chequeDate || "",

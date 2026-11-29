@@ -19,6 +19,7 @@ const POSTING_ROLES = [
   ["CASH", "Cash"],
   ["BANK", "Bank"],
   ["BANK_CHARGES", "Bank charges"],
+  ["PDC_CLEARING", "PDC clearing"],
 ];
 
 export default function ChartOfAccountsSetup({ onClose }) {

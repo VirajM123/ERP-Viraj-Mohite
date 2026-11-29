@@ -5,7 +5,8 @@ import { postBalancedJournal } from "./accounting.js";
 import { writeAuditEvent } from "./audit.js";
 import { openingOutstanding, openingBillRows, allocateOpening, releaseOpening, reverseOpeningAwareJournal } from './openingBalances.js';
 import { buildPdcDocketUpdate } from "./pdcDocketUpdate.js";
-import { buildEligiblePdcChequeRows, normalizePdcChequeDate } from "./pdcEligibleCheques.js";
+import { buildEligiblePdcChequeRows, normalizePdcChequeDate, receiptUsedInDockets } from "./pdcEligibleCheques.js";
+import { ChequeInstrument, BankReconciliationMatch, BankStatementLine } from "./bankReconciliationModels.js";
 
 export const paymentAmountFromBody = (body) => {
   const amount = Number(body.amount ?? body.drAmt ?? body.crAmt ?? body.summary?.totalDrAmt ?? 0);
@@ -95,6 +96,7 @@ const receiptSchema = new mongoose.Schema(
 
         chequeNo: String,
         chequeDate: String,
+        pdcDocketId: { type: String, default: "" },
 
         drawerBankId: String,
         drawerBankName: String,
@@ -325,6 +327,7 @@ const pdcDocketSchema = new mongoose.Schema({
     cheques: [
         {
             srNo: Number,
+            receiptId: String,
             chequeNo: String,
             chequeDate: String,
             amount: Number,
@@ -376,6 +379,57 @@ const ChequeBounce =
 const Receipt =
     mongoose.models.T_Receipt ||
     mongoose.model("T_Receipt", receiptSchema);
+
+// Read-only reconciliation register. Historical receipts remain unverified
+// until a bank statement has been reviewed; a docket date is not proof of clearance.
+router.get("/bank-reconciliation/banks", securityRouter.authorizeRequest("TRANSACTIONS", "BANK_RECONCILIATION", "view"), async (req, res) => {
+  try {
+    const banks = await Receipt.distinct("bankCash", tenantFilter(req, { status: { $ne: "REVERSED" }, chequeNo: { $nin: [null, ""] } }));
+    res.set("Cache-Control", "no-store");
+    res.json({ success: true, banks: banks.map(value => String(value || "").trim()).filter(value => value && !/^cash$/i.test(value)).sort((a, b) => a.localeCompare(b)) });
+  } catch (error) {
+    console.error("Bank reconciliation bank lookup error:", error);
+    res.status(500).json({ success: false, message: "Unable to load banks." });
+  }
+});
+
+router.get("/bank-reconciliation/register", securityRouter.authorizeRequest("TRANSACTIONS", "BANK_RECONCILIATION", "view"), async (req, res) => {
+  try {
+    const bank = String(req.query.bank || "").trim();
+    if (!bank || bank.length > 200) return res.status(400).json({ success: false, message: "Select a bank." });
+    const receipts = await Receipt.find(tenantFilter(req, { bankCash: bank, status: { $ne: "REVERSED" }, chequeNo: { $nin: [null, ""] } }))
+      .select("rno billSeries receiptDate chequeNo chequeDate receiptAmount partyName bankCash pdcDocketId")
+      .sort({ receiptDate: -1, _id: -1 }).limit(201).lean();
+    const visible = receipts.slice(0, 200);
+    const instruments = await ChequeInstrument.find(tenantFilter(req, { sourceReceiptId: { $in: visible.map(row => row._id) } })).lean();
+    const byReceipt = new Map(instruments.map(row => [String(row.sourceReceiptId), row]));
+    const docketIds = [...new Set(visible.map(row => String(byReceipt.get(String(row._id))?.currentDocketId || row.pdcDocketId || "")).filter(id => mongoose.isValidObjectId(id)))];
+    const dockets = docketIds.length ? await PDCDocket.find(tenantFilter(req, { _id: { $in: docketIds } })).select("docSeries docVNo status").lean() : [];
+    const byDocket = new Map(dockets.map(docket => [String(docket._id), docket]));
+    const matches = await BankReconciliationMatch.find(tenantFilter(req, { chequeInstrumentId: { $in: instruments.map(row => row._id) } })).sort({ createdAt: -1 }).lean();
+    const lines = await BankStatementLine.find(tenantFilter(req, { _id: { $in: matches.map(row => row.statementLineId) } })).select("statementDate reference").lean();
+    const byLine = new Map(lines.map(row => [String(row._id), row]));
+    const byInstrument = new Map();
+    for (const match of matches) {
+      const key = String(match.chequeInstrumentId);
+      const history = byInstrument.get(key) || [];
+      const statement = byLine.get(String(match.statementLineId));
+      history.push({ id: match._id, status: match.status, confirmedBy: match.confirmedBy, createdAt: match.createdAt, voidedBy: match.voidedBy, voidedAt: match.voidedAt, voidReason: match.voidReason, statementDate: statement?.statementDate || "", reference: statement?.reference || "" });
+      byInstrument.set(key, history);
+    }
+    const data = visible.map(row => {
+      const instrument = byReceipt.get(String(row._id));
+      const docket = byDocket.get(String(instrument?.currentDocketId || row.pdcDocketId || ""));
+      const docketNumber = docket ? `${docket.docSeries || "PDC"}-${docket.docVNo || ""}${docket.status === "REVERSED" ? " (reversed)" : ""}` : "";
+      return { ...row, docketNumber, status: instrument?.status || "LEGACY_UNVERIFIED", clearanceDate: instrument?.actualClearanceDate || "", history: instrument ? byInstrument.get(String(instrument._id)) || [] : [] };
+    });
+    res.set("Cache-Control", "no-store");
+    res.json({ success: true, data, truncated: receipts.length > 200 });
+  } catch (error) {
+    console.error("Bank reconciliation register error:", error);
+    res.status(500).json({ success: false, message: "Unable to load the bank reconciliation register." });
+  }
+});
 
 /* ==========================
    FIND CHEQUE DETAILS REPORT
@@ -3582,6 +3636,61 @@ router.delete(
    small, current set of cheques, not every receipt ever loaded into browser
    state.  Tenant scope always comes from the authenticated request.
    ========================================================= */
+const pdcError = (message, statusCode = 409) => Object.assign(new Error(message), { statusCode });
+
+// Resolve submitted rows against the authenticated firm's receipts. Older
+// dockets have no receiptId, so accept their receipt number + cheque number
+// only when they identify exactly one receipt.
+const resolvePdcReceipts = async (req, rows, session) => {
+  const resolved = [];
+  for (const row of rows) {
+    const id = String(row.receiptId || "").trim();
+    let matches;
+    if (id) {
+      if (!mongoose.isValidObjectId(id)) throw pdcError("Invalid receipt reference in the docket.", 400);
+      matches = await Receipt.find(tenantFilter(req, { _id: id, status: { $ne: "REVERSED" } })).session(session).lean();
+    } else {
+      const number = Number(row.receiptNo);
+      const chequeNo = String(row.chequeNo || "").trim();
+      if (!number || !chequeNo) throw pdcError("A cheque cannot be linked to a receipt. Review the docket before saving.");
+      const escaped = chequeNo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      matches = await Receipt.find(tenantFilter(req, { rno: number, chequeNo: new RegExp(`^\\s*${escaped}\\s*$`, "i"), status: { $ne: "REVERSED" } })).session(session).lean();
+    }
+    if (matches.length !== 1) throw pdcError("A cheque could not be linked to exactly one active receipt. Review the receipt and docket.");
+    if (!String(matches[0].chequeNo || "").trim() || !Number.isFinite(Number(matches[0].receiptAmount)) || Number(matches[0].receiptAmount) <= 0) {
+      throw pdcError("The linked receipt must have a cheque number and a positive amount.", 400);
+    }
+    if (resolved.some((item) => String(item._id) === String(matches[0]._id))) throw pdcError("The same receipt cheque was selected more than once.");
+    resolved.push(matches[0]);
+  }
+  return resolved;
+};
+
+const reservePdcReceipts = async (req, rows, docketId, session) => {
+  const receipts = await resolvePdcReceipts(req, rows, session);
+  const docketIdText = String(docketId);
+  const activeDockets = receipts.length ? await PDCDocket.find(tenantFilter(req, {
+    status: { $ne: "REVERSED" }, _id: { $ne: docketId },
+    $or: [{ "cheques.receiptId": { $in: receipts.map((r) => String(r._id)) } }, { "cheques.receiptNo": { $in: receipts.map((r) => r.rno) } }],
+  })).select("cheques status").session(session).lean() : [];
+  for (let index = 0; index < receipts.length; index++) {
+    const receipt = receipts[index];
+    if (receiptUsedInDockets(receipt, activeDockets)) throw pdcError(`Cheque ${receipt.chequeNo} is already included in another active PDC docket.`);
+    const locked = await Receipt.updateOne(tenantFilter(req, {
+      _id: receipt._id, status: { $ne: "REVERSED" },
+      $or: [{ pdcDocketId: { $exists: false } }, { pdcDocketId: "" }, { pdcDocketId: null }, { pdcDocketId: docketIdText }],
+    }), { $set: { pdcDocketId: docketIdText } }, { session });
+    if (locked.matchedCount !== 1) throw pdcError(`Cheque ${receipt.chequeNo} is already included in another active PDC docket.`);
+    Object.assign(rows[index], {
+      receiptId: String(receipt._id), receiptNo: receipt.rno,
+      receiptSeries: receipt.billSeries || "REC", chequeNo: receipt.chequeNo,
+      chequeDate: receipt.chequeDate, amount: Number(receipt.receiptAmount || 0),
+      receiptTrnBank: receipt.drawerBankName || "", partyCode: receipt.partyId || "", partyName: receipt.partyName || "",
+    });
+  }
+  return receipts;
+};
+
 router.get(
   "/pdc-docket/eligible-cheques",
   securityRouter.authorizeRequest("TRANSACTIONS", "PDC_DOCKET", "view"),
@@ -3617,7 +3726,15 @@ router.get(
         .sort({ chequeDate: 1, rno: 1, _id: 1 })
         .lean();
 
-      const data = buildEligiblePdcChequeRows(receipts, {
+      const editDocketId = String(req.query.docketId || "").trim();
+      if (editDocketId && !mongoose.isValidObjectId(editDocketId)) return res.status(400).json({ success: false, message: "Invalid PDC docket." });
+      if (editDocketId && !(await PDCDocket.exists(tenantFilter(req, { _id: editDocketId, status: { $ne: "REVERSED" } })))) return res.status(404).json({ success: false, message: "PDC docket not found." });
+      const dockets = receipts.length ? await PDCDocket.find(tenantFilter(req, {
+        status: { $ne: "REVERSED" },
+        $or: [{ "cheques.receiptId": { $in: receipts.map((receipt) => String(receipt._id)) } }, { "cheques.receiptNo": { $in: receipts.map((receipt) => receipt.rno) } }],
+      })).select("cheques status").lean() : [];
+      const available = receipts.filter((receipt) => !receiptUsedInDockets(receipt, dockets, editDocketId));
+      const data = buildEligiblePdcChequeRows(available, {
         houseBank,
         fromDate,
         toDate,
@@ -3641,6 +3758,7 @@ router.post(
   "/pdc-docket",
   securityRouter.authorizeRequest("TRANSACTIONS", "PDC_DOCKET", "add"),
   async (req, res) => {
+    const session = await mongoose.startSession();
     try {
         const distributorId = req.auth.distributorId, firmId = req.auth.firmId, docSeries = String(req.body.docSeries || "PDC").trim();
         const last = await PDCDocket.findOne({ distributorId, firmId, docSeries }).sort({ docVNo: -1 }).lean();
@@ -3648,7 +3766,14 @@ router.post(
         const docVNo = req.body._desktopImport === true && importedDocVNo > 0
           ? importedDocVNo
           : await nextDocumentNumber({ distributorId, firmId, documentType: "PDC_DOCKET", series: docSeries, documentDate: req.body.pdcDate || req.body.docDate, minimumValue: Number(last?.docVNo || 0) });
-        const data = await PDCDocket.create({ ...req.body, distributorId, firmId, docSeries, docVNo });
+        let data;
+        await session.withTransaction(async () => {
+          const docketId = new mongoose.Types.ObjectId();
+          const rows = Array.isArray(req.body.cheques) ? req.body.cheques.map((row) => ({ ...row })) : [];
+          await reservePdcReceipts(req, rows, docketId, session);
+          const totals = rows.length ? { totalCheques: rows.length, totalAmount: Number(rows.reduce((sum, row) => sum + row.amount, 0).toFixed(2)) } : {};
+          [data] = await PDCDocket.create([{ ...req.body, ...totals, _id: docketId, cheques: rows, distributorId, firmId, docSeries, docVNo }], { session });
+        });
 
         res.status(201).json({
             success: true,
@@ -3657,12 +3782,12 @@ router.post(
 
     } catch (err) {
 
-        res.status(500).json({
+        res.status(err.statusCode || 500).json({
             success: false,
             message: err.message
         });
 
-    }
+    } finally { await session.endSession(); }
 });
 /* ==========================
    UPDATE PDC DOCKET
@@ -3676,6 +3801,7 @@ router.put(
     "edit"
   ),
   async (req, res) => {
+    const session = await mongoose.startSession();
     try {
       const pdcId = String(req.params.id || "").trim();
 
@@ -3736,15 +3862,16 @@ router.put(
         docVNo,
       }, { distributorId, firmId });
 
-      const updated =
-        await PDCDocket.findOneAndUpdate(
-          tenantFilter(req, { _id: pdcId }),
-          updateData,
-          {
-            new: true,
-            runValidators: true
-          }
-        );
+      let updated;
+      await session.withTransaction(async () => {
+        const current = await PDCDocket.findOne(tenantFilter(req, { _id: pdcId, status: { $ne: "REVERSED" } })).session(session);
+        if (!current) throw pdcError("PDC docket not found or already reversed.", 404);
+        const receipts = await reservePdcReceipts(req, updateData.cheques, current._id, session);
+        updateData.totalCheques = updateData.cheques.length;
+        updateData.totalAmount = Number(updateData.cheques.reduce((sum, row) => sum + row.amount, 0).toFixed(2));
+        await Receipt.updateMany(tenantFilter(req, { pdcDocketId: pdcId, _id: { $nin: receipts.map((receipt) => receipt._id) } }), { $set: { pdcDocketId: "" } }, { session });
+        updated = await PDCDocket.findOneAndUpdate(tenantFilter(req, { _id: pdcId, status: { $ne: "REVERSED" } }), updateData, { new: true, runValidators: true, session });
+      });
 
       res.json({
         success: true,
@@ -3757,12 +3884,12 @@ router.put(
 
       console.error(err);
 
-      res.status(500).json({
+      res.status(err.statusCode || 500).json({
         success: false,
         message: err.message
       });
 
-    }
+    } finally { await session.endSession(); }
   }
 );
 router.get(
@@ -4330,16 +4457,18 @@ router.delete(
   "/pdc-docket/:id",
   securityRouter.authorizeRequest("TRANSACTIONS", "PDC_DOCKET", "delete"),
   async (req, res) => {
+    const session = await mongoose.startSession();
     try {
-
-        const docket = await PDCDocket.findOneAndUpdate(
+        let docket;
+        await session.withTransaction(async () => {
+        docket = await PDCDocket.findOneAndUpdate(
             tenantFilter(req, { _id: req.params.id, status: { $ne: "REVERSED" } }),
             { $set: { status: "REVERSED" } },
-            { new: true }
+            { new: true, session }
         );
-        if (!docket) {
-            return res.status(404).json({ success: false, message: "PDC Docket not found or already reversed." });
-        }
+        if (!docket) throw pdcError("PDC Docket not found or already reversed.", 404);
+        await Receipt.updateMany(tenantFilter(req, { pdcDocketId: String(docket._id) }), { $set: { pdcDocketId: "" } }, { session });
+        });
 
         res.json({
             success: true,
@@ -4348,12 +4477,12 @@ router.delete(
 
     } catch (err) {
 
-        res.status(500).json({
+        res.status(err.statusCode || 500).json({
             success: false,
             message: err.message
         });
 
-    }
+    } finally { await session.endSession(); }
 });
 
 router.post(

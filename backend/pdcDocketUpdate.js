@@ -12,6 +12,7 @@ const docketFields = [
 ];
 
 const chequeFields = [
+  "receiptId",
   "srNo",
   "chequeNo",
   "chequeDate",

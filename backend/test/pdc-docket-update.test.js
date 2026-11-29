@@ -17,3 +17,8 @@ test("PDC docket update only includes schema fields and authenticated tenant sco
   });
   assert.equal(Object.prototype.polluted, undefined);
 });
+
+test("PDC edits retain the source receipt ID for each cheque", () => {
+  const update = buildPdcDocketUpdate({ cheques: [{ receiptId: "receipt-1", chequeNo: "123" }] }, { distributorId: "DIST", firmId: "FIRM" });
+  assert.deepEqual(update.cheques, [{ receiptId: "receipt-1", chequeNo: "123" }]);
+});

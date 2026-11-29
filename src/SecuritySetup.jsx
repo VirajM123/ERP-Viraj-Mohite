@@ -278,6 +278,12 @@ const DEFAULT_OPERATION_GROUPS = [
                 module: "TRANSACTIONS",
                 operation: "CHEQUE_BOUNCE",
             },
+            {
+                id: "transaction-bank-reconciliation",
+                name: "Bank Reconciliation / Unreconciliation",
+                module: "TRANSACTIONS",
+                operation: "BANK_RECONCILIATION",
+            },
         ],
     },
     {

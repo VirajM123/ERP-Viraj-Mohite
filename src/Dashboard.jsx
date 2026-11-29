@@ -14495,7 +14495,8 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         "Journal Voucher",
         "Contra",
         "Payment",
-        "Collection Voucher"
+        "Collection Voucher",
+        "Bank Reconciliation / Unreconciliation"
       ]
     },
 
@@ -62167,7 +62168,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                               {item}
                             </span>
 
-                            {(key !== "tools" ||
+                            {item !== "Bank Reconciliation / Unreconciliation" && (key !== "tools" ||
                               item === "Company Wise Series Setup" ||
                               item === "Batch Lock and Change Sales Rate") && (
                               <span

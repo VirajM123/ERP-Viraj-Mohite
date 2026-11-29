@@ -5,7 +5,7 @@ export const ACCOUNT_TYPES = ["ASSET", "LIABILITY", "EQUITY", "INCOME", "EXPENSE
 export const NORMAL_SIDES = ["DEBIT", "CREDIT"];
 export const CASH_BANK_TYPES = ["NONE", "CASH", "BANK"];
 export const TAX_CONTROL_TYPES = ["NONE", "GST_INPUT", "GST_OUTPUT"];
-export const POSTING_ROLES = ["SERVICE_REVENUE", "OUTPUT_GST", "CASH", "BANK", "BANK_CHARGES"];
+export const POSTING_ROLES = ["SERVICE_REVENUE", "OUTPUT_GST", "CASH", "BANK", "BANK_CHARGES", "PDC_CLEARING"];
 
 const chartAccountSchema = new mongoose.Schema({
   distributorId: { type: String, required: true },
@@ -68,6 +68,9 @@ export function validateChartAccountMapping(value = {}) {
   }
   if (mapping.postingRole === "BANK_CHARGES" && mapping.accountType !== "EXPENSE") {
     invalid("The bank charges posting role requires an expense account.");
+  }
+  if (mapping.postingRole === "PDC_CLEARING" && (mapping.accountType !== "ASSET" || mapping.normalSide !== "DEBIT" || mapping.cashBankType !== "NONE" || mapping.taxControlType !== "NONE")) {
+    invalid("The PDC clearing role requires a debit-balance asset that is not a bank or tax account.");
   }
   return mapping;
 }
