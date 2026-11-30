@@ -415,7 +415,7 @@ export default function createP0FeaturesRouter(securityRouter) {
         const voucher = await JournalVoucher.findOne(tenant(req, { _id: req.params.id, status: "POSTED" })).session(session);
         if (!voucher) throw Object.assign(new Error("Journal Voucher not found."), { statusCode: 404 });
         const before = voucher.toObject(), lines = normalizeJournalLines(req.body); validateJournalLines(lines);
-        await reverseSourceJournal({ distributorId: req.auth.distributorId, firmId: req.auth.firmId, sourceType: "JOURNAL_VOUCHER", sourceId: String(voucher._id), createdBy: req.auth.userId, documentDate: req.body.vDate || voucher.vDate, reason: req.body.reason || "Journal edit reversal" }, session);
+        await reverseSourceJournal({ distributorId: req.auth.distributorId, firmId: req.auth.firmId, sourceType: "JOURNAL_VOUCHER", sourceId: String(voucher._id), createdBy: req.auth.userId, documentDate: req.body.vDate || voucher.vDate, reason: req.body.reason || "Journal edit reversal", requirePostedJournal: true }, session);
         voucher.editHistory.push({ changedAt: new Date(), changedBy: req.auth.userId, reason: String(req.body.reason || "Corrected"), snapshot: before });
         voucher.vDate = String(req.body.vDate || voucher.vDate); voucher.narration = String(req.body.narration || req.body.narr || ""); voucher.reference = String(req.body.reference || ""); voucher.lines = lines;
         saved = await voucher.save({ session });
@@ -433,7 +433,7 @@ export default function createP0FeaturesRouter(securityRouter) {
         const voucher = await JournalVoucher.findOne(tenant(req, { _id: req.params.id, status: "POSTED" })).session(session);
         if (!voucher) throw Object.assign(new Error("Journal Voucher not found or already cancelled."), { statusCode: 404 });
         const before = voucher.toObject();
-        await reverseSourceJournal({ distributorId: req.auth.distributorId, firmId: req.auth.firmId, sourceType: "JOURNAL_VOUCHER", sourceId: String(voucher._id), createdBy: req.auth.userId, documentDate: voucher.vDate, reason: req.body.reason || "Journal cancellation" }, session);
+        await reverseSourceJournal({ distributorId: req.auth.distributorId, firmId: req.auth.firmId, sourceType: "JOURNAL_VOUCHER", sourceId: String(voucher._id), createdBy: req.auth.userId, documentDate: voucher.vDate, reason: req.body.reason || "Journal cancellation", requirePostedJournal: true }, session);
         voucher.status = "REVERSED"; voucher.reversedAt = new Date(); voucher.reversedBy = req.auth.userId; voucher.reversalReason = String(req.body.reason || "Cancelled"); await voucher.save({ session });
         await writeAuditEvent(req, { entityType: "JOURNAL_VOUCHER", entityId: String(voucher._id), action: "REVERSE", reason: voucher.reversalReason, before, after: voucher.toObject() }, session);
       });

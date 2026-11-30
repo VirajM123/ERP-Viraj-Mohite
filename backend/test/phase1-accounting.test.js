@@ -66,6 +66,13 @@ test('correctness: repeated edit to 140 must report 140', async t => {
   }
   assert.equal(await balance(), 140);
 });
+test('required reversal refuses a missing original posting', async t => {
+  memory(t);
+  await assert.rejects(
+    reverseSourceJournal({ ...tenant, requirePostedJournal: true }),
+    /original posted journal is missing/i,
+  );
+});
 test('approved paid quantity excludes free stock units from billed gross', () => {
   const result = sales({}, [{ qty: 10, free: 2, rate: 100, schemeAmt: 100, cdAmt: 45, gst: 18 }], { vatMode: 'NET_AMOUNT' });
   assert.equal(result.GrossAmount, 1000);

@@ -8,16 +8,20 @@ const docketFields = [
   "toDate",
   "clearingType",
   "clearingDate",
+  "expectedClearingDate",
   "narration",
 ];
 
 const chequeFields = [
   "receiptId",
+  "chequeInstrumentId",
   "srNo",
   "chequeNo",
   "chequeDate",
   "amount",
   "clearingDate",
+  "status",
+  "actualClearanceDate",
   "receiptSeries",
   "receiptNo",
   "receiptTrnBank",

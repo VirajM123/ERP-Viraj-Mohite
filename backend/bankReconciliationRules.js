@@ -4,7 +4,7 @@ const reject = (message) => { throw Object.assign(new Error(message), { statusCo
 
 // Work in paise so that split deposits cannot accumulate floating point error.
 export function toPaise(value) {
-  const text = String(value ?? "").trim();
+  const text = String(value?.toString?.() ?? value ?? "").trim();
   if (!/^(?:0|[1-9]\d*)(?:\.\d{1,2})?$/.test(text)) reject("Enter a valid positive amount with at most two decimal places.");
   const [whole, fraction = ""] = text.split(".");
   const paise = Number(whole) * 100 + Number(fraction.padEnd(2, "0"));

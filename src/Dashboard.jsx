@@ -42921,23 +42921,6 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
     return formatPrintLoadNumber(value, columnKey === "weight" ? 3 : 2);
   };
 
-  const chunkPrintLoadRows = (
-    rows,
-    pageSize = 32
-  ) => {
-    const pages = [];
-
-    for (
-      let index = 0;
-      index < rows.length;
-      index += pageSize
-    ) {
-      pages.push(rows.slice(index, index + pageSize));
-    }
-
-    return pages.length > 0 ? pages : [[]];
-  };
-
   /* Share the portrait sheet between all selected columns. */
   const getPrintLoadColumnWeight = (columnKey) => {
     const wideColumns = [
@@ -42985,20 +42968,21 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
           column.key
         )
     );
-  const PRINT_LOAD_ROWS_PER_PAGE = 18;
   const printLoadColumnGroups = [selectedPrintLoadColumnOptions];
-  const printLoadPages = chunkPrintLoadRows(
-    printLoadItems,
-    PRINT_LOAD_ROWS_PER_PAGE
-  ).flatMap((rows, rowPageIndex) =>
-    printLoadColumnGroups.map((columns, columnGroupIndex) => ({
-      rows,
+  /*
+   * Keep the report as one continuous table. The browser can then use the
+   * exact rendered height of each row (including wrapped party/product names)
+   * to move only the overflow rows onto the next physical sheet.
+   */
+  const printLoadPages = printLoadColumnGroups.map(
+    (columns, columnGroupIndex) => ({
+      rows: printLoadItems,
       columns,
-      rowOffset: rowPageIndex * PRINT_LOAD_ROWS_PER_PAGE,
-      rowPageIndex,
+      rowOffset: 0,
+      rowPageIndex: 0,
       columnGroupIndex,
       columnGroupCount: printLoadColumnGroups.length,
-    }))
+    })
   );
 
   const printLoadHeader =
@@ -43103,8 +43087,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
               * { box-sizing: border-box; }
               html, body { width: 100%; margin: 0; padding: 0; }
               body { color: #000; font: 10.5pt Arial, sans-serif; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-              .print-load-document-page { width: 200mm; min-height: 287mm; margin: 0; break-after: page; }
-              .print-load-document-page:last-child { break-after: auto; }
+              .print-load-document-page { width: 200mm; margin: 0; }
               .print-load-document-header h1 { font-size: 15pt; margin: 0 0 3mm; }
               .print-load-document-details { font-size: 10.5pt; line-height: 1.35; margin-bottom: 4mm; }
               .print-load-header-gap { margin-left: 6mm; }
@@ -43125,9 +43108,10 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
                 vertical-align: top;
               }
               th { background: #eee; color: #000; font-weight: 700; text-align: left; }
+              thead { display: table-header-group; }
               .number-cell, .print-load-document-total-label { text-align: right; }
               .print-load-document-total-label, .print-load-document-total-value { font-weight: 700; }
-              tr { break-inside: avoid; }
+              tr { break-inside: avoid; page-break-inside: avoid; }
               @media print {
                 body {
                   background: white;
@@ -69758,7 +69742,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
 
                                 <span>•</span>
 
-                                {printLoadPages.length} page(s)
+                                Auto page flow
                               </p>
                             </div>
 
@@ -69806,15 +69790,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                 (page, pageIndex) => {
                                   const pageRows = page.rows;
                                   const pageColumns = page.columns;
-                                  const isFinalRowPage =
-                                    page.rowPageIndex ===
-                                    Math.max(
-                                      0,
-                                      Math.ceil(
-                                        printLoadItems.length /
-                                        PRINT_LOAD_ROWS_PER_PAGE
-                                      ) - 1
-                                    );
+                                  const isFinalRowPage = true;
                                   const totalColumnKey =
                                     printLoadFormData.reportLevel === "party_wise"
                                       ? "billAmount"
@@ -69925,11 +69901,6 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
 
                                           </div>
 
-                                          <div>
-                                            <b>Page :</b>{" "}
-                                            {pageIndex + 1}/
-                                            {printLoadPages.length}
-                                          </div>
                                         </div>
                                       </header>
 
@@ -70019,12 +69990,9 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                                 </td>
                                               </tr>
                                             )}
-                                          </tbody>
-
-                                          {isFinalRowPage &&
-                                            totalColumnIndex >= 0 && (
-                                              <tfoot>
-                                                <tr>
+                                            {isFinalRowPage &&
+                                              totalColumnIndex >= 0 && (
+                                                <tr className="print-load-document-total-row">
                                                   {pageColumns.map(
                                                     (column, columnIndex) => {
                                                       if (columnIndex === 0) {
@@ -70064,8 +70032,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                                     }
                                                   )}
                                                 </tr>
-                                              </tfoot>
-                                            )}
+                                              )}
+                                          </tbody>
                                         </table>
                                       </div>
                                     </section>

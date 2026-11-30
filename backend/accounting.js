@@ -68,11 +68,20 @@ export const postBalancedJournal = async (entry, session) => {
   return journal;
 };
 
-export const reverseSourceJournal = async ({ distributorId, firmId, sourceType, sourceId, createdBy, documentDate, reason = "Reversal" }, session) => {
+export const reverseSourceJournal = async ({ distributorId, firmId, sourceType, sourceId, createdBy, documentDate, reason = "Reversal", requirePostedJournal = false }, session) => {
   // The latest event is either the current posting or its reversal. Never
   // reverse a reversal (including retries after a successful cancellation).
   const original = await Journal.findOne({ distributorId, firmId, sourceType, sourceId }).sort({ postingVersion: -1 }).session(session);
-  if (!original || original.reversalOf || original.status !== "POSTED") return null;
+  if (!original || original.reversalOf || original.status !== "POSTED") {
+    // A retry of an already-reversed document and a missing original posting
+    // are intentionally distinguishable to callers.  Financial document
+    // cancellation/edit paths opt in to the explicit failure below so they
+    // cannot mark a document reversed while leaving its ledger entry live.
+    if (requirePostedJournal) {
+      throw Object.assign(new Error("The original posted journal is missing or has already been reversed. Reconcile this document before changing it."), { statusCode: 409 });
+    }
+    return null;
+  }
   const effectiveDate = validateBusinessDate(documentDate || businessDateIST());
   if (original.documentDate && effectiveDate < original.documentDate) {
     throw Object.assign(new Error("Reversal date cannot precede the posting being reversed."), { statusCode: 400 });

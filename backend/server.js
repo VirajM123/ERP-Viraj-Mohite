@@ -9195,7 +9195,6 @@ synchronizedBill.Items =
   }
 }
 
-    await reverseSourceJournal({ distributorId, firmId, sourceType: "SALES", sourceId: String(id), createdBy: req.auth.userId, documentDate: BillDate, reason: "Sales bill edited" }, session);
     const editedOutputTax = Number(req.body.CGSTAmount || 0) + Number(req.body.SGSTAmount || 0) + Number(req.body.IGSTAmount || 0);
     const editedCreditNote = Number(req.body.CreditNoteAmount || 0);
     // Desktop history includes legitimate zero-value bills. Creation already
@@ -9203,6 +9202,10 @@ synchronizedBill.Items =
     // the same bill must follow that rule instead of raising a hidden 500.
     const isZeroValueSalesEdit = Math.abs(Number(req.body.NetAmount || 0)) <= 0.01
       && Math.abs(Number(req.body.OriginalNetAmount || 0)) <= 0.01;
+    const hadPostedSalesJournal = Math.abs(Number(oldBill.NetAmount ?? oldBill.BillAmount ?? 0)) > 0.01;
+    if (hadPostedSalesJournal) {
+      await reverseSourceJournal({ distributorId, firmId, sourceType: "SALES", sourceId: String(id), createdBy: req.auth.userId, documentDate: BillDate, reason: "Sales bill edited", requirePostedJournal: true }, session);
+    }
     if (!isZeroValueSalesEdit) {
       await postBalancedJournal({ distributorId, firmId, sourceType: "SALES", sourceId: String(id), documentNo: `${String(BillSeries || "")}${Number(BillNo)}`, documentDate: String(BillDate || ""), createdBy: req.auth.userId, lines: [
         { accountCode: String(PartyCode || PartyName), debit: Number(req.body.NetAmount || 0), credit: 0, narration: Narration || "Sales edit" },
@@ -11025,6 +11028,12 @@ app.post(
      
     }
 
+    await recordStockMovements({
+      distributorId, firmId, godown: gdCode, items, movementDate: invoiceDate,
+      sourceType: "PURCHASE", sourceId: header[0]._id,
+      documentNo: `${String(vouSer || "")}${assignedVouNo}`, direction: 1,
+      userId: req.auth.userId, session,
+    });
     await commitTransactionReliably(session);
 
     const nextVouNo = assignedVouNo + 1;
@@ -11140,22 +11149,14 @@ const applyPurchaseStockMovement = async ({
 
     if (direction < 0) {
       // Reverse an old item — subtract only, no availability gating.
-      await Stock.findOneAndUpdate(
+      const reversed = await Stock.findOneAndUpdate(
         stockFilter,
-        {
-          $setOnInsert: {
-            distributorId: String(distributorId).trim(),
-            firmId: String(firmId).trim(),
-            firmName: String(firmName || "").trim(),
-            GDCode: String(gdCode).trim(),
-            ProdCode: prodCode,
-            Batch: batchNo,
-            MRP: Number.isFinite(mrp) ? mrp : 0,
-          },
-          $inc: { Qty: -qty },
-        },
-        { upsert: true, new: true, session, setDefaultsOnInsert: true }
+        { $inc: { Qty: -qty } },
+        { new: true, session }
       );
+      if (!reversed) {
+        throw Object.assign(new Error(`Purchase stock row is missing for ${prodCode}, batch ${effectiveBatchNo}. Reconcile stock before reversal.`), { statusCode: 409 });
+      }
       continue;
     }
 
@@ -11494,7 +11495,16 @@ app.put(
       const purchaseSetup = await loadFirmGeneralSetup({ distributorId, firmId, session });
       assertSalesDateAllowed({ setup: purchaseSetup, existingDate: oldPurchase.invoiceDate, documentDate: invoiceDate, action: "edit" });
 
-      // Reverse old items first (subtract; allowed to go temporarily negative).
+      await assertPurchaseStockOutcome({
+        distributorId, firmId, session,
+        legs: [
+          { items: oldPurchase.items || [], gdCode: oldPurchase.gdCode, direction: -1 },
+          { items, gdCode, direction: 1 },
+        ],
+      });
+
+      // The preflight validates the final quantity. These movements commit in
+      // one transaction, so a temporary intermediate value is never visible.
       await applyPurchaseStockMovement({
         items: oldPurchase.items || [],
         distributorId,
@@ -11551,13 +11561,18 @@ app.put(
       );
 
       if (!updatedPurchase) throw new Error("Purchase not found during update");
-      await reverseSourceJournal({ distributorId, firmId, sourceType: "PURCHASE", sourceId: String(id), createdBy: req.auth.userId, documentDate: invoiceDate, reason: "Purchase edited" }, session);
+      await reverseSourceJournal({ distributorId, firmId, sourceType: "PURCHASE", sourceId: String(id), createdBy: req.auth.userId, documentDate: invoiceDate, reason: "Purchase edited", requirePostedJournal: true }, session);
       const editedPurchaseTax = Number(req.body.cgstAmt || 0) + Number(req.body.sgstAmt || 0) + Number(req.body.igstAmt || 0);
       await postBalancedJournal({ distributorId, firmId, sourceType: "PURCHASE", sourceId: String(id), documentNo: `${String(vouSer || "")}${Number(vouNo)}`, documentDate: String(invoiceDate || ""), createdBy: req.auth.userId, lines: [
         { accountCode: "PURCHASE", debit: Number(req.body.netAmt || 0) - editedPurchaseTax, credit: 0, narration: narration || "Purchase edit" },
         ...(editedPurchaseTax > 0 ? [{ accountCode: "INPUT_GST", debit: editedPurchaseTax, credit: 0, narration: "Input GST" }] : []),
         { accountCode: String(supplierCode || supplierName), debit: 0, credit: Number(req.body.netAmt || 0), narration: narration || "Purchase edit" },
       ] }, session);
+      await recordStockMovements({
+        distributorId, firmId, godown: gdCode, items, movementDate: invoiceDate,
+        sourceType: "PURCHASE", sourceId: id, documentNo: `${String(vouSer || "")}${Number(vouNo)}`,
+        direction: 1, userId: req.auth.userId, session, replaceExisting: true,
+      });
       await writeAuditEvent(req, { entityType: "PURCHASE", entityId: String(id), action: "UPDATE", before: oldPurchase.toObject(), after: updatedPurchase.toObject() }, session);
       await commitTransactionReliably(session);
 
@@ -12366,6 +12381,42 @@ const resolveStockRowContext = async ({
     effectiveBatchNo,
     effectiveMrp,
   };
+};
+
+// A purchase edit is two stock operations (remove old rows, add new rows).
+// Validate the *net final* quantity first so a cancellation cannot consume
+// stock already used by a later sale, while a valid replacement purchase is
+// not rejected merely because its two in-transaction operations are ordered.
+const assertPurchaseStockOutcome = async ({ distributorId, firmId, legs, session }) => {
+  const changes = new Map();
+  for (const leg of legs || []) {
+    const direction = Number(leg.direction || 0);
+    for (const item of (Array.isArray(leg.items) ? leg.items : [])) {
+      const prodCode = String(item.productCode || item.code || item.productId || String(item.product || "").split(" - ")[0] || "").trim();
+      const batchNo = String(item.batchNo || item.batch || item.selectedBatch?.batchNo || item.selectedBatch?.Batch || ".").trim() || ".";
+      const mrp = Number(item.mrp ?? item.MRP ?? item.selectedBatch?.mrp ?? item.selectedBatch?.MRP ?? 0);
+      const quantity = Number(item.quantity ?? item.qty ?? item.Qty ?? 0) + Number(item.free ?? item.Free ?? 0);
+      if (!prodCode || !Number.isFinite(quantity) || quantity <= 0) {
+        throw Object.assign(new Error(`Invalid purchase stock item${prodCode ? ` for product ${prodCode}` : ""}.`), { statusCode: 400 });
+      }
+      const { effectiveBatchNo, effectiveMrp } = await resolveStockRowContext({ distributorId, firmId, gdCode: leg.gdCode, prodCode, batchNo, mrp, session });
+      const filter = {
+        distributorId: String(distributorId).trim(), firmId: String(firmId).trim(), GDCode: String(leg.gdCode || "").trim(),
+        ProdCode: prodCode, Batch: effectiveBatchNo, MRP: effectiveMrp,
+      };
+      const key = JSON.stringify(filter);
+      const current = changes.get(key) || { filter, delta: 0 };
+      current.delta += direction * quantity;
+      changes.set(key, current);
+    }
+  }
+  for (const { filter, delta } of changes.values()) {
+    if (delta >= 0) continue;
+    const stock = await Stock.findOne(filter).session(session).lean();
+    if (!stock || Number(stock.Qty || 0) + delta < -0.000001) {
+      throw Object.assign(new Error(`Purchase reversal would make stock negative for ${filter.ProdCode}, batch ${filter.Batch}. Reverse dependent stock transactions first.`), { statusCode: 409 });
+    }
+  }
 };
 /* =========================================================
    APPLY SALES STOCK MOVEMENT
@@ -23290,7 +23341,13 @@ const cancelSalesBill = async ({ req, session, bill, reason }) => {
   bill.CancelledBy = req.auth.userId;
   bill.CancelReason = cancelReason;
   await bill.save({ session });
-  await reverseSourceJournal({ distributorId, firmId, sourceType: "SALES", sourceId: String(bill._id), createdBy: req.auth.userId, documentDate: businessDateIST(), reason: cancelReason }, session);
+  // Zero-value desktop history intentionally has no journal.  Every other
+  // sales cancellation must find and reverse its original posting before the
+  // document status is changed.
+  const salesValue = Number(bill.NetAmount ?? bill.BillAmount ?? 0);
+  if (Math.abs(salesValue) > 0.01) {
+    await reverseSourceJournal({ distributorId, firmId, sourceType: "SALES", sourceId: String(bill._id), createdBy: req.auth.userId, documentDate: businessDateIST(), reason: cancelReason, requirePostedJournal: true }, session);
+  }
   await recordStockMovements({
     distributorId, firmId, godown: bill.GDCode, items: bill.items,
     movementDate: businessDateIST(), sourceType: "SALES_CANCEL", sourceId: bill._id,
@@ -25353,6 +25410,11 @@ app.post(
         { accountCode: "PURCHASE_RETURN", debit: 0, credit: debitAmount - debitTax, narration: "Purchase return" },
         ...(debitTax > 0 ? [{ accountCode: "INPUT_GST_REVERSAL", debit: 0, credit: debitTax, narration: "GST reversal" }] : []),
       ] }, session);
+      await recordStockMovements({
+        distributorId, firmId, godown: gdCode, items, movementDate: created[0].VDate,
+        sourceType: "DEBIT_NOTE", sourceId: created[0]._id, documentNo: `${debitNoteSeries}${debitNoteNo}`,
+        direction: -1, userId: req.auth.userId, session,
+      });
       await writeAuditEvent(req, { entityType: "DEBIT_NOTE", entityId: String(created[0]._id), action: "CREATE", after: created[0].toObject() }, session);
 
       await commitTransactionReliably(session);
@@ -25658,13 +25720,18 @@ app.put(
           }
         );
 
-      await reverseSourceJournal({ distributorId, firmId, sourceType: "DEBIT_NOTE", sourceId: String(id), createdBy: req.auth.userId, documentDate: String(updated.VDate || ""), reason: "Debit note edited" }, session);
+      await reverseSourceJournal({ distributorId, firmId, sourceType: "DEBIT_NOTE", sourceId: String(id), createdBy: req.auth.userId, documentDate: String(updated.VDate || ""), reason: "Debit note edited", requirePostedJournal: true }, session);
       const updatedTax = Number(updated.GSTAmount || 0);
       await postBalancedJournal({ distributorId, firmId, sourceType: "DEBIT_NOTE", sourceId: String(id), documentNo: `${debitNoteSeries}${debitNoteNo}`, documentDate: String(updated.VDate || ""), createdBy: req.auth.userId, lines: [
         { accountCode: String(updated.SupplierCode || updated.SupplierName || "SUNDRY_CREDITORS"), debit: Number(updated.NetAmount || 0), credit: 0, narration: "Debit note edit" },
         { accountCode: "PURCHASE_RETURN", debit: 0, credit: Number(updated.NetAmount || 0) - updatedTax, narration: "Purchase return" },
         ...(updatedTax > 0 ? [{ accountCode: "INPUT_GST_REVERSAL", debit: 0, credit: updatedTax, narration: "GST reversal" }] : []),
       ] }, session);
+      await recordStockMovements({
+        distributorId, firmId, godown: newGdCode, items: newItems, movementDate: updated.VDate,
+        sourceType: "DEBIT_NOTE", sourceId: id, documentNo: `${debitNoteSeries}${debitNoteNo}`,
+        direction: -1, userId: req.auth.userId, session, replaceExisting: true,
+      });
       await writeAuditEvent(req, { entityType: "DEBIT_NOTE", entityId: String(id), action: "EDIT", before: oldDebitNote.toObject(), after: updated.toObject() }, session);
 
       await commitTransactionReliably(session);
@@ -25776,7 +25843,12 @@ app.delete(
       });
 
       await DebitNote.findOneAndUpdate({ _id: id, distributorId, firmId }, { $set: { isActive: false, status: "CANCELLED", cancelledAt: new Date(), cancelledBy: req.auth.userId } }, { session });
-      await reverseSourceJournal({ distributorId, firmId, sourceType: "DEBIT_NOTE", sourceId: id, createdBy: req.auth.userId, documentDate: businessDateIST(), reason: "Debit note cancellation" }, session);
+      await reverseSourceJournal({ distributorId, firmId, sourceType: "DEBIT_NOTE", sourceId: id, createdBy: req.auth.userId, documentDate: businessDateIST(), reason: "Debit note cancellation", requirePostedJournal: true }, session);
+      await recordStockMovements({
+        distributorId, firmId, godown: debitNote.GDCode, items, movementDate: businessDateIST(),
+        sourceType: "DEBIT_NOTE_CANCEL", sourceId: id, documentNo: `${debitNote.DebitNoteSeries || ""}${debitNote.DebitNoteNo || ""}`,
+        direction: 1, userId: req.auth.userId, session,
+      });
       await writeAuditEvent(req, { entityType: "DEBIT_NOTE", entityId: id, action: "CANCEL", before: debitNote.toObject() }, session);
 
       await commitTransactionReliably(session);
@@ -27105,6 +27177,11 @@ app.post(
         ...((cgstAmount + sgstAmount + igstAmount) > 0 ? [{ accountCode: "OUTPUT_GST_REVERSAL", debit: cgstAmount + sgstAmount + igstAmount, credit: 0, narration: "GST reversal" }] : []),
         { accountCode: String(createdCreditNotes[0].PartyCode || createdCreditNotes[0].PartyName || "SUNDRY_DEBTORS"), debit: 0, credit: creditAmount, narration: "Credit note" },
       ] }, session);
+      await recordStockMovements({
+        distributorId, firmId, godown: gdCode, items: normalizedItems, movementDate: createdCreditNotes[0].VDate,
+        sourceType: "CREDIT_NOTE", sourceId: createdCreditNotes[0]._id, documentNo: `${creditNoteSeries}${creditNoteNo}`,
+        direction: 1, userId: req.auth.userId, session,
+      });
       await writeAuditEvent(req, { entityType: "CREDIT_NOTE", entityId: String(createdCreditNotes[0]._id), action: "CREATE", after: createdCreditNotes[0].toObject() }, session);
 
       await commitTransactionReliably(session);
@@ -27667,13 +27744,18 @@ app.put(
           }
         );
 
-      await reverseSourceJournal({ distributorId, firmId, sourceType: "CREDIT_NOTE", sourceId: String(id), createdBy: req.auth.userId, documentDate: String(updatedCreditNote.VDate || ""), reason: "Credit note edited" }, session);
+      await reverseSourceJournal({ distributorId, firmId, sourceType: "CREDIT_NOTE", sourceId: String(id), createdBy: req.auth.userId, documentDate: String(updatedCreditNote.VDate || ""), reason: "Credit note edited", requirePostedJournal: true }, session);
       const updatedCreditTax = newAmounts.cgstAmount + newAmounts.sgstAmount + newAmounts.igstAmount;
       await postBalancedJournal({ distributorId, firmId, sourceType: "CREDIT_NOTE", sourceId: String(id), documentNo: `${creditNoteSeries}${creditNoteNo}`, documentDate: String(updatedCreditNote.VDate || ""), createdBy: req.auth.userId, lines: [
         { accountCode: "SALES_RETURN", debit: newAmounts.creditAmount - updatedCreditTax, credit: 0, narration: "Credit note edit" },
         ...(updatedCreditTax > 0 ? [{ accountCode: "OUTPUT_GST_REVERSAL", debit: updatedCreditTax, credit: 0, narration: "GST reversal" }] : []),
         { accountCode: String(updatedCreditNote.PartyCode || updatedCreditNote.PartyName || "SUNDRY_DEBTORS"), debit: 0, credit: newAmounts.creditAmount, narration: "Credit note edit" },
       ] }, session);
+      await recordStockMovements({
+        distributorId, firmId, godown: newGdCode, items: newItems, movementDate: updatedCreditNote.VDate,
+        sourceType: "CREDIT_NOTE", sourceId: id, documentNo: `${creditNoteSeries}${creditNoteNo}`,
+        direction: 1, userId: req.auth.userId, session, replaceExisting: true,
+      });
       await writeAuditEvent(req, { entityType: "CREDIT_NOTE", entityId: String(id), action: "EDIT", before: oldCreditNote.toObject(), after: updatedCreditNote.toObject() }, session);
 
       await commitTransactionReliably(session);
@@ -30311,49 +30393,21 @@ app.delete(
     const purchaseSetup = await loadFirmGeneralSetup({ distributorId, firmId, session });
     assertSalesDateAllowed({ setup: purchaseSetup, existingDate: purchase.invoiceDate, action: "cancel" });
 
-    // Restore stock for each item (remove the added stock)
- // Restore stock for each item (remove the added stock)
-    for (const item of purchase.items || []) {
-      const prodCode = String(
-        item.productCode || item.code || item.productId ||
-        String(item.product || "").split(" - ")[0] || ""
-      ).trim();
-
-      const batchNo = String(
-        item.batchNo || item.batch || item.selectedBatch?.batchNo ||
-        item.selectedBatch?.Batch || "."
-      ).trim() || ".";
-
-      const mrp = Number(
-        item.mrp ?? item.MRP ??
-        item.selectedBatch?.mrp ?? item.selectedBatch?.MRP ?? 0
-      );
-
-      const qty =
-        Number(item.quantity ?? item.qty ?? item.Qty ?? 0) +
-        Number(item.free ?? item.Free ?? 0);
-
-      if (prodCode && qty > 0) {
-        await Stock.updateOne(
-          {
-            distributorId,
-            firmId,
-            GDCode: purchase.gdCode,
-            ProdCode: prodCode,
-            Batch: batchNo,
-            MRP: Number.isFinite(mrp) ? mrp : 0,
-          },
-          { $inc: { Qty: -qty } }
-        ).session(session);
-      }
-    }
+    await assertPurchaseStockOutcome({
+      distributorId, firmId, session,
+      legs: [{ items: purchase.items || [], gdCode: purchase.gdCode, direction: -1 }],
+    });
+    await applyPurchaseStockMovement({
+      items: purchase.items || [], distributorId, firmId, firmName: purchase.firmName || "",
+      gdCode: purchase.gdCode, direction: -1, session,
+    });
 
     const cancelledPurchase = await PurchaseHeader.findOneAndUpdate(
       { _id: id, distributorId, firmId },
       { $set: { isActive: false, status: "CANCELLED", cancelledAt: new Date(), cancelledBy: req.auth.userId, cancellationReason: String(req.body.reason || "Deleted by user") } },
       { new: true, session }
     );
-    await reverseSourceJournal({ distributorId, firmId, sourceType: "PURCHASE", sourceId: String(id), createdBy: req.auth.userId, documentDate: businessDateIST(), reason: req.body.reason || "Purchase cancellation" }, session);
+    await reverseSourceJournal({ distributorId, firmId, sourceType: "PURCHASE", sourceId: String(id), createdBy: req.auth.userId, documentDate: businessDateIST(), reason: req.body.reason || "Purchase cancellation", requirePostedJournal: true }, session);
     await recordStockMovements({
       distributorId, firmId, godown: purchase.gdCode, items: purchase.items,
       movementDate: businessDateIST(), sourceType: "PURCHASE_CANCEL", sourceId: id,
@@ -30552,7 +30606,12 @@ app.delete(
       }
 
       await CreditNote.findOneAndUpdate({ _id: id, distributorId, firmId }, { $set: { isActive: false, status: "CANCELLED", cancelledAt: new Date(), cancelledBy: req.auth.userId } }, { session });
-      await reverseSourceJournal({ distributorId, firmId, sourceType: "CREDIT_NOTE", sourceId: id, createdBy: req.auth.userId, documentDate: businessDateIST(), reason: "Credit note cancellation" }, session);
+      await reverseSourceJournal({ distributorId, firmId, sourceType: "CREDIT_NOTE", sourceId: id, createdBy: req.auth.userId, documentDate: businessDateIST(), reason: "Credit note cancellation", requirePostedJournal: true }, session);
+      await recordStockMovements({
+        distributorId, firmId, godown: gdCode, items, movementDate: businessDateIST(),
+        sourceType: "CREDIT_NOTE_CANCEL", sourceId: id, documentNo: `${creditNote.CreditNoteSeries || ""}${creditNote.CreditNoteNo || ""}`,
+        direction: -1, userId: req.auth.userId, session,
+      });
       await writeAuditEvent(req, { entityType: "CREDIT_NOTE", entityId: id, action: "CANCEL", before: creditNote.toObject() }, session);
 
       /*

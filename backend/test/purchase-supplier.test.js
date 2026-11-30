@@ -97,6 +97,8 @@ for (const method of ["post", "put"]) {
       },
       Stock: { async findOneAndUpdate(filter, update, options) { assert.equal(options.session, session); movements.push(update.$inc.Qty); } },
       async applyPurchaseStockMovement(args) { assert.equal(args.session, session); movements.push(args.direction); },
+      async assertPurchaseStockOutcome(args) { assert.equal(args.session, session); },
+      async recordStockMovements(args) { assert.equal(args.session, session); },
       async postBalancedJournal(entry, transaction) { assert.equal(transaction, session); journal = entry; },
       async reverseSourceJournal() {}, async writeAuditEvent(req, entry, transaction) { assert.equal(transaction, session); },
       async commitTransactionReliably(transaction) { assert.equal(transaction, session); committed++; },

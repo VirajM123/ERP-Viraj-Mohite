@@ -2,6 +2,7 @@ import express from "express";
 import mongoose from "mongoose";
 import { nextDocumentNumber } from "./counters.js";
 import { assertMasterNotUsed } from "./masterUsageGuard.js";
+import { writeAuditEvent } from "./audit.js";
 
 const Service = mongoose.models.Mas_Service || mongoose.model("Mas_Service", new mongoose.Schema({
   serviceCode: { type: String, required: true, trim: true, uppercase: true },
@@ -83,16 +84,16 @@ async function servicePayload(body, scope) {
     gstPercent: Number(gst.vatPercent || 0), hsnCode: clean(body.hsnCode), description: clean(body.description) };
 }
 
-async function voucherPayload(body, scope) {
+async function voucherPayload(body, scope, session) {
   const partyId = clean(body.partyId);
   if (!mongoose.isValidObjectId(partyId)) throw Object.assign(new Error("Please select a valid party."), { status: 400 });
   const party = await mongoose.connection.collection("Mas_Account").findOne({
     _id: new mongoose.Types.ObjectId(partyId), ...scope, isActive: { $ne: false },
-  });
+  }, { session });
   if (!party) throw Object.assign(new Error("Selected party was not found in this firm."), { status: 400 });
   const firm = await mongoose.connection.collection("Mas_Register").findOne({
     ...scope, isActive: { $ne: false },
-  });
+  }, { session });
   const firmState = clean(firm?.state).toUpperCase();
   const partyState = clean(party.state).toUpperCase();
   const partyInvoiceType = clean(party.invType || party.taxType || "TAXABLE").toUpperCase();
@@ -103,7 +104,9 @@ async function voucherPayload(body, scope) {
   if (!requested.length) throw Object.assign(new Error("Add at least one service row."), { status: 400 });
   const ids = requested.map((row) => clean(row.serviceId));
   if (ids.some((id) => !mongoose.isValidObjectId(id))) throw Object.assign(new Error("Select a service in every row."), { status: 400 });
-  const records = await Service.find({ _id: { $in: [...new Set(ids)] }, ...scope, isActive: { $ne: false } }).lean();
+  const serviceQuery = Service.find({ _id: { $in: [...new Set(ids)] }, ...scope, isActive: { $ne: false } });
+  if (session) serviceQuery.session(session);
+  const records = await serviceQuery.lean();
   const byId = new Map(records.map((record) => [String(record._id), record]));
   const items = requested.map((row) => {
     const service = byId.get(clean(row.serviceId));
@@ -123,14 +126,20 @@ async function voucherPayload(body, scope) {
   const totalAmount = round(items.reduce((sum, row) => sum + row.amount, 0));
   const gstAmount = round(items.reduce((sum, row) => sum + row.gstAmount, 0));
   const addAmount = round(body.addAmount || 0), lessAmount = round(body.lessAmount || 0);
-  if (addAmount < 0 || lessAmount < 0) throw Object.assign(new Error("Add/Less Amount cannot be negative."), { status: 400 });
+  if (!Number.isFinite(addAmount) || !Number.isFinite(lessAmount) || addAmount < 0 || lessAmount < 0) {
+    throw Object.assign(new Error("Add/Less Amount must be a valid nonnegative amount."), { status: 400 });
+  }
+  const netAmount = round(totalAmount + gstAmount + addAmount - lessAmount);
+  if (!Number.isFinite(netAmount) || netAmount < 0) {
+    throw Object.assign(new Error("Less Amount cannot exceed the service total including tax and additions."), { status: 400 });
+  }
   return {
     voucherDate: clean(body.voucherDate), voucherSeries: clean(body.voucherSeries || "SS").toUpperCase(),
     partyId: party._id, partyCode: party.accountCode, partyName: party.accountName,
     narration: clean(body.narration), fromDate: clean(body.fromDate), toDate: clean(body.toDate),
     acknowledgementNo: clean(body.acknowledgementNo), ewayBillNo: clean(body.ewayBillNo),
     irnNo: clean(body.irnNo), acknowledgementDate: clean(body.acknowledgementDate),
-    addAmount, lessAmount, totalAmount, gstAmount, netAmount: round(totalAmount + gstAmount + addAmount - lessAmount), items,
+    addAmount, lessAmount, totalAmount, gstAmount, netAmount, items,
   };
 }
 
@@ -223,41 +232,67 @@ export default function createServiceRouter(securityRouter) {
   });
 
   router.post("/sales-services", sales("add"), async (req, res) => {
+    let session;
     try {
       const scope = requestTenant(req, req.body, res); if (!scope) return;
-      const payload = await voucherPayload(req.body, scope);
-      if (!payload.voucherDate) return res.status(400).json({ success: false, message: "Voucher Date is required." });
-      const latest = await SalesService.findOne({ ...scope, voucherSeries: payload.voucherSeries }).sort({ voucherNo: -1 }).lean();
-      const requestedDesktopNo = Number(req.body.voucherNo || 0);
-      const voucherNo = req.body._desktopImport === true && requestedDesktopNo > 0
-        ? requestedDesktopNo
-        : await nextDocumentNumber({ ...scope, documentType: "SALES_SERVICE", series: payload.voucherSeries,
-          documentDate: payload.voucherDate, minimumValue: latest?.voucherNo || 0 });
-      const voucher = await SalesService.create({ ...payload, voucherNo, ...scope, firmName: clean(req.body.firmName) });
+      session = await mongoose.startSession();
+      let voucher;
+      await session.withTransaction(async () => {
+        const payload = await voucherPayload(req.body, scope, session);
+        if (!payload.voucherDate) throw Object.assign(new Error("Voucher Date is required."), { status: 400 });
+        const latest = await SalesService.findOne({ ...scope, voucherSeries: payload.voucherSeries }).sort({ voucherNo: -1 }).session(session).lean();
+        const requestedDesktopNo = Number(req.body.voucherNo || 0);
+        const voucherNo = req.body._desktopImport === true && requestedDesktopNo > 0
+          ? requestedDesktopNo
+          : await nextDocumentNumber({ ...scope, documentType: "SALES_SERVICE", series: payload.voucherSeries,
+            documentDate: payload.voucherDate, minimumValue: latest?.voucherNo || 0, session });
+        [voucher] = await SalesService.create([{ ...payload, voucherNo, ...scope, firmName: clean(req.body.firmName) }], { session });
+        await writeAuditEvent(req, { entityType: "SALES_SERVICE", entityId: String(voucher._id), action: "CREATE", after: voucher.toObject() }, session);
+      });
       res.status(201).json({ success: true, message: "Sales Service saved successfully.", voucher });
     } catch (error) { res.status(error.status || 500).json({ success: false, message: error.message || "Sales Service save failed." }); }
+    finally { if (session) await session.endSession(); }
   });
 
   router.put("/sales-services/:id", sales("edit"), async (req, res) => {
+    let session;
     try {
       const scope = requestTenant(req, req.body, res); if (!scope) return;
       if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid voucher ID." });
-      const voucher = await SalesService.findOne({ _id: req.params.id, ...scope, isActive: { $ne: false } });
-      if (!voucher) return res.status(404).json({ success: false, message: "Sales Service voucher not found." });
-      const payload = await voucherPayload(req.body, scope); delete payload.voucherSeries;
-      Object.assign(voucher, payload); await voucher.save();
+      session = await mongoose.startSession();
+      let voucher;
+      await session.withTransaction(async () => {
+        voucher = await SalesService.findOne({ _id: req.params.id, ...scope, isActive: { $ne: false } }).session(session);
+        if (!voucher) throw Object.assign(new Error("Sales Service voucher not found."), { status: 404 });
+        const before = voucher.toObject();
+        const payload = await voucherPayload(req.body, scope, session); delete payload.voucherSeries;
+        Object.assign(voucher, payload); await voucher.save({ session });
+        await writeAuditEvent(req, { entityType: "SALES_SERVICE", entityId: String(voucher._id), action: "UPDATE", before, after: voucher.toObject() }, session);
+      });
       res.json({ success: true, message: "Sales Service updated successfully.", voucher });
     } catch (error) { res.status(error.status || 500).json({ success: false, message: error.message || "Sales Service update failed." }); }
+    finally { if (session) await session.endSession(); }
   });
 
   router.delete("/sales-services/:id", sales("delete"), async (req, res) => {
-    const scope = requestTenant(req, req.query, res); if (!scope) return;
-    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid voucher ID." });
-    const voucher = await SalesService.findOneAndUpdate({ _id: req.params.id, ...scope, isActive: { $ne: false } }, { $set: { isActive: false } });
-    if (!voucher) return res.status(404).json({ success: false, message: "Sales Service voucher not found." });
-    res.json({ success: true, message: "Sales Service deleted successfully." });
+    let session;
+    try {
+      const scope = requestTenant(req, req.query, res); if (!scope) return;
+      if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ success: false, message: "Invalid voucher ID." });
+      session = await mongoose.startSession();
+      await session.withTransaction(async () => {
+        const voucher = await SalesService.findOne({ _id: req.params.id, ...scope, isActive: { $ne: false } }).session(session);
+        if (!voucher) throw Object.assign(new Error("Sales Service voucher not found."), { status: 404 });
+        const before = voucher.toObject();
+        voucher.isActive = false;
+        await voucher.save({ session });
+        await writeAuditEvent(req, { entityType: "SALES_SERVICE", entityId: String(voucher._id), action: "DELETE", before, after: voucher.toObject() }, session);
+      });
+      res.json({ success: true, message: "Sales Service deleted successfully." });
+    } catch (error) { res.status(error.status || 500).json({ success: false, message: error.message || "Sales Service delete failed." }); }
+    finally { if (session) await session.endSession(); }
   });
   return router;
 }
 
-export { Service, SalesService };
+export { Service, SalesService, voucherPayload };

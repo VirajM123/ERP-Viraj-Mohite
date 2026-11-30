@@ -74,14 +74,14 @@
 .br-message p { display:inline; margin-left:6px; font-size:11px; }
 .br-message svg { width:15px; height:15px; }
 .br-tabs { display:flex; gap:6px; flex-wrap:wrap; padding:8px 0; border-bottom:1px solid #dce7f4; }
-.br-tab { min-height:29px; padding:5px 10px; border:1px solid #cfddf0; border-radius:5px; background:#fff; color:#345477; font-size:11px; font-weight:600; cursor:pointer; }
+.br-tab { min-height:32px; padding:5px 10px; border:1px solid #cfddf0; border-radius:6px; background:#fff; color:#345477; font-size:12px; font-weight:600; cursor:pointer; }
 .br-tab.is-active { color:#075ce5; border-color:#77a9ff; background:#eef5ff; }
 .br-tab:disabled { cursor:not-allowed; opacity:.55; }
 .br-filter-panel { border:0; border-radius:0; background:transparent; padding:8px 0; margin:0; }
 .br-filters { grid-template-columns:minmax(155px,1.2fr) minmax(125px,.8fr) minmax(125px,.8fr) minmax(135px,.9fr) minmax(190px,1.5fr); gap:9px; margin:0; }
-.br-field { gap:4px; font-size:11px; }
+.br-field { gap:4px; font-size:12px; }
 .br-input-wrap { gap:5px; padding:0 7px; }
-.br-input-wrap select,.br-input-wrap input { height:30px; font-size:11px; }
+.br-input-wrap select,.br-input-wrap input { height:34px; font-size:13px; }
 .br-input-wrap svg { width:13px; height:13px; flex:none; }
 .br-actions { display:flex; gap:8px; margin:2px 0 8px; }
 .br-actions button { display:inline-flex; align-items:center; gap:5px; border:1px solid #cddbeb; border-radius:5px; background:#f8fafc; padding:6px 10px; color:#a0aec0; font-size:11px; cursor:not-allowed; }
@@ -93,7 +93,7 @@
 .br-empty p { font-size:11px; }
 .br-table-footer { align-items:center; padding:7px 10px; }
 .br-pages { display:flex; align-items:center; gap:7px; }
-.br-pages button { display:grid; place-items:center; width:26px; height:26px; border:1px solid #cddbeb; border-radius:4px; color:#1765c4; background:#fff; cursor:pointer; }
+.br-pages button { display:grid; place-items:center; width:32px; height:32px; border:1px solid #cddbeb; border-radius:6px; color:#1765c4; background:#fff; cursor:pointer; }
 .br-pages button:disabled { color:#aab6c6; cursor:not-allowed; }
 .br-total-strip { display:flex; flex-wrap:wrap; align-items:center; gap:8px 18px; margin-top:9px; padding:10px; border:1px solid #dce7f4; border-radius:6px; background:#f7faff; color:#536c89; font-size:11px; }
 .br-total-strip strong { color:#173b67; }
@@ -120,7 +120,7 @@
 .transaction-page .bank-reconciliation .br-input-wrap > :is(input, select),
 .transaction-page .bank-reconciliation .br-input-wrap > :is(input, select):focus,
 .transaction-page .bank-reconciliation .br-input-wrap > :is(input, select):disabled {
-  width:100% !important; min-width:0 !important; height:30px !important; min-height:0 !important;
+  width:100% !important; min-width:0 !important; height:34px !important; min-height:0 !important;
   margin:0 !important; padding:0 !important; border:0 !important; border-radius:0 !important;
   outline:0 !important; background:transparent !important; box-shadow:none !important;
 }
@@ -160,11 +160,11 @@
 .transaction-page .bank-reconciliation table th:first-child,
 .transaction-page .bank-reconciliation table td:first-child { width:42px; text-align:center; }
 .transaction-page .bank-reconciliation .br-row-actions { display:flex; align-items:center; gap:4px; white-space:nowrap; }
-.transaction-page .bank-reconciliation .br-row-actions button { display:grid; place-items:center; width:26px; height:26px; padding:0; color:#075bef; border:1px solid #bad4ff; border-radius:4px; background:#f4f8ff; cursor:pointer; }
+.transaction-page .bank-reconciliation .br-row-actions button { display:grid; place-items:center; width:32px; height:32px; padding:0; color:#075bef; border:1px solid #bad4ff; border-radius:6px; background:#f4f8ff; cursor:pointer; }
 .transaction-page .bank-reconciliation .br-row-actions button:disabled { opacity:.48; cursor:not-allowed; }
 .transaction-page .bank-reconciliation .br-row-actions button:last-child { color:#d43a3a; border-color:#ffc8c8; background:#fff7f7; }
 .transaction-page .bank-reconciliation .br-history-list { display:flex; flex-wrap:wrap; gap:14px; padding:6px 8px; }
-.transaction-page .bank-reconciliation .br-page-size select { width:50px; height:26px; padding:0 4px; border:1px solid #cddbeb; border-radius:4px; background:#fff; color:#173b67; font-size:11px; }
-.transaction-page .bank-reconciliation .br-page-current { display:grid; place-items:center; width:26px; height:26px; color:#fff; background:#547ce2; border-radius:4px; }
+.transaction-page .bank-reconciliation .br-page-size select { width:58px; height:32px; padding:0 4px; border:1px solid #cddbeb; border-radius:6px; background:#fff; color:#173b67; font-size:11px; }
+.transaction-page .bank-reconciliation .br-page-current { display:grid; place-items:center; width:32px; height:32px; color:#fff; background:#547ce2; border-radius:6px; }
 .br-visually-hidden { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
 @media print { .transaction-page .bank-reconciliation .br-row-actions, .transaction-page .bank-reconciliation .br-pages { display:none; } }

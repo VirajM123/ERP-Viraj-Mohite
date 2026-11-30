@@ -3,6 +3,23 @@ import { toPaise } from "./bankReconciliationRules.js";
 
 const conflict = message => Object.assign(new Error(message), { statusCode: 409 });
 
+// The receipt journal credits the party for both cash received and discount.
+// A bounce therefore has to reverse the discount as well as reopen the bill.
+export function bouncedReceiptDiscountTotal(receipt) {
+  const items = receipt?.receiptBills || [];
+  if (items.some(item => item.legacyUnmatched || item.legacyOverAllocation)) throw conflict("This imported receipt needs manual allocation review before it can be bounced.");
+  let discountPaise = 0;
+  for (const item of items) {
+    const cash = Number(item.nowAdjust || 0), discount = Number(item.discAmt || 0);
+    if (!Number.isFinite(cash) || !Number.isFinite(discount) || cash < 0 || discount < 0) throw conflict("Receipt has an invalid bill allocation.");
+    if (!discount) continue;
+    const paise = toPaise(discount);
+    if (Math.abs(discount * 100 - paise) > 1e-7) throw conflict("Receipt allocation has more than two decimal places.");
+    discountPaise += paise;
+  }
+  return discountPaise / 100;
+}
+
 // Called inside the same database transaction as the bounce and its journal.
 // Refuse ambiguous imported allocations rather than reopening the wrong bill.
 export async function releaseBouncedReceiptAllocations({ receipt, distributorId, firmId, session, salesCollection, releaseOpeningAllocation = releaseOpening }) {

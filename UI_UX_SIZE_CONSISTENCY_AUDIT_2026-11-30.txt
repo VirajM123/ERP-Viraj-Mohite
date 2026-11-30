@@ -1,0 +1,348 @@
+TOTAL SOLUTION ERP - UI/UX SIZE CONSISTENCY AUDIT
+Date: 30 November 2026
+Scope: UI audit only. No application code, CSS, or behaviour was changed.
+
+1. EXECUTIVE SUMMARY
+
+The application has the beginnings of a shared UI system in src/ERPTheme.css,
+but it is not consistently enforced. Current screens mix compact spreadsheet
+controls with normal application controls. This produces noticeable variation
+in input height, button height, label size, table text, page spacing, and
+action prominence.
+
+The most important issue is not a single bad component. It is a cascade
+problem: the global 34px / 13px standard is repeatedly replaced by page-level
+rules, many using !important. The result is that an input can be 26px, 28px,
+29px, 30px, 32px, 34px, 36px, or 38px depending on its screen, and labels / UI
+text can be 8px to 13px.
+
+Priority assessment:
+  P0 - Readability and usable hit areas in reports and voucher forms.
+  P1 - Eliminate component-size drift and conflicting style ownership.
+  P2 - Improve responsive density, action hierarchy, and validation coverage.
+
+2. METHOD AND EVIDENCE
+
+Reviewed:
+  - Current React/CSS source under src/.
+  - Shared design tokens and global form/button rules in src/ERPTheme.css.
+  - Screen styles for dashboard/master lists, transactions/vouchers, reports,
+    banking, sales and component dialogs.
+  - Repository visual reference captures in
+    output/erp-current-style-2026-11-06/ (Sales, Accounts/Territory,
+    Banking/Journals).
+
+Important limitation:
+  The visual references are dated 06 November 2026 and are treated as
+  supporting evidence, not proof of the exact current authenticated runtime.
+  Findings below are principally verified from the current source selectors
+  and declarations. No production data, workflows, or code were modified.
+
+3. SYSTEM-LEVEL FINDINGS
+
+F-01  CRITICAL  Shared sizing system is overridden rather than adopted.
+
+Evidence:
+  - src/ERPTheme.css:42-44 defines three control heights: 32px compact,
+    34px default, and 36px standard.
+  - src/ERPTheme.css:1153-1162 establishes the global non-checkbox input and
+    select minimum height at 34px and its UI font at 13px.
+  - Individual screens subsequently set controls as low as 25px, 26px, 27px,
+    28px, 29px and 30px. Examples are listed in F-02 and F-03.
+
+Impact:
+  The same interaction changes physical size when users move between screens.
+  It slows data entry, makes the UI look assembled from different products,
+  and makes a future system-wide UI correction risky.
+
+Recommendation:
+  Adopt one authored size scale and allow exceptions only for true table-dense
+  contexts. The proposed target scale is in section 8.
+
+F-02  CRITICAL  Report filters and report actions are below readable/usable
+                  application standards.
+
+Evidence:
+  - src/Report.css:164-178: report field labels are 10px; inputs/selects are
+    26px high with 11px text.
+  - src/Report.css:282-297: GST-report toolbar buttons are 28px high with 10px
+    text.
+  - src/Report.css:377-482, 617-724, 790-890 and 946-992 contain recurring
+    8px-10px report text and 27px-29px interactive controls.
+  - src/Report.css:1424 and 1613-1632 contain 26px controls/buttons.
+
+Impact:
+  Report screens are the most information-dense area and therefore need clear
+  text and reliable pointer targets, not the smallest controls. 8px-10px UI
+  text is especially difficult at normal desktop scaling and becomes fragile
+  on lower-resolution displays or when a user increases browser zoom.
+
+Recommendation:
+  Make report filters and ordinary toolbar buttons at least 32px high, with
+  12px control text and 12px labels. Keep any genuinely print-like table text
+  separate from interactive UI text.
+
+F-03  CRITICAL  Voucher/payment controls use inconsistent compact sizes.
+
+Evidence:
+  - src/VoucherForms.css:302-306: labels 10px; normal voucher controls 29px
+    high with 11px text.
+  - src/VoucherForms.css:433-437: journal footer buttons are 30px high with
+    10px text.
+  - src/VoucherForms.css:459-496: contra controls range from 28px to 30px;
+    labels/status text is 9px-10px.
+  - src/VoucherForms.css:519-528: payment labels are 10px, data-entry inputs
+    are 28px, table headers are 10px, and a secondary action is 27px high.
+  - src/VoucherForms.css:550-563: collection actions and table inputs are
+    28px-29px; headers are 10px.
+
+Impact:
+  These are frequent data-entry forms. Compactness is appropriate, but the
+  present 27px-30px sizes create small click targets and visually compete with
+  the 34px controls used elsewhere. Repeated 9px-10px labels weaken scanning
+  and error prevention.
+
+Recommendation:
+  Use a single 32px dense-table / dense-entry size and reserve 36px for normal
+  form inputs and primary form actions. Do not reduce form labels below 11px;
+  use 12px as the default.
+
+F-04  HIGH  Typography has excessive variation, including very small text.
+
+Evidence (declaration counts across src CSS; counts are declarations, not
+unique rendered elements):
+  - 544 declarations set 11px.
+  - 497 declarations set 10px.
+  - 308 declarations set 9px.
+  - 132 declarations set 8px.
+  - 28 declarations set 7px.
+  - Additional fractional values include 7.5px, 8.5px, 9.2px, 9.5px, 9.7px,
+    9.8px, 10.5px, 11.5px and 12.5px.
+
+Impact:
+  The text hierarchy is difficult to learn because size is not a dependable
+  signal of meaning. Similar items such as labels, table cells, helper text,
+  badges, and action captions can appear materially different between pages.
+  Small text also exacerbates the already dense visual references.
+
+Recommendation:
+  Define and enforce no more than these application text roles: 24px page
+  title, 18px section title, 14px emphasized metric, 13px body/control,
+  12px label/table, and 11px helper/table metadata. No interactive UI text
+  should be below 11px; avoid fractional pixel font sizes entirely.
+
+F-05  HIGH  CSS cascade complexity makes visual consistency unstable.
+
+Evidence:
+  - 12,624 !important declarations were found across src CSS.
+  - src/Dashboard.css is 52,185 lines / approximately 1.18 MB and contains
+    6,259 !important declarations.
+  - src/Report.css contains 2,665 !important declarations.
+  - src/Transaction.css contains 1,928 !important declarations.
+  - src/ERPTheme.css adds broad global rules, while Dashboard.jsx imports
+    Dashboard.css, DashboardMockup.css, DashboardHorizontalNav.css,
+    SalesInvoiceListModern.css, CompactTransactionLists.css, Mapping.css and
+    GeneralSetup1.css together (src/Dashboard.jsx:6-17).
+  - Transaction.jsx separately loads Transaction.css and VoucherForms.css
+    (src/Transaction.jsx:5-6).
+
+Impact:
+  Source order and selector specificity decide the visual output more than a
+  predictable component contract. A local correction is likely to change an
+  unrelated screen, and later overrides can silently undo an earlier fix.
+
+Recommendation:
+  Before restyling screens, designate a single owner for each primitive
+  (input, button, icon button, label, table cell, card, modal). Replace
+  override layers progressively; do not add another global !important layer.
+
+F-06  HIGH  Broad global selectors can style unrelated components.
+
+Evidence:
+  - src/ERPTheme.css:1130-1139 applies label styling to forms/fields/filters
+    through class-name substring selectors.
+  - src/ERPTheme.css:1200-1205 applies button styling to every button,
+    role=button, .btn, and any class containing "-button" or "_button".
+  - The same file applies broad table, badge, status, modal, card and panel
+    rules by generic class patterns (src/ERPTheme.css:1268-1368).
+
+Impact:
+  Component-specific states can inherit unexpected presentation. This is a
+  likely contributing cause of the many later overrides and mixed sizes.
+
+Recommendation:
+  Scope shared primitives to named classes/components, for example
+  .erp-control, .erp-button, .erp-icon-button and .erp-table, instead of
+  class-name substring matching.
+
+F-07  MEDIUM  Icon-only / dense action controls do not have a consistent
+                   interaction target.
+
+Evidence:
+  - src/Report.css:1802 has a 23px clear icon button.
+  - src/Report.css:1867-1869 has a 26px square control.
+  - src/VoucherForms.css:357-363 gives table headers a 29px height; nearby row
+    actions and inputs use the 27px-30px compact scale.
+  - The reviewed sales, account and banking reference captures show repeated
+    pencil/delete actions and bottom action buttons at a noticeably smaller
+    scale than ordinary top-level buttons.
+
+Impact:
+  Fine pointer precision is required for destructive/edit actions. On touch,
+  remote desktop, high-DPI scaling, or a hurried accounting workflow these
+  controls are easy to mis-target.
+
+Recommendation:
+  Use 32px by 32px as the minimum dense icon-button hit area; use 36px for
+  standalone icon buttons. Keep the visual icon at 14px-16px inside that hit
+  area and ensure an accessible name/tooltip exists.
+
+F-08  MEDIUM  Dense tables are visually dominant and have inconsistent internal
+                 spacing.
+
+Evidence:
+  - Current sources set table headers/cells from 8px through 12px, and table
+    inputs from 28px to 34px depending on module.
+  - The sales and banking reference captures show rows made of many bordered
+    controls, blue table headers, and small edit/delete buttons. This supports
+    fast desktop entry but creates a high visual load and weakens the hierarchy
+    between editable cells, calculated totals, and secondary metadata.
+
+Impact:
+  Users must work harder to find the next editable field and distinguish
+  record-level actions from table-level actions. Screen density is inconsistent
+  rather than intentionally compact.
+
+Recommendation:
+  Specify one dense-table pattern: 32px editable rows, 11px-12px cell text,
+  11px header text, 8px horizontal cell padding, 6px vertical cell padding,
+  and 32px row action buttons. Use a lighter surface/border treatment for
+  calculated or read-only values.
+
+F-09  MEDIUM  Responsive rules are numerous but not governed by a common
+                 layout contract.
+
+Evidence:
+  - Dashboard.css contains 285 media queries; Report.css contains 90;
+    Transaction.css contains 57; ERPTheme.css contains 59.
+  - Transaction styles use many independent breakpoints such as 1400, 1250,
+    1200, 1150, 1100, 1050, 1000, 968, 950, 900, 850, 800, 768, 700, 650,
+    600, 560, 520 and 380px.
+  - VoucherForms.css adds its own 1100, 850, 800, 760, 600, 480 and 420px
+    breakpoints.
+
+Impact:
+  A layout can change at a module boundary rather than at a deliberate product
+  breakpoint. This increases the chance of cramped intermediate widths and
+  inconsistent compacting behaviour.
+
+Recommendation:
+  Test and standardize at a small shared set of widths (for example 1440,
+  1280, 1024, 768 and 390px). Treat horizontally scrolling financial tables
+  as a deliberate desktop pattern and ensure their surrounding filters/actions
+  stack or wrap predictably before the table scrolls.
+
+F-10  MEDIUM  Action hierarchy is duplicated or visually ambiguous on forms.
+
+Evidence:
+  The reviewed visual reference captures show top-right Preview/Save/Save &
+  Print actions while similar save/cancel shortcuts/actions also appear at the
+  form footer. Several actions use nearly identical small outlined or blue
+  styles.
+
+Impact:
+  Users must decide which of two similar actions is authoritative. Repeated
+  action bars consume vertical space in an already compact interface and make
+  the primary completion path less obvious.
+
+Recommendation:
+  Establish a single primary action location per form. Where a sticky footer is
+  retained, turn the top controls into secondary utilities (Preview, Print) and
+  keep one visually dominant Save/Post action. Keep destructive actions apart
+  from the primary group.
+
+4. SCREEN/COMPONENT RISK MAP
+
+Highest risk - Reports:
+  Report.css has 123 explicit sub-11px declarations and 116 explicit controls
+  at 30px or below. It includes interactive filters/actions down to 25px-26px.
+
+Highest risk - Dashboard/master CSS:
+  Dashboard.css has 606 explicit sub-11px declarations and 363 explicit
+  controls at 30px or below. Its size and override count make unintended
+  cross-screen variation particularly likely.
+
+Highest risk - Voucher/transaction data entry:
+  Transaction.css has 231 explicit sub-11px declarations; VoucherForms.css
+  explicitly defines a 27px-30px compact interaction system.
+
+Moderate risk - Sales list/billing and banking:
+  These generally use more coherent 32px-34px patterns, but still coexist with
+  the compact 28px-30px list controls. The reference captures show the same
+  visual issue: smaller table/edit actions next to normal form controls.
+
+5. POSITIVE FOUNDATIONS TO RETAIN
+
+  - ERPTheme.css defines useful semantic tokens for colors, radii, spacing,
+    typography and focus rings (src/ERPTheme.css:7-67).
+  - A global 34px form-control baseline and 13px UI font already exist
+    (src/ERPTheme.css:42-44 and 1153-1162).
+  - Visible focus treatment and disabled/error states are defined globally
+    (src/ERPTheme.css:1174-1193).
+  - Several newer screens, including Bank Reconciliation, use coherent local
+    input wrappers and clear visual grouping; these are useful reference
+    candidates once their compact variants are normalized.
+
+6. RECOMMENDED TARGET SCALE (DESIGN DECISION REQUIRED BEFORE IMPLEMENTATION)
+
+Element                         Standard       Dense/table       Notes
+------------------------------  -------------  ----------------  ------------------------------
+Normal input/select/button      36px high      --                Default data-entry control
+Search/filter input             36px high      32px high         Dense only inside table toolbar
+Table editable input            --             32px high         Do not go below 32px
+Icon-only action                36 x 36px      32 x 32px         Icon itself 14px-16px
+Primary/secondary form button   36px high      32px high         Same height within an action row
+Page title (H1)                 24px           --                1.25 line height
+Section title (H2/H3)           18px / 15px    --                Reserve 15px for card sections
+UI/control text                 13px           12px              Never below 11px for interaction
+Labels/table body               12px           11px              Minimum practical readable scale
+Helper/status metadata          11px           11px              Never use 8px-10px in UI controls
+Spacing between field/label     6px            4px               Base spacing scale remains 4px/8px
+Card/form section padding       16px           12px              Use dense padding only for tables
+
+7. IMPLEMENTATION ORDER (NOT EXECUTED)
+
+1. Approve the target scale above and identify whether all intended workflows
+   are desktop-only or require touch-friendly sizing.
+2. Create named primitive classes/components for field, button, icon button,
+   label, table, and action bar. Make them the only owners of size tokens.
+3. Convert reports and voucher/payment forms first; they contain the smallest
+   controls and highest-volume data entry.
+4. Consolidate duplicate/global overrides and remove !important incrementally
+   after each screen has a visual regression check.
+5. Test keyboard focus, 100%/125%/150% browser zoom, 1440/1280/1024/768/390px
+   widths, and key transaction workflows before adopting the pattern globally.
+
+8. ACCEPTANCE CRITERIA FOR A FUTURE UI FIX
+
+  - No interactive input/button smaller than 32px except native checkbox/radio
+    controls with an adequate labelled hit area.
+  - No interactive UI text below 11px; standard labels and controls use 12px+
+    and 13px respectively.
+  - Every action row uses a single height token; no 27/28/29/30/34px mixture.
+  - Table patterns have an explicit dense variant instead of copied local CSS.
+  - Each form has one unambiguous primary completion action.
+  - New styles do not need !important except for documented third-party or
+    legacy containment cases.
+  - Visual regression review covers reports, voucher/payment forms, sales
+    billing, master screens, banking screens, dialogs, and mobile breakpoints.
+
+9. AUDIT CONCLUSION
+
+The UI’s inconsistency is primarily structural, not cosmetic. A shared theme
+exists, but per-screen dense overrides and CSS cascade conflicts prevent it
+from producing a predictable interface. Addressing the smallest report and
+voucher controls first, then consolidating primitive ownership, will deliver
+the largest improvement in clarity, speed, and perceived quality.
+
+END OF AUDIT

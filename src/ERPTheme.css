@@ -39,7 +39,7 @@
   --erp-inactive: #64748b;
   --erp-inactive-soft: #f1f5f9;
 
-  --erp-control-height: 34px;
+  --erp-control-height: 36px;
   --erp-control-height-standard: 36px;
   --erp-control-height-compact: 32px;
 
@@ -5410,9 +5410,9 @@
   .erp-master-list-page .erp-list-page-header p { margin-top: 2px; font-size: 10px !important; line-height: 1.2; }
   .erp-master-list-page .erp-list-toolbar { min-height: 28px !important; margin-bottom: 6px; gap: 6px; }
   .erp-master-list-page .erp-list-search,
-  .erp-master-list-page .erp-list-search > input[type="text"] { height: 28px !important; min-height: 28px !important; font-size: 11px; }
+  .erp-master-list-page .erp-list-search > input[type="text"] { height: 32px !important; min-height: 32px !important; font-size: 12px; }
   .erp-master-list-page .erp-list-toolbar :is(.firm-ui-export-btn, .user-ui-export-btn, .firm-ui-btn-primary, .user-ui-btn-primary) {
-    height: 28px !important; min-height: 28px !important; padding: 0 9px !important; font-size: 11px !important;
+    height: 32px !important; min-height: 32px !important; padding: 0 9px !important; font-size: 12px !important;
   }
   .erp-master-list-page .erp-list-toolbar > :is(.firm-ui-btn-primary, .user-ui-btn-primary) { top: 7px; right: 8px; }
   .erp-master-list-page .erp-list-table-scroll { max-height: min(290px, 40vh); }

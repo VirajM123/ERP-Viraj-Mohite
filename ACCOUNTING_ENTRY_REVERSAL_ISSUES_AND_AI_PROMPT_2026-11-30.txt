@@ -1,0 +1,217 @@
+ACCOUNTING ENTRY AND REVERSAL REVIEW
+Date: 30 November 2026
+
+Purpose: Identify where creating, editing, cancelling or deleting an entry can
+leave accounting, outstanding amounts, bank records or stock inconsistent.
+The last section contains a prompt you can copy and give to your AI developer.
+
+SCOPE AND LIMITATIONS
+This is a targeted source-code review of the current workspace, including its
+existing uncommitted changes. No live database or production transactions were
+inspected, and no end-to-end database tests were run for this review. The
+examples describe behavior indicated by the code, not proof that a particular
+customer's data is already wrong. This is not an exhaustive certification of
+all ERP screens or an accounting/tax opinion. Validate business rules and
+historical corrections with the responsible accountant.
+
+HOW A CORRECT REVERSAL SHOULD WORK
+For example, a receipt of Rs 100 debits cash/bank and credits the customer by
+Rs 100. Its cancellation should undo those effects exactly once, reopen the
+correct outstanding invoice and consistently update any related cheque and bank
+records. The original posting, reversing event, reason, user and dates should
+remain traceable. An edit must undo the old effects and apply the new effects
+atomically. Actual cancellation dates and closed-period treatment require an
+agreed accounting policy.
+
+FINDINGS
+
+1. CRITICAL - Deleting a cheque bounce does not reverse its financial effects.
+Where: backend/transaction.js:651-717 and 3948-3968.
+The instrument-based bounce creates a CHEQUE_BOUNCE journal, releases invoice
+allocations, changes the instrument to BOUNCED and updates related history.
+The generic delete endpoint only marks the ChequeBounce document REVERSED. It
+does not undo the journal, restore allocations or reset the instrument/docket.
+Example: delete a recorded bounce; its list status can change while the party
+and bank journal and reopened invoice remain. It also returns success when no
+matching document was found. Confirm all entry points with integration tests.
+Fix direction: prevent deletion of linked bounce records until a transactional,
+authorized reversal can safely restore all dependencies; account for later
+payments and bank reconciliation before restoring an allocation.
+
+2. CRITICAL - The current cheque-bounce screen uses a document-only flow.
+Where: src/Transaction.jsx:5072-5073; backend/transaction.js:3248, 3346, 3948.
+The older screen saves, edits and deletes a bounce document through the legacy
+endpoint. That flow does not use the instrument-based posting and allocation
+service at backend/transaction.js:651. A bounce entered there can therefore be
+missing from the ledger and fail to reopen the invoice.
+Fix direction: establish the canonical flow and migrate or explicitly reconcile
+legacy records; do not silently double-post existing records.
+
+3. HIGH - Bounce releases discounts but only posts the cheque amount.
+Where: backend/chequeBounceAllocation.js:13-20 and 25-31;
+backend/transaction.js:679-706 and 1668-1676.
+The bounce releases nowAdjust plus discAmt from outstanding allocations, while
+the bounce journal debits the customer only for receiptAmount and leaves the
+original discount posting intact. Example: Rs 90 cheque plus Rs 10 discount
+settles Rs 100; after bounce the invoice may reopen by Rs 100 while the ledger
+customer balance rises by only Rs 90. Confirm the intended discount policy and
+test partial, multiple-invoice and opening-balance allocations.
+
+4. HIGH - Receipt reversal does not protect linked cheque lifecycle state.
+Where: backend/transaction.js:407, 1665-1677, 3103-3151; compare 651-717.
+A cheque receipt can create an instrument. The receipt delete handler releases
+allocations and reverses the receipt journal, but does not check or update the
+associated instrument, docket, reconciliation or bounce. A bounced receipt has
+already had its allocations released; deleting it can release them again or
+leave bank and cheque records inconsistent. The handler also clamps sales bill
+allocation to zero and skips missing bills, masking mismatches.
+Fix direction: block unsafe actions or reverse dependent lifecycle events in a
+controlled transaction; validate exact allocation ownership and amounts.
+
+5. HIGH - PDC docket deletion leaves instrument state behind.
+Where: backend/transaction.js:4824-4843; compare 4008-4025 and 4226-4238.
+Deletion marks the docket REVERSED and clears receipt pdcDocketId, but does not
+release or transition linked ChequeInstrument records or check their presented,
+cleared or bounced status. Docket, instrument and receipt can disagree.
+Fix direction: use one state machine, validate dependencies and atomically
+update instruments, receipts, docket and history. Test draft and final states.
+
+6. HIGH - Purchase cancellation/edit can create negative or wrong stock.
+Where: backend/server.js:11066, 11142, 11554-11562 and 30310-30363.
+Cancellation subtracts purchased stock without checking the resulting quantity
+or whether a stock row was matched. Example: buy 100, sell 70, cancel purchase;
+the remaining 30 may become minus 70. The journal can still be reversed.
+Fix direction: block unsafe cancellation/edit when later stock usage prevents a
+valid reversal; validate batch dependencies and matched updates transactionally.
+
+7. HIGH - Stock history is incomplete for financial documents.
+Where: backend/server.js:10818 and 11554-11562; 25351, 25661, 25779,
+27103, 27670 and 30555; compare 30357 and backend/p0Features.js:1180.
+Normal purchase creation/edit and debit/credit note stock changes do not have
+corresponding normal stock-movement recording calls in these paths. Purchase
+cancellation records a movement even when its original purchase did not.
+Consequently the movement report may not explain current stock. The special
+purchase reactivation path does record a movement at server.js:11370.
+Fix direction: record every stock effect and compensating movement consistently;
+reconcile existing stock and movements before any historical backfill.
+
+8. HIGH - Contra, collection and sales-service financial posting gaps.
+Where: backend/transaction.js:4856, 5446, 5532, 6169;
+backend/service.js:234-295.
+Contra and collection voucher paths save documents and change their status on
+delete without using the common journal service. Sales service saves, edits and
+deactivates a voucher without posting a journal. If these are financial
+transactions, cash/bank, party, revenue and tax balances can be incomplete.
+Confirm whether collection is informational or financial before choosing its
+posting; avoid posting the same underlying receipt twice.
+
+9. HIGH - Closed financial periods are not enforced by ordinary posting paths.
+Where: backend/financialPeriods.js:130-150; backend/transaction.js:674;
+backend/bankReconciliationService.js:45, 71; backend/p0Features.js:385-440.
+The central period validation is called by bank reconciliation and the newer
+cheque bounce, but not by ordinary journal, sales, purchase, receipt, payment and
+note operations in the inspected paths. Closed-period figures can be changed.
+Fix direction: enforce agreed period rules inside each financial transaction,
+including original and correction dates as appropriate.
+
+10. HIGH - Cancellation dates are inconsistent and can rewrite history.
+Where: backend/transaction.js:1438-1441, 3148 and backend/p0Features.js:436;
+compare backend/server.js:23293 and 30356; backend/accounting.js:71-87.
+Payment, receipt and journal-voucher cancellations use the original document
+date; sales and purchase use the current business date. A March receipt cancelled
+in April can disappear from the March net balance because the reversal is dated
+March. Define the approved date policy, including handling of closed periods,
+then test reports as of dates before and after a cancellation.
+
+11. HIGH - Missing original journals can be silently accepted on cancellation.
+Where: backend/accounting.js:74-75; callers include backend/transaction.js:1438,
+3148 and backend/server.js:30356.
+The reversal helper returns null if no current journal exists, and these callers
+do not check the result before marking the document reversed/cancelled. Legacy
+or damaged data can thus appear successfully cancelled without a matching
+reversal. A repeated request and a missing journal are different cases and need
+explicit handling. Reconcile ambiguous historical entries instead of guessing.
+
+12. HIGH - Opening balance corrections overwrite report history.
+Where: backend/openingBalances.js:130-148; backend/p0Features.js:263-275;
+backend/accountLedger.js:57.
+Opening changes mark old OPENING_BALANCE journals REVERSED without a dated
+opposite journal, while reports exclude those old opening rows. Historical
+reports can consequently change when an opening balance is edited or removed.
+Define effective-date and period policy and preserve a traceable correction.
+
+13. MEDIUM - Receipt reversal audit has the wrong before snapshot.
+Where: backend/transaction.js:3148-3151.
+The event stores receipt.toObject() as 'before' after the receipt was already
+marked REVERSED and saved. Capture the original before changing it and record
+both before and after with actor, reason and effective date.
+
+14. MEDIUM - Journal validation checks balancing, not account validity.
+Where: backend/accounting.js:21-59; backend/server.js:10818 and 13206.
+A balanced entry can use a nonblank but nonexistent, inactive or incorrectly
+classified account; several posting codes are hard-coded. This can distort
+financial reports even though debits equal credits. Establish valid firm-specific
+posting mappings and test them with existing data before enforcing them.
+
+15. POLICY DECISION - Inventory valuation and general ledger connection.
+Where: backend/server.js:10818, 13206, 15300.
+Purchases use PURCHASE and sales do not post inventory/COGS in these paths; stock
+adjustment has no financial journal. This could follow a periodic inventory
+policy, but a documented closing and reconciliation process is needed. If the
+business expects perpetual inventory, define costing and post the related
+inventory, COGS and adjustment entries. Do not assume a policy without approval.
+
+WHAT IS ALREADY PRESENT
+The common journal service validates balanced debit/credit lines and creates
+opposite lines for a normal reversal. Sales, purchase, receipt, payment, credit
+note, debit note and journal voucher have reversal calls. Several use database
+transactions. Their existence does not guarantee that related stock, allocations,
+periods and bank state are correct in every scenario. Settlement cancellation
+currently blocks settlements containing receipt amounts (server.js:30785).
+
+COPYABLE PROMPT FOR YOUR AI DEVELOPER
+------------------------------------------------------------
+Act as a senior ERP accounting and MongoDB engineer. Read
+ACCOUNTING_ENTRY_REVERSAL_ISSUES_AND_AI_PROMPT_2026-11-30.txt and inspect the
+current code independently; verify each finding and correct any outdated claim.
+Review all financial entry types and their create, edit, cancel, delete, import,
+retry and recovery paths, including sales, purchases, receipts, payments,
+journals, credit/debit notes, opening balances, contra, collection, sales
+service, cheque bounce, PDC, settlement, bank reconciliation and stock.
+
+First produce a dependency map for each entry showing document, journal, party
+outstanding, cash/bank, GST, inventory, stock movement, allocations, cheque/PDC,
+reports and audit events. For each operation state the expected accounting
+effect, current effect, evidence with file/line, severity and reproduction.
+Separate confirmed defects from hypotheses and policy decisions. Do not claim
+that balanced journals alone prove accounting correctness.
+
+Then implement and test fixes in small, reviewable stages. Every financial
+operation must be tenant-scoped, authorized, atomic and idempotent. Preserve the
+original document and journal history; create a correctly dated compensating
+entry where policy requires one. Check all dependent records and block unsafe
+operations when a correct reversal cannot be made. Handle missing or ambiguous
+legacy journals explicitly. Validate amount precision, account mappings and
+financial-period rules. Do not silently delete historical financial data.
+
+Ask the business/accountant to decide any unresolved posting, GST, costing,
+discount, cancellation-date or closed-period policy before implementing that
+policy. Treat informational vouchers differently only after confirming their
+intended meaning. Avoid duplicate postings when multiple workflows reference
+the same real-world transaction.
+
+Add meaningful automated tests using an isolated transactional database: create,
+edit and cancel each entry; check exact double-entry, allocations, stock,
+cash/bank, GST, reports and audit trail before and after. Cover repeated requests,
+concurrent updates, transaction rollback, missing records, cross-firm access,
+partially paid invoices, opening balances, discount and bounced/cleared cheques,
+later stock usage, and cancellation in a later or closed period. Include
+as-of-date report assertions, not just current balances.
+
+Provide a read-only historical reconciliation report, grouped by firm and
+document, with the exact discrepancies and proposed corrections. Prepare any
+repair or backfill as a separately reviewed, idempotent migration with backup,
+dry run, reconciliation and rollback plan. Never run it on production data
+without explicit authorization. Report changes, tests, remaining risks and
+unverified areas. Preserve unrelated work in the repository.
+------------------------------------------------------------

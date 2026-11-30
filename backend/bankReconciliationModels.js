@@ -17,7 +17,13 @@ const instrumentSchema = new mongoose.Schema({
     required: true,
   },
   currentDocketId: { type: mongoose.Schema.Types.ObjectId, default: null },
+  expectedClearingDate: { type: String, default: "" },
+  presentedDate: { type: String, default: "" },
   actualClearanceDate: { type: String, default: "" },
+  returnDate: { type: String, default: "" },
+  returnReasonCode: { type: String, default: "" },
+  returnReason: { type: String, default: "" },
+  bankReference: { type: String, default: "" },
   currentReconciliationId: { type: mongoose.Schema.Types.ObjectId, default: null },
   accountingMode: { type: String, enum: ["LEGACY_BANK_POSTED", "PDC_CLEARING"], required: true },
   clearingAccountCode: { type: String, default: "" },
@@ -32,11 +38,27 @@ const eventSchema = new mongoose.Schema({
   fromStatus: { type: String, default: "" },
   toStatus: { type: String, required: true },
   effectiveDate: { type: String, required: true },
+  docketId: { type: mongoose.Schema.Types.ObjectId, default: null },
   reconciliationMatchId: { type: mongoose.Schema.Types.ObjectId, default: null },
+  statementLineId: { type: mongoose.Schema.Types.ObjectId, default: null },
+  journalSourceType: { type: String, default: "" },
+  journalSourceId: { type: String, default: "" },
   reason: { type: String, default: "" },
   userId: { type: String, required: true },
 }, { timestamps: { createdAt: true, updatedAt: false }, collection: "T_ChequeLifecycleEvent" });
 eventSchema.index({ distributorId: 1, firmId: 1, chequeInstrumentId: 1, createdAt: 1 });
+
+const statementImportSchema = new mongoose.Schema({
+  ...tenant,
+  houseBankAccountId: { type: String, required: true, trim: true },
+  sourceFileName: { type: String, default: "" },
+  sourceHash: { type: String, required: true, trim: true },
+  fromDate: { type: String, default: "" },
+  toDate: { type: String, default: "" },
+  importedBy: { type: String, required: true },
+  status: { type: String, enum: ["IMPORTED", "REVERSED"], default: "IMPORTED" },
+}, { timestamps: true, collection: "T_BankStatementImport" });
+statementImportSchema.index({ distributorId: 1, firmId: 1, houseBankAccountId: 1, sourceHash: 1 }, { unique: true });
 
 const statementLineSchema = new mongoose.Schema({
   ...tenant,
@@ -72,5 +94,6 @@ matchSchema.index({ distributorId: 1, firmId: 1, statementLineId: 1, status: 1 }
 
 export const ChequeInstrument = mongoose.models.T_ChequeInstrument || mongoose.model("T_ChequeInstrument", instrumentSchema);
 export const ChequeLifecycleEvent = mongoose.models.T_ChequeLifecycleEvent || mongoose.model("T_ChequeLifecycleEvent", eventSchema);
+export const BankStatementImport = mongoose.models.T_BankStatementImport || mongoose.model("T_BankStatementImport", statementImportSchema);
 export const BankStatementLine = mongoose.models.T_BankStatementLine || mongoose.model("T_BankStatementLine", statementLineSchema);
 export const BankReconciliationMatch = mongoose.models.T_BankReconciliationMatch || mongoose.model("T_BankReconciliationMatch", matchSchema);

@@ -1,0 +1,362 @@
+TOTAL SOLUTION ERP - SOFTWARE ISSUES AUDIT
+Date: 30 November 2026
+Audit type: Source review and isolated automated tests
+=======================================================================
+
+1. EXECUTIVE SUMMARY
+-----------------------------------------------------------------------
+This report covers the ERP software in this workspace: masters, sales,
+purchase, stock, finance, reporting, security, and operational controls.
+The main risks are incomplete financial-period enforcement, accounting
+integration for some vouchers, and cheque-bounce handling. Some issues
+depend on the intended business workflow and need owner confirmation.
+The backend isolated test suite passed 309 tests, but it does not connect
+to a real database and is not end-to-end UAT. No production transactions,
+deployment, or device testing were performed. A release decision requires
+transactional and reconciliation tests on a separate test environment.
+
+2. SCOPE, METHOD AND LIMITATIONS
+-----------------------------------------------------------------------
+Reviewed current React/Vite frontend, Express/MongoDB backend, selected
+financial and security flows, tests, and existing audit/release documents.
+The review is risk focused; it is not a line-by-line certification of every
+screen or API. The working tree already contained changes in transaction.js,
+Dashboard.jsx, Dashboard.css, api/config.js, and an untracked receipt test.
+This report describes that working tree, not necessarily deployed software.
+
+Evidence labels:
+  CONFIRMED IN CODE - the described code behavior is visible in source.
+  RISK / NEEDS VERIFICATION - impact or actual outcome has not been proved.
+  REQUIREMENT DECISION - confirm whether the business needs that feature.
+No live defect reproduction or actual monetary mismatch is claimed.
+
+Verification: npm.cmd test in backend on this working tree: 309 passed,
+0 failed. The test preload explicitly blocks network and database access;
+many tests use mocks. This does not prove database rollback, concurrent
+posting, production configuration, report reconciliation or browser flows.
+Earlier reports are historical leads, not assumed current defects. For
+example, group/area descriptions, category parent handling and parts of
+receipt editing have since changed. The current global fetch wrapper also
+means a raw fetch call alone is not proof of missing authentication.
+
+3. ISSUE REGISTER
+-----------------------------------------------------------------------
+ISSUE ERP-AUD-01: FINANCIAL PERIOD CONTROL IS NOT WIRED TO POSTING
+Status: CONFIRMED IN CODE; live effect needs verification
+Severity / priority: Critical / P1
+Module: Financial periods, sales, purchasing, finance
+Evidence: backend/financialPeriods.js, validateFinancialOperation, around
+line 131, says journal/handler integration is pending. Bank reconciliation
+calls the validator, but no calls were found in the inspected main sales,
+purchase, receipt and journal handlers. The closureAssessment function
+around line 52 always returns canClose=false and UNKNOWN gates.
+Scenario: Configure a historical period as closed, then attempt a financial
+posting or correction dated within it through an ordinary transaction API.
+Expected: All relevant create, edit, cancellation and reversal operations
+are checked inside the same database transaction and rejected if closed;
+closing is allowed only after real reconciliation gates pass.
+Actual: Period validation is used for bank reconciliation but was not found
+in the main posting handlers inspected; the close operation intentionally
+remains blocked. This is source evidence, not a performed live bypass test.
+Business impact: Closed-period changes may affect signed-off reports, and
+normal month-end closure cannot be certified through this mechanism.
+Recommendation: Agree a period policy, integrate validation for each
+financial mutation including both original and effective dates, implement
+real reconciliation gates, and test with transaction conflicts and rollback.
+Workaround: Maintain a documented manual close and independent review; it
+does not provide an automated system lock.
+Retest: Open/closed/unconfigured dates, concurrent close and posting,
+edits, cancellations, reversals, all roles, and audit rollback.
+
+ISSUE ERP-AUD-02: CONTRA VOUCHER SAVES WITHOUT JOURNAL POSTING
+Status: CONFIRMED IN CODE; financial impact needs business confirmation
+Severity / priority: High / P1
+Module: Cash and bank / Contra
+Evidence: backend/transaction.js:4493-4505 creates a Contra document using
+Contra.create; this handler has no journal posting, audit event, or shared
+financial transaction. Accounting helpers exist elsewhere in the same file.
+Scenario: Save a cash deposit or bank transfer via Contra.
+Expected: If Contra represents a financial transfer, post balanced cash
+and bank movements atomically, preserve history, and reflect them in books.
+Actual: The create handler saves the voucher record only; no journal is
+created in that handler. No actual report discrepancy has been measured.
+Impact: Cash/bank ledger and trial balance may omit the transfer if no
+separate posting process exists. Edit and reversal need the same review.
+Recommendation: Confirm the voucher's accounting purpose. If financial,
+post balanced entries and audit atomically; edits should reverse/repost and
+deletes should reverse. Test against bank book, cash book and trial balance.
+Workaround: Reconcile against a separately approved accounting process.
+Retest: deposit, withdrawal, bank transfer, edit, reversal, duplicate retry,
+period lock and rollback after an injected journal failure.
+
+ISSUE ERP-AUD-03: CHEQUE BOUNCE SAVE DOES NOT APPLY BOUNCE ALLOCATIONS
+Status: CONFIRMED IN CODE; runtime reconciliation not performed
+Severity / priority: High / P1
+Module: Cheque bounce / receipts / customer outstanding
+Evidence: backend/transaction.js:2918-2989 creates a ChequeBounce record.
+backend/chequeBounceAllocation.js exports releaseBouncedReceiptAllocations,
+but a source search found no production caller of that function. The create
+handler contains no receipt-allocation release or journal reversal.
+Scenario: Save a bounce for a cheque that previously settled an invoice.
+Expected: The correct receipt allocations and outstanding are reopened,
+and accounting/bank effects are handled according to the approved policy.
+Actual: The inspected create handler records the bounce; it does not call
+the allocation-release helper. No live database test was performed.
+Impact: Customer outstanding and bank/ledger balances may remain incorrect.
+Recommendation: Define bounce lifecycle, validate the original receipt and
+tenant, release allocations, reverse or post accounting and audit as one
+transaction. Protect against repeated bounce and ambiguous legacy links.
+Workaround: Finance should independently reconcile bounced instruments.
+Retest: single and multiple invoices, opening balances, repeated request,
+wrong firm, missing original receipt, edit/cancel and injected failure.
+
+ISSUE ERP-AUD-04: SALES SERVICE VOUCHERS ARE NOT INTEGRATED WITH JOURNAL
+Status: CONFIRMED IN CODE; reporting and business impact needs verification
+Severity / priority: High / P1
+Module: Sales Service / accounting / GST
+Evidence: backend/service.js:225-258 saves, edits and deactivates service
+vouchers directly. No journal or audit helper is imported in that module;
+backend/gstReports.js uses sales, purchase and note sources, with no
+SalesService reference found in the inspected report sources.
+Scenario: Create a taxable service voucher and run financial and GST reports.
+Expected: If it is an accounting invoice, the customer, revenue and tax
+balances and relevant reports include it, with traceable reversal history.
+Actual: The route stores the service document without a journal or audit
+event; inclusion in all reporting has not been established.
+Impact: Possible omitted revenue, tax and outstanding; actual figures have
+not been reconciled. Deactivation may also hide history from the list.
+Recommendation: Establish whether these are financial invoices. If so,
+integrate balanced posting, reversals, audit, period checks and all relevant
+reports, and reconcile to source documents. Validate GST with finance.
+Retest: intra/interstate service, tax split, add/less, edit, cancel, report,
+ledger, duplicate retry and rollback.
+
+ISSUE ERP-AUD-05: COLLECTION VOUCHER ACCOUNTING INTENT IS UNCLEAR
+Status: CONFIRMED IN CODE; REQUIREMENT DECISION
+Severity / priority: High / P1 if it records actual collections
+Module: Collection Voucher
+Evidence: backend/transaction.js:5169-5180 creates a CollectionVoucher
+directly without a journal, audit event, or linked receipt in that handler.
+Scenario: Enter a voucher for cash collected by a salesman.
+Expected: The resulting financial effect matches the approved collection
+workflow and does not duplicate a receipt or omit an actual cash movement.
+Actual: Only voucher creation is evident in the inspected handler.
+Impact: If the voucher is itself a financial event, accounting may be
+incomplete; if informational, treating it as another receipt may double
+count. Neither result is asserted without workflow and data evidence.
+Recommendation: Document whether this is a register, handover or posting;
+link it to underlying receipts and add appropriate transactional controls,
+audit and reconciliation. Avoid introducing a second posting by assumption.
+Retest: voucher totals versus receipts, duplicate handover, edit, reversal,
+cash/bank totals, and any downstream posting.
+
+ISSUE ERP-AUD-06: LEGACY DIRECT RECEIPT PATH HAS DIFFERENT CONTROLS
+Status: CONFIRMED IN CODE; reachability and impact need verification
+Severity / priority: High / P1
+Module: Receipt / sales / accounting
+Evidence: backend/server.js:23124-23165 exposes POST /api/receipt. It saves
+a receipt and audit event within a transaction, but does not call a journal
+posting helper in that handler. It permits only one such receipt per bill
+and compares amount with original NetAmount. The separate transaction receipt
+path at backend/transaction.js:1131 uses allocations and journal posting.
+Scenario: A client uses the legacy direct endpoint for a partially paid bill
+or a bill already affected by another receipt route.
+Expected: All supported routes share authoritative outstanding, allocation,
+idempotency, posting and reversal rules.
+Actual: The implementations differ; no actual overpayment or client usage
+has been established. Existence checks in one collection do not by themselves
+prove that allocations from all receipt sources are accounted for.
+Impact: Potential inconsistent outstanding, missing journal or inability to
+take a second partial receipt, depending on actual client and data flow.
+Recommendation: Inventory endpoint callers and receipt collections; migrate
+to one characterized service or safely retire the legacy endpoint after
+compatibility review. Reconcile existing records before any migration.
+Retest: two partial receipts, simultaneous receipt paths, uncertain retry,
+opening balance, cancellation and ledger/outstanding reconciliation.
+
+ISSUE ERP-AUD-07: AUTOMATIC E-INVOICE PORTAL UPLOAD IS UNAVAILABLE
+Status: CONFIRMED IN CODE; REQUIREMENT DECISION
+Severity / priority: High / P1 if automatic portal integration is required
+Module: E-invoice
+Evidence: backend/server.js:13447-13454 returns HTTP 501 and says the portal
+API is not configured. src/EInvoiceReport.jsx:215 disables portal generation
+and e-way generation; JSON creation is available separately.
+Expected: If automated integration is required, submit successfully to the
+authorized service and track verified responses and errors.
+Actual: Upload endpoint always reports unavailable in the inspected code.
+Impact: Staff must use a separately approved process; a JSON file alone does
+not demonstrate that an IRN was issued or a statutory filing completed.
+Recommendation: Confirm required integration and authorized provider; design
+secure submission, retries, IRN response validation, status and audit trail.
+Workaround: Use the organization's approved external portal procedure.
+Retest: valid/invalid payload, timeout, duplicate submission, cancellation,
+response reconciliation and permissions. Obtain current tax advice separately.
+
+ISSUE ERP-AUD-08: CUSTOMER BANK LOOKUP MAY BE EMPTY ON RECEIPT
+Status: RISK / NEEDS VERIFICATION
+Severity / priority: Medium / P2
+Module: Receipt / customer bank
+Evidence: src/Dashboard.jsx:14018-14043 loads customerBanks for the Customer
+Bank Master screen, and src/Transaction.jsx:48 and :10030 consumes that
+prop. Confirm all other loaders and actual route state in browser before
+concluding a defect; transaction-specific receipt lookups also exist.
+Scenario: Sign in and open Receipt before visiting Customer Bank Master.
+Expected: Eligible drawer banks appear for the current firm.
+Actual: Not tested in a browser; the general lookup condition suggests the
+bank list may remain empty until its master has been opened.
+Impact: Users may be unable to select the correct drawer bank.
+Recommendation: Load banks when the receipt workflow needs them, with firm
+scoping and a clear loading/error state if the scenario is reproduced.
+Retest: fresh session, direct Receipt access, saved bank, empty list, denied
+permission and switching firms.
+
+ISSUE ERP-AUD-09: SERVICE VOUCHER CAN CALCULATE A NEGATIVE NET AMOUNT
+Status: CONFIRMED IN CODE; actual UI/API outcome needs verification
+Severity / priority: Medium / P2
+Module: Sales Service / financial validation
+Evidence: backend/service.js:123-133 checks addAmount and lessAmount are
+nonnegative, then calculates total + GST + add - less without checking that
+the final net is nonnegative. Schema netAmount has no minimum at line 40.
+Scenario: Service amount 100, GST 0, add 0 and less 150.
+Expected: Reject or explicitly support a negative-value document under an
+approved credit-note policy.
+Actual: The inspected validation has no final nonnegative-net check.
+Impact: Negative invoices or misleading service totals may be stored.
+Recommendation: Define allowed adjustment policy and validate all amounts
+and final net on the server; use a proper credit-note flow where appropriate.
+Retest: zero, negative, excessive less, decimals, edit and report exports.
+
+ISSUE ERP-AUD-10: AUDIT COVERAGE IS PARTIAL
+Status: CONFIRMED IN CODE; comprehensive coverage not established
+Severity / priority: High / P1
+Module: Master data / vouchers / controls
+Evidence: backend/audit.js defines redacted before/after events. Calls exist
+for many sales, purchase, receipt and configuration operations, but inspected
+Contra, Collection Voucher and Sales Service creation paths have no call.
+No storage-level immutability or production retention evidence was assessed.
+Expected: Agreed sensitive changes have accountable, durable audit records,
+including actor, time, source, before/after, reason and reversal link.
+Impact: Missing events reduce ability to investigate disputes or fraud.
+Recommendation: Inventory critical actions, add transactional events, guard
+access and retention independently, and review master changes and overrides.
+Retest: create/edit/delete, denied actions, reversal, logging failure,
+redaction, cross-firm access and retention/access controls.
+
+ISSUE ERP-AUD-11: LEGACY PLAINTEXT PASSWORD COMPATIBILITY REMAINS
+Status: CONFIRMED IN CODE; production configuration/data unknown
+Severity / priority: High / P1 if legacy credentials remain
+Module: Authentication / deployment
+Evidence: backend/auth.js:35-51 permits plaintext comparison unless
+BCRYPT_ONLY=true, then migrates compatible credentials after successful login.
+New credentials use bcrypt. backend/README.md documents a migration process.
+Impact: Unmigrated plaintext credentials may be exposed if database backups or
+access are compromised. Actual production counts and settings are unknown.
+Recommendation: Inventory counts without exposing values; back up, migrate
+or reset exceptions with approval, verify logins, then enable bcrypt-only.
+Retest: legacy, hashed, malformed, overlength, disabled and revoked users;
+confirm backup and migration reconciliation before any live change.
+
+ISSUE ERP-AUD-12: ROUNDING AND END-TO-END RECONCILIATION NEED PROOF
+Status: RISK / NEEDS VERIFICATION
+Severity / priority: High / P1
+Module: Sales, purchase, GST, stock and accounting reports
+Evidence: backend/financialValidation.js:13 rounds JavaScript Number values;
+backend/accounting.js validates journal lines in minor units. Automated tests
+cover selected calculations, not production data or every financial flow.
+Impact: Potential rounding differences, stale source data or missing postings
+could affect reports. No discrepancy or tax error is asserted from this review.
+Recommendation: Agree rounding policy and tolerances; reconcile source lines,
+document totals, stock movements, journals, outstanding and reports using
+representative historical and boundary data. Consider decimal-safe arithmetic
+where required after characterizing existing behavior.
+Retest: half-paise boundaries, discounts/free units, partial returns, multiple
+rates, interstate/intrastate, cancellation, year end and large amounts.
+
+ISSUE ERP-AUD-13: RELEASE AND BACKUP EVIDENCE IS INCOMPLETE
+Status: RISK / NEEDS VERIFICATION
+Severity / priority: High / P1
+Module: Operations / security / recovery
+Evidence: backend/integration/RELEASE-HOLD.md documents open release gates,
+including replica-set transactions, route permissions, deployment topology,
+and migration evidence. docs/BACKUP_AND_RECOVERY.md states its runbook does
+not establish that production backup or restores are active.
+Impact: A deployment or data loss may exceed the business recovery tolerance;
+production exposure cannot be inferred from source alone.
+Recommendation: Confirm target release and permissions, use a disposable
+transaction-capable database for failure/concurrency tests, verify deployed
+indexes, restore a backup in isolation, and record reconciliation and RPO/RTO.
+Retest: restoration drill, login and logout, negative access across firms,
+posting rollback, duplicate retries and cutover checklist.
+
+4. POSITIVE CONTROLS OBSERVED
+-----------------------------------------------------------------------
+- Global API authentication and database-derived identity are present in
+  backend/auth.js and backend/server.js. Operation permissions are applied
+  to many routes; complete route-level coverage remains unverified.
+- Browser sessions use an HttpOnly cookie and CSRF checks; production
+  topology and cookie behavior still need deployment-specific verification.
+- Journal validation requires positive balanced debit/credit lines, and
+  several financial flows use MongoDB transactions and audit events.
+- Receipt create includes an idempotency key and unique index in the main
+  transaction router. This does not establish every receipt path is safe.
+- Batch and expiry information and reports exist. No conclusion is made
+  about whether automated FEFO is required by this business.
+
+5. RECONCILIATION AND TEST PLAN
+-----------------------------------------------------------------------
+No test firm or database evidence was supplied, so all following cases are
+NOT EXECUTED / BLOCKED pending an isolated test environment:
+
+T01 Master -> purchase -> stock: receive 10 units, include a free unit,
+verify batch quantity, purchase journal and purchase/stock reports.
+T02 Stock -> sale -> finance: sell 3 units, validate stock, invoice tax,
+customer outstanding, balanced journal, sales and GST reports.
+T03 Return/cancel: reverse part and whole transactions, verify original
+and reversing events, stock, outstanding, GST and report totals.
+T04 Receipt: two partial payments, advance, retry and reversal; reconcile
+receipt list, allocations, party ledger, cash/bank book and journal.
+T05 Bounce: bounce one receipt allocated to multiple bills; verify each
+balance reopens once, bank and journal agree and retry is safe.
+T06 Contra and collection: trace each voucher to source and GL as required
+by the approved business policy, avoiding double counting.
+T07 Service invoice: reconcile service amount and GST to ledger, outstanding
+and returns/reporting; verify cancellation history.
+T08 Access: each role attempts view/create/edit/delete/print/export in its
+own firm and another firm, including direct API and nested identifiers.
+T09 Periods: open and closed periods, edit, reversal, concurrent close and
+posting; validate atomic rollback in a transaction-capable replica set.
+T10 Concurrency: parallel sale of last stock, duplicate receipt submission,
+timeout after commit and retry; check unique indexes and idempotency.
+T11 Reports: filter/date boundaries, opening balances, zero/negative values,
+drill-down, export totals and transaction-to-report reconciliation.
+T12 Operations: restore backup into isolation, check indexes and reconcile
+control totals; measure recovery time and document exceptions.
+
+6. RISK PRIORITY AND ACTION PLAN
+-----------------------------------------------------------------------
+P1 immediate: confirm period controls; agree contra, collection and service
+posting policies; connect bounce handling; assess direct receipt callers;
+verify credentials, security gates, backups and financial reconciliation.
+P2 short term: reproduce receipt bank lookup and service net validation;
+extend audit coverage and automate targeted integration/regression tests.
+Long term: maintain documented accounting contracts, decimal/rounding policy,
+period gates, monitoring and independent restore/reconciliation exercises.
+
+Risk ratings are provisional. Likelihood and impact depend on configuration,
+volume and whether the affected workflows are used. Do not treat a code
+observation as proof that a real transaction failed or data was corrupted.
+
+7. RELEASE RECOMMENDATION AND RETEST
+-----------------------------------------------------------------------
+HOLD for a release that relies on the affected accounting and period flows
+until the business confirms their intent and the P1 risks are resolved or
+explicitly accepted, with evidence from an isolated replica-set UAT. The
+existing release-hold document also lists unresolved deployment gates. This
+is not a finding that the running production service is failing today.
+
+For each fix: reproduce using a test firm; record expected versus actual;
+run positive, negative, permissions and duplicate/concurrency cases; inspect
+source document, stock, journal, audit and reports; test rollback; obtain
+finance sign-off. Record version, environment and evidence with each result.
+
+END OF REPORT

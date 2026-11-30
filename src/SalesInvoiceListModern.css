@@ -292,14 +292,14 @@
   .sales-invoice-modern .sales-invoice-heading-icon { width: 28px; height: 28px; }
   .sales-invoice-modern .sales-invoice-heading-icon svg { width: 16px; height: 16px; }
   .sales-invoice-modern .ts-sales-page-header > div:first-child { padding-left: 36px; }
-  .sales-invoice-modern .ts-sales-page-actions .ts-btn, .sales-invoice-modern .ts-sales-page-actions .ts-btn.primary, .sales-invoice-modern .ts-open-filter-button { height: 28px; min-height: 28px; padding: 0 9px; font-size: 10px; }
+  .sales-invoice-modern .ts-sales-page-actions .ts-btn, .sales-invoice-modern .ts-sales-page-actions .ts-btn.primary, .sales-invoice-modern .ts-open-filter-button { height: 32px; min-height: 32px; padding: 0 9px; font-size: 12px; }
   .sales-invoice-modern .ts-reference-list-toolbar { margin-bottom: 6px; }
-  .sales-invoice-modern .ts-reference-list-search { height: 28px; min-height: 28px; }
-  .sales-invoice-modern .ts-reference-list-search > input { font-size: 11px; }
+  .sales-invoice-modern .ts-reference-list-search { height: 32px; min-height: 32px; }
+  .sales-invoice-modern .ts-reference-list-search > input { font-size: 12px; }
   .sales-invoice-modern .ts-sales-grid :is(th, td) { height: 29px; padding: 3px 7px !important; font-size: 11px; line-height: 1.2; }
-  .sales-invoice-modern .ts-sales-grid thead th, .sales-invoice-modern .ts-sales-grid thead th:last-child { height: 28px; font-size: 10px; }
+  .sales-invoice-modern .ts-sales-grid thead th, .sales-invoice-modern .ts-sales-grid thead th:last-child { height: 32px; font-size: 11px; }
   .sales-invoice-modern .ts-invoice-link { font-size: 11px; }
-  .sales-invoice-modern .ts-row-actions button { width: 23px; height: 23px; }
+  .sales-invoice-modern .ts-row-actions button { width: 32px; height: 32px; }
   .sales-invoice-modern .ts-row-actions button svg { width: 14px; height: 14px; }
   .sales-invoice-modern .ts-grid-scroll { height: min(320px, 48vh) !important; max-height: 320px !important; }
   .sales-invoice-modern .ts-grid-footer { min-height: 32px; padding: 3px 8px; font-size: 10px; }
@@ -312,8 +312,8 @@
   .sales-invoice-modern .ts-grid-footer { box-sizing: border-box; min-height: 36px; padding: 4px 8px; gap: 8px; background: #fff !important; }
   .sales-invoice-modern .ts-pagination-wrap { gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
   .sales-invoice-modern .ts-pagination { gap: 3px; }
-  .sales-invoice-modern .ts-pagination-wrap > select { box-sizing: border-box; width: 52px !important; height: 26px !important; min-height: 26px !important; margin: 0; padding: 0 5px !important; font-size: 10px !important; }
-  .sales-invoice-modern .ts-pagination button { box-sizing: border-box; width: 26px; min-width: 26px; height: 26px; min-height: 26px; padding: 0; border-radius: 4px; font-size: 10px; box-shadow: none; }
+  .sales-invoice-modern .ts-pagination-wrap > select { box-sizing: border-box; width: 58px !important; height: 32px !important; min-height: 32px !important; margin: 0; padding: 0 5px !important; font-size: 11px !important; }
+  .sales-invoice-modern .ts-pagination button { box-sizing: border-box; width: 32px; min-width: 32px; height: 32px; min-height: 32px; padding: 0; border-radius: 6px; font-size: 11px; box-shadow: none; }
   .sales-invoice-modern .premium-sales-pagination-dots { padding: 0 2px; }
 }
 @media screen and (max-width: 760px) {
