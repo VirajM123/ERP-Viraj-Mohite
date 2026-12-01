@@ -27,6 +27,10 @@ test("PDC returns only the requested bank, date range and clearing type", () => 
       _id: "other-date", rno: 14, billSeries: "REC", partyId: "P-4", partyName: "Old Party",
       bankCash: "HDFC Main", chequeNo: "1004", chequeDate: "2026-10-31", drawerBankName: "HDFC Main", receiptAmount: 4000,
     },
+    {
+      _id: "timestamp", rno: 15, billSeries: "REC", partyId: "P-5", partyName: "Timestamp Party",
+      bankCash: "HDFC Main", chequeNo: "1005", chequeDate: "2026-11-05T18:30:00.000Z", drawerBankName: "HDFC Main", receiptAmount: 5000,
+    },
   ];
   const criteria = {
     houseBank: "hdfc main", fromDate: "2026-11-04", toDate: "2026-11-05", clearingDate: "2026-11-06",
@@ -36,9 +40,12 @@ test("PDC returns only the requested bank, date range and clearing type", () => 
   const localBank = buildEligiblePdcChequeRows(receipts, { ...criteria, clearingType: "LOCAL BANK" });
   const outsideBank = buildEligiblePdcChequeRows(receipts, { ...criteria, clearingType: "OUTSIDE BANK" });
 
-  assert.deepEqual(sameBank.map((row) => row.id), ["same"]);
+  // These two legacy-compatible formats must remain eligible after the
+  // request date range has been normalized, rather than being discarded by a
+  // raw MongoDB string comparison.
+  assert.deepEqual(sameBank.map((row) => row.id), ["same", "timestamp"]);
   assert.deepEqual(localBank.map((row) => row.id), ["local"]);
-  assert.deepEqual(outsideBank.map((row) => row.id), ["same", "local"]);
+  assert.deepEqual(outsideBank.map((row) => row.id), ["same", "local", "timestamp"]);
   assert.deepEqual(sameBank[0], {
     id: "same", receiptId: "same", srNo: 1, chequeNo: "1001", chequeDate: "2026-11-04", amount: 1250,
     clearingDate: "2026-11-06", receiptSeries: "REC", receiptNo: 11,

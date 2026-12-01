@@ -4127,13 +4127,16 @@ router.get(
         status: { $ne: "REVERSED" },
         _id: { $in: receiptIds },
         chequeNo: { $exists: true, $nin: ["", null] },
-        chequeDate: { $gte: fromDate, $lte: toDate },
-        bankCash: houseBank,
       }))
         .select("_id rno billSeries partyId partyCode partyName bankCash receiptAmount chequeNo chequeDate drawerBankName drawerBank drawerBankBranch branch")
         .sort({ chequeDate: 1, rno: 1, _id: 1 })
         .lean() : [];
 
+      // Receipt cheque dates from desktop imports can be stored as DD/MM/YYYY
+      // or as an ISO timestamp.  A MongoDB string range would compare those
+      // raw formats lexicographically and silently omit valid cheques.  The
+      // shared eligibility helper normalizes both the receipt and requested
+      // dates before applying the inclusive bank/date filters.
       const data = buildEligiblePdcChequeRows(receipts, {
         houseBank,
         fromDate,
