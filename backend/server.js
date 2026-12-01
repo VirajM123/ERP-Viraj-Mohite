@@ -37,7 +37,7 @@ import {
 import { writeAuditEvent } from "./audit.js";
 import { postBalancedJournal, reverseSourceJournal } from "./accounting.js";
 import { salesLoadStatusCondition } from "../shared/salesLoadStatus.js";
-import { reserveSettlementAllocation } from "./settlementAllocation.js";
+import { activeSettlementInvoiceReference, reserveSettlementAllocation, resolveLoadedSalesInvoice, settlementInvoiceAction } from "./settlementAllocation.js";
 import { nextDocumentNumber } from "./counters.js";
 import { businessDateIST } from "./businessDate.js";
 import { assertSalesDateAllowed } from "./generalSetupDatePolicy.js";
@@ -7898,8 +7898,9 @@ app.get("/api/sales/bill", ensureConnection, authorizeReadFor(
     const billFilter = {
       distributorId,
       firmId,
-      // Keep old records (created before isActive was introduced) editable.
-      isActive: { $ne: false },
+      ...(req.query.cancelledView === "1"
+        ? salesLoadStatusCondition("cancelled")
+        : { isActive: { $ne: false } }),
     };
 
     if (billId && mongoose.Types.ObjectId.isValid(billId)) {
@@ -8765,7 +8766,7 @@ const editedStockItems = await applySalesStockMovement({
 
     const normalizedItems = editedStockItems.map((item, index) => {
       const finalQty = Number(item.qty ?? item.quantity ?? item.Qty ?? 0);
-      const finalFree = Number(item.free ?? item.Free ?? 0);
+      const finalFree = Number(item.free ?? item.Free ?? item.freeQty ?? 0);
 
       return {
         ...item,
@@ -9217,7 +9218,7 @@ synchronizedBill.Items =
     }
     await writeAuditEvent(req, { entityType: "SALES", entityId: String(id), action: "UPDATE", before: oldBill.toObject(), after: updatedBill.toObject() }, session);
     await recordStockMovements({
-      distributorId, firmId, godown: GDCode, items, movementDate: BillDate,
+      distributorId, firmId, godown: GDCode, items: normalizedItems, movementDate: BillDate,
       sourceType: "SALES", sourceId: updatedBill._id,
       documentNo: `${String(BillSeries || "")}${Number(BillNo)}`,
       direction: -1, userId: req.auth.userId, session,
@@ -13273,7 +13274,7 @@ app.post(
         await writeAuditEvent(req, { entityType: "CREDIT_OVERRIDE", entityId: String(savedHeader._id), action: "APPROVE", reason: creditControl.reason, after: creditControl }, session);
       }
       await recordStockMovements({
-        distributorId, firmId, godown: GDCode, items, movementDate: BillDate,
+        distributorId, firmId, godown: GDCode, items: savedStockItems, movementDate: BillDate,
         sourceType: "SALES", sourceId: savedHeader._id,
         documentNo: `${normalizedBillSeries}${assignedBillNo}`,
         direction: -1, userId: req.auth.userId, session,
@@ -20933,6 +20934,7 @@ app.get("/api/print-load", ensureConnection, securityRouter.authorizeRequest("SA
 const settleLoadBillSchema = new mongoose.Schema(
   {
     sr: Number,
+    SalesBillId: String,
 
     billSeries: String,
     billNo: String,
@@ -20967,6 +20969,7 @@ const settleLoadBillSchema = new mongoose.Schema(
     adjust: String,
     pending: String,
     cancel: String,
+    invoiceAction: String,
     status: String,
     originalBillAmount: {
       type: Number,
@@ -21082,6 +21085,7 @@ const receiptSchema = new mongoose.Schema(
     receiptBills: [
       {
         trnSeries: String,
+        salesInvoiceId: String,
         trnNo: String,
         trnDate: String,
         amount: Number,
@@ -21206,35 +21210,47 @@ app.get("/api/reports/load-wise/:type", ensureConnection,
     }
   });
 
-app.post(
-  "/api/settle-load/save",
-  ensureConnection,
-  securityRouter.authorizeRequest("SALES", "SETTLE_LOAD", "add"),
-  async (req, res) => {
+const saveLoadSettlement = (mode) => async (req, res) => {
     const session =
       await mongoose.startSession();
 
-    try {
-      session.startTransaction();
-
-      const {
-        firmName = "",
-        loadSeries = "",
-        loadNo,
-        loadDate = "",
-        settlementDate = "",
-        narration = "",
-        items = [],
-        summary = {},
-      } = req.body;
+    const saveSettlement = async () => {
       const { distributorId, firmId } = req.auth;
 
+      const scope = { distributorId, firmId };
+      let requestedSettlement;
+      if (mode === "edit") {
+        if (!mongoose.isValidObjectId(req.params.id)) {
+          throw Object.assign(new Error("Invalid settlement ID."), { statusCode: 400 });
+        }
+        requestedSettlement = await SettleLoad.findOne({ ...scope, _id: req.params.id, isActive: true }).session(session).lean();
+        if (!requestedSettlement) {
+          throw Object.assign(new Error("Settle Load record not found."), { statusCode: 404 });
+        }
+        if ((req.body.loadNo != null && String(req.body.loadNo).trim() !== requestedSettlement.loadNo) ||
+            (req.body.loadSeries != null && String(req.body.loadSeries).trim() !== requestedSettlement.loadSeries)) {
+          throw Object.assign(new Error("A settlement cannot be moved to another load."), { statusCode: 409 });
+        }
+      }
+
+      const {
+        firmName = requestedSettlement?.firmName ?? "",
+        loadSeries = "",
+        loadNo,
+        loadDate = requestedSettlement?.loadDate ?? "",
+        settlementDate = requestedSettlement?.settlementDate ?? "",
+        narration = requestedSettlement?.narration ?? "",
+        items = [],
+        summary: submittedSummary = {},
+      } = req.body;
+      const summary = mode === "save" ? submittedSummary : {};
+
       const cleanLoadSeries = String(
-        loadSeries || ""
+        requestedSettlement?.loadSeries ?? loadSeries
       ).trim();
 
       const cleanLoadNo = String(
-        loadNo || ""
+        requestedSettlement?.loadNo ?? (loadNo || "")
       ).trim();
 
       if (!distributorId || !firmId) {
@@ -21244,18 +21260,14 @@ app.post(
       }
 
       if (!cleanLoadNo) {
-        throw new Error(
-          "Load No is required"
-        );
+        throw Object.assign(new Error("Load No is required"), { statusCode: 400 });
       }
 
       if (
         !Array.isArray(items) ||
         items.length === 0
       ) {
-        throw new Error(
-          "No Settle Load bills found"
-        );
+        throw Object.assign(new Error("No Settle Load bills found"), { statusCode: 400 });
       }
 
       const load = await LoadHeader.findOne({
@@ -21269,12 +21281,10 @@ app.post(
       }).session(session);
 
       if (!load) {
-        throw new Error(
-          "Original Load not found"
-        );
+        throw Object.assign(new Error("Original Load not found"), { statusCode: 404 });
       }
 
-      const existingSettlement = await SettleLoad.findOne({
+      const existingSettlement = requestedSettlement ?? await SettleLoad.findOne({
         distributorId,
         firmId,
         loadSeries: cleanLoadSeries,
@@ -21282,6 +21292,18 @@ app.post(
         isActive: true,
       }).session(session).lean();
 
+      if (existingSettlement && mode === "create") {
+        throw Object.assign(new Error("This load is already settled."), { statusCode: 409 });
+      }
+      if (existingSettlement && mode === "save") {
+        const { userId, role } = req.auth;
+        if (!await securityRouter.authorize(distributorId, firmId, userId, role, "SALES", "SETTLE_LOAD", "edit")) {
+          throw Object.assign(new Error("Settlement edit permission is required."), { statusCode: 403 });
+        }
+      }
+      if (mode !== "save" && items.some((item) => item?.cancel === "Y" && typeof item.cancelInvoice !== "boolean")) {
+        throw Object.assign(new Error("Specify whether this action removes the collection or cancels the invoice."), { statusCode: 400 });
+      }
       if (existingSettlement) {
         const getSettlementBillKey = (item = {}) =>
           `${String(item.billSeries || "").trim()}|${String(item.billNo || "").trim()}`;
@@ -21324,11 +21346,20 @@ app.post(
         }
       }
 
-      const loadSnapshotByBill = new Map((load.Bills || []).map((bill) => [`${String(bill.BillSeries ?? bill.Series ?? "").trim()}|${String(bill.BillNo ?? "").trim()}`, bill]));
+      const loadSnapshotByBill = new Map();
+      const ambiguousLoadReferences = new Set();
+      for (const bill of load.Bills || []) {
+        const key = `${String(bill.BillSeries ?? bill.Series ?? "").trim()}|${String(bill.BillNo ?? "").trim()}`;
+        if (loadSnapshotByBill.has(key)) ambiguousLoadReferences.add(key);
+        loadSnapshotByBill.set(key, bill);
+      }
       const previousSnapshotByBill = new Map((existingSettlement?.bills || []).map((bill) => [`${String(bill.billSeries || "").trim()}|${String(bill.billNo || "").trim()}`, bill]));
       const submittedKeys = new Set();
       for (const item of items) {
         const key = `${String(item.billSeries || "").trim()}|${String(item.billNo || "").trim()}`;
+        if (ambiguousLoadReferences.has(key)) {
+          throw Object.assign(new Error("The load contains multiple invoices for this bill reference."), { statusCode: 409 });
+        }
         if (submittedKeys.has(key) || (!loadSnapshotByBill.has(key) && !previousSnapshotByBill.has(key))) {
           throw Object.assign(new Error("Duplicate or unknown bill in settlement."), { statusCode: 400 });
         }
@@ -21339,6 +21370,11 @@ app.post(
       }
       const normalizedItems = items.map(
         (item, index) => {
+          const key = `${String(item.billSeries || "").trim()}|${String(item.billNo || "").trim()}`;
+          const previous = previousSnapshotByBill.get(key);
+          const snapshot = loadSnapshotByBill.get(key);
+          const wasRemoved = previous?.cancel === "Y";
+          const invoiceAction = wasRemoved ? previous.invoiceAction : settlementInvoiceAction(item);
           const isCancelled =
             item.cancel === "Y";
 
@@ -21375,6 +21411,7 @@ app.post(
 
           return {
             sr: index + 1,
+            SalesBillId: snapshot?.SalesBillId || snapshot?.salesBillId || previous?.SalesBillId,
 
             billSeries: String(
               item.billSeries || ""
@@ -21464,13 +21501,14 @@ app.post(
 
             cancel:
               isCancelled ? "Y" : "N",
+            invoiceAction,
 
             transferToNextLoad:
-              isPending,
+              item.transferToNextLoad === true && !isCancelled,
 
             status:
               isCancelled
-                ? "Cancelled"
+                ? (wasRemoved ? previous.status : invoiceAction === "CANCEL_INVOICE" ? "Cancelled" : "Removed from Load")
                 : isPending
                   ? "Pending"
                   : pendingAmount <= 0 &&
@@ -21480,14 +21518,54 @@ app.post(
                       ? "Partial"
                       : item.adjust === "Y"
                         ? "Adjusted"
-                        : "Pending",
+                        : item.status === "Undelivered" ? "Undelivered" : "Sign",
           };
         }
       );
 
-      /*
-      * Save or update T_SettleLoad.
-      */
+      // Apply new row actions once, in the same transaction as the settlement.
+      const newRemovals = normalizedItems.filter((item) =>
+        item.cancel === "Y" && previousSnapshotByBill.get(`${item.billSeries}|${item.billNo}`)?.cancel !== "Y"
+      );
+      if (newRemovals.some((item) => item.invoiceAction === "CANCEL_INVOICE")) {
+        const { userId, role } = req.auth;
+        const canCancel = await securityRouter.authorize(distributorId, firmId, userId, role, "SALES", "SALES_BILLING", "delete");
+        if (!canCancel) {
+          throw Object.assign(new Error("Sales Billing cancellation permission is required."), { statusCode: 403 });
+        }
+      }
+      for (const item of newRemovals) {
+        const snapshot = loadSnapshotByBill.get(`${item.billSeries}|${item.billNo}`);
+        if (!snapshot) throw Object.assign(new Error("The invoice is absent from the current load."), { statusCode: 409 });
+        const bill = await resolveLoadedSalesInvoice({
+          sales: SalesHeader, scope: { distributorId, firmId }, load, snapshot, session,
+        });
+        item.SalesBillId = String(bill._id);
+        if (item.invoiceAction === "CANCEL_INVOICE") {
+          await cancelSalesBill({
+            req, session, bill,
+            reason: `Cancelled during settlement of load ${cleanLoadSeries}-${cleanLoadNo}`,
+            settlementLoad: load,
+            settlementId: existingSettlement?._id,
+          });
+        } else {
+          await SalesHeader.updateOne(
+            { _id: bill._id, distributorId, firmId, LoadSeries: cleanLoadSeries, LoadNo: Number(cleanLoadNo) },
+            { $set: { IsLoaded: false, LoadSeries: "", LoadNo: null } },
+            { session },
+          );
+        }
+      }
+
+      // Resolve historical load rows before any assignment or bill-type writes.
+      for (const item of normalizedItems) {
+        if (item.cancel === "Y" || item.SalesBillId) continue;
+        const snapshot = loadSnapshotByBill.get(`${item.billSeries}|${item.billNo}`);
+        if (!snapshot) continue;
+        const invoice = await resolveLoadedSalesInvoice({ sales: SalesHeader, scope, load, snapshot, session });
+        item.SalesBillId = String(invoice._id);
+      }
+
       const totalAmount =
         normalizedItems.reduce(
           (total, item) =>
@@ -21524,6 +21602,8 @@ app.post(
             firmId,
             loadSeries: cleanLoadSeries,
             loadNo: cleanLoadNo,
+            ...(existingSettlement ? { _id: existingSettlement._id, isActive: true } : {}),
+            ...(mode === "create" ? { isActive: true } : {}),
           },
           {
             $set: {
@@ -21570,7 +21650,7 @@ app.post(
           },
           {
             new: true,
-            upsert: true,
+            upsert: !existingSettlement,
             session,
             setDefaultsOnInsert: true,
           }
@@ -21589,7 +21669,8 @@ app.post(
         );
 
       for (const item of receiptItems) {
-        const previous = previousSnapshotByBill.get(`${item.billSeries}|${item.billNo}`);
+        const reference = `${item.billSeries}|${item.billNo}`;
+        const previous = previousSnapshotByBill.get(reference);
         if (previous && Number(previous.receiptAmount || 0) > 0) {
           item.pendingAmount = previous.pendingAmount;
           item.status = previous.status;
@@ -21598,10 +21679,14 @@ app.post(
         if (!item.bankCash || (!/^cash$/i.test(item.bankCash) && !String(item.chequeNo || "").trim())) {
           throw Object.assign(new Error("Select cash or a bank account and enter a cheque number for bank receipts."), { statusCode: 400 });
         }
+        const snapshot = loadSnapshotByBill.get(reference);
+        if (!snapshot) throw Object.assign(new Error("The invoice is absent from the current load."), { statusCode: 409 });
+        const loadedInvoice = await resolveLoadedSalesInvoice({ sales: SalesHeader, scope, load, snapshot, session });
         const { invoice, pending } = await reserveSettlementAllocation({
           sales: mongoose.connection.collection("T_Sal_Header"), Receipt,
-          scope: { distributorId, firmId }, item, session,
+          scope, item, session, invoiceId: loadedInvoice._id,
         });
+        item.SalesBillId = String(invoice._id);
         item.pendingAmount = pending;
         item.status = pending > 0 ? "Partial" : "Received";
         item.adjust = pending > 0 ? "N" : "Y";
@@ -21705,6 +21790,7 @@ app.post(
 
               receiptBills: [
                 {
+                  salesInvoiceId: String(invoice._id),
                   trnSeries:
                     item.billSeries,
 
@@ -21774,22 +21860,12 @@ app.post(
         normalizedItems
           .filter(
             (item) =>
-              item.pending === "Y" ||
-              item.transferToNextLoad ===
-              true
+              item.transferToNextLoad === true &&
+              previousSnapshotByBill.get(`${item.billSeries}|${item.billNo}`)?.pending !== "Y" &&
+              previousSnapshotByBill.get(`${item.billSeries}|${item.billNo}`)?.transferToNextLoad !== true
           )
-          .map((item) => ({
-            BillSeries:
-              item.billSeries,
-
-            BillNo: Number(
-              item.billNo || 0
-            ),
-          }))
-          .filter(
-            (item) =>
-              item.BillNo
-          );
+          .filter((item) => item.SalesBillId)
+          .map((item) => ({ _id: item.SalesBillId }));
 
       if (pendingConditions.length > 0) {
         await SalesHeader.updateMany(
@@ -21797,6 +21873,8 @@ app.post(
             distributorId,
             firmId,
             isActive: true,
+            LoadSeries: cleanLoadSeries,
+            LoadNo: Number(cleanLoadNo),
             $or: pendingConditions,
           },
           {
@@ -21820,22 +21898,12 @@ app.post(
         normalizedItems
           .filter(
             (item) =>
-              item.pending !== "Y" &&
+              item.cancel !== "Y" &&
               item.transferToNextLoad !==
               true
           )
-          .map((item) => ({
-            BillSeries:
-              item.billSeries,
-
-            BillNo: Number(
-              item.billNo || 0
-            ),
-          }))
-          .filter(
-            (item) =>
-              item.BillNo
-          );
+          .filter((item) => item.SalesBillId)
+          .map((item) => ({ _id: item.SalesBillId }));
 
       if (
         completedConditions.length > 0
@@ -21845,6 +21913,8 @@ app.post(
             distributorId,
             firmId,
             isActive: true,
+            LoadSeries: cleanLoadSeries,
+            LoadNo: Number(cleanLoadNo),
             $or: completedConditions,
           },
           {
@@ -21866,15 +21936,15 @@ app.post(
       * Save F4 Bill Type changes only now.
       */
       for (const item of normalizedItems) {
+        if (item.cancel === "Y" || item.transferToNextLoad === true || !item.SalesBillId) continue;
         await SalesHeader.updateOne(
           {
             distributorId,
             firmId,
             isActive: true,
-            BillSeries:
-              item.billSeries,
-            BillNo:
-              Number(item.billNo || 0),
+            LoadSeries: cleanLoadSeries,
+            LoadNo: Number(cleanLoadNo),
+            _id: item.SalesBillId,
           },
           {
             $set: {
@@ -21896,11 +21966,12 @@ app.post(
         .filter(
           (item) =>
             item.cancel !== "Y" &&
-            item.pending !== "Y"
+            item.transferToNextLoad !== true
         )
         .map((item, index) => ({
           Sl: index + 1,
           Selected: true,
+          SalesBillId: item.SalesBillId,
 
           BillDate:
             item.billDate,
@@ -22005,8 +22076,11 @@ app.post(
         session,
       });
 
-      await commitTransactionReliably(session);
+      return settleLoad;
+    };
 
+    try {
+      const settleLoad = await session.withTransaction(saveSettlement);
       return res.json({
         success: true,
         message:
@@ -22014,199 +22088,34 @@ app.post(
         data: settleLoad,
       });
     } catch (error) {
-      await session.abortTransaction();
-
       console.error(
         "Settle Load transaction error:",
         error
       );
 
-      return res.status(error.statusCode || 500).json({
+      return res.status(error.statusCode || (error.code === 11000 ? 409 : 500)).json({
         success: false,
         message:
           error.message ||
           "Settle Load save failed",
       });
     } finally {
-      session.endSession();
+      await session.endSession();
     }
-  }
+};
+
+app.post(
+  "/api/settle-load/save",
+  ensureConnection,
+  securityRouter.authorizeRequest("SALES", "SETTLE_LOAD", "add"),
+  saveLoadSettlement("save"),
 );
 app.post(
   "/api/settle-load",
   ensureConnection,
   securityRouter.authorizeRequest("SALES", "SETTLE_LOAD", "add"),
-  async (req, res) => {
-  try {
-    const {
-      distributorId,
-      firmId,
-      firmName = "",
-      loadSeries = "",
-      loadNo = "",
-      loadDate = "",
-      settlementDate = "",
-      narration = "",
-      items = [],
-    } = req.body;
-
-    const cleanLoadSeries = String(loadSeries || "").trim();
-    const cleanLoadNo = String(loadNo || "").trim();
-
-    if (!distributorId || !firmId) {
-      return res.status(400).json({
-        success: false,
-        message: "Distributor/Firm not found",
-      });
-    }
-
-    if (!cleanLoadNo) {
-      return res.status(400).json({
-        success: false,
-        message: "Load No is required",
-      });
-    }
-
-    if (!Array.isArray(items) || items.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: "No settle load bills found",
-      });
-    }
-
-    const exists = await SettleLoad.findOne({
-      distributorId,
-      firmId,
-      loadSeries: cleanLoadSeries,
-      loadNo: cleanLoadNo,
-      isActive: true,
-    });
-
-    if (exists) {
-      return res.status(409).json({
-        success: false,
-        message:
-          "Duplicate load not saved. This Load Series and Load No is already settled.",
-      });
-    }
-
-    const bills = items.map((item, index) => {
-      const billAmount = Number(item.billAmount || 0);
-      const receiptAmount = Number(item.receiptAmount || 0);
-      const pendingAmount = Math.max(billAmount - receiptAmount, 0);
-
-      return {
-        sr: index + 1,
-
-        billSeries: String(item.billSeries || ""),
-        billNo: String(item.billNo || ""),
-        billDate: item.billDate || "",
-
-        partyCode: item.partyCode || "",
-        partyName: item.partyName || "",
-        salesman: item.salesman || "",
-
-        billType: item.billType || "Credit",
-        billAmount,
-        receiptAmount,
-        pendingAmount,
-
-        receiptSeries: item.receiptSeries || "",
-        receiptNo: String(item.receiptNo || ""),
-        receiptMode: item.receiptMode || "",
-        bankCash: item.bankCash || item.bankName || "",
-        bankName: item.bankName || item.bankCash || "",
-        chequeNo: item.chequeNo || "",
-        chequeDate: item.chequeDate || "",
-        micr: item.micr || "",
-        upiId: item.upiId || "",
-        transactionNo: item.transactionNo || "",
-
-        adjust: item.adjust || "N",
-        pending: item.pending || "N",
-        cancel: item.cancel || "N",
-        status:
-          item.cancel === "Y"
-            ? "Cancelled"
-            : pendingAmount <= 0 && billAmount > 0
-              ? "Receipt"
-              : "Pending",
-      };
-    });
-
-    const totalAmount = bills.reduce((sum, x) => sum + Number(x.billAmount || 0), 0);
-    const totalReceiptAmount = bills.reduce((sum, x) => sum + Number(x.receiptAmount || 0), 0);
-    const totalPendingAmount = bills.reduce((sum, x) => sum + Number(x.pendingAmount || 0), 0);
-    const totalCancelBills = bills.filter((x) => x.cancel === "Y").length;
-
-    const saved = await SettleLoad.create({
-      distributorId,
-      firmId,
-      firmName,
-      loadSeries: cleanLoadSeries,
-      loadNo: cleanLoadNo,
-      loadDate,
-      settlementDate,
-      narration,
-      totalBills: bills.length,
-      totalAmount,
-      totalReceiptAmount,
-      totalPendingAmount,
-      totalCancelBills,
-      status: "SETTLED",
-      bills,
-    });
-
-    // ✅ Make Pending bills available again in Create Load
-    const pendingConditions = items
-      .filter((x) => x.pending === "Y" || x.transferToNextLoad === true)
-      .map((x) => ({
-        BillSeries: String(x.billSeries || "").trim(),
-        BillNo: Number(x.billNo || 0),
-      }))
-      .filter((x) => x.BillSeries && x.BillNo);
-
-    if (pendingConditions.length > 0) {
-      await SalesHeader.updateMany(
-        {
-          distributorId,
-          firmId,
-          isActive: true,
-          $or: pendingConditions,
-        },
-        {
-          $set: {
-            IsLoaded: false,
-            LoadSeries: "",
-            LoadNo: null,
-          },
-        }
-      );
-    }
-
-    res.json({
-      success: true,
-      message: "Settle Load saved successfully",
-      data: saved,
-    });
-  } catch (error) {
-    console.error("Settle load save error:", error);
-
-    if (error.code === 11000) {
-      return res.status(409).json({
-        success: false,
-        message:
-          "Duplicate load not saved. This Load Series and Load No is already settled.",
-      });
-    }
-
-    res.status(500).json({
-      success: false,
-      message: "Settle load save failed",
-      error: error.message,
-    });
-  }
-});
+  saveLoadSettlement("create"),
+);
 app.get(
   "/api/settle-load/list",
   ensureConnection,
@@ -23071,112 +22980,8 @@ app.put(
   "/api/settle-load/:id",
   ensureConnection,
   securityRouter.authorizeRequest("SALES", "SETTLE_LOAD", "edit"),
-  async (req, res) => {
-  try {
-    const {
-      settlementDate = "",
-      narration = "",
-      items = [],
-    } = req.body;
-
-    if (!Array.isArray(items) || items.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: "No bills found",
-      });
-    }
-
-    const existing = await SettleLoad.findOne({
-      _id: req.params.id,
-      distributorId: req.auth.distributorId,
-      firmId: req.auth.firmId,
-      isActive: true,
-    }).lean();
-    if (!existing) return res.status(404).json({ success: false, message: "Settle Load record not found" });
-    if ((existing.bills || []).some((bill) =>
-      bill.cancel === "Y" || bill.pending === "Y" || bill.adjust === "Y" ||
-      Number(bill.receiptAmount || 0) > 0 ||
-      ["cancelled", "received", "partial", "adjusted", "receipt"].includes(String(bill.status || "").trim().toLowerCase())
-    )) {
-      return res.status(409).json({ success: false, message: "This settlement contains completed bill actions and cannot be changed through this endpoint." });
-    }
-
-    const bills = items.map((item, index) => {
-      const billAmount = Number(item.billAmount || 0);
-      const receiptAmount = Number(item.receiptAmount || 0);
-
-      return {
-        sr: index + 1,
-        billSeries: String(item.billSeries || ""),
-        billNo: String(item.billNo || ""),
-        billDate: item.billDate || "",
-        partyCode: item.partyCode || "",
-        partyName: item.partyName || "",
-        salesman: item.salesman || "",
-        billType: item.billType || "Credit",
-        billAmount,
-        receiptAmount,
-        pendingAmount: Math.max(billAmount - receiptAmount, 0),
-
-        receiptSeries: item.receiptSeries || "",
-        receiptNo: String(item.receiptNo || ""),
-        receiptMode: item.receiptMode || "",
-        bankCash: item.bankCash || item.bankName || "",
-        bankName: item.bankName || item.bankCash || "",
-        chequeNo: item.chequeNo || "",
-        chequeDate: item.chequeDate || "",
-        micr: item.micr || "",
-        upiId: item.upiId || "",
-        transactionNo: item.transactionNo || "",
-
-        adjust: item.adjust || "N",
-        pending: item.pending || "N",
-        cancel: item.cancel || "N",
-        status: item.status || "Pending",
-      };
-    });
-
-    const totalAmount = bills.reduce((sum, x) => sum + Number(x.billAmount || 0), 0);
-    const totalReceiptAmount = bills.reduce((sum, x) => sum + Number(x.receiptAmount || 0), 0);
-    const totalPendingAmount = bills.reduce((sum, x) => sum + Number(x.pendingAmount || 0), 0);
-    const totalCancelBills = bills.filter((x) => x.cancel === "Y").length;
-
-    const updated = await SettleLoad.findOneAndUpdate(
-      { _id: req.params.id, distributorId: req.auth.distributorId, firmId: req.auth.firmId },
-      {
-        settlementDate,
-        narration,
-        bills,
-        totalBills: bills.length,
-        totalAmount,
-        totalReceiptAmount,
-        totalPendingAmount,
-        totalCancelBills,
-        status: "SETTLED",
-      },
-      { new: true }
-    );
-
-    if (!updated) {
-      return res.status(404).json({
-        success: false,
-        message: "Settle Load record not found",
-      });
-    }
-
-    res.json({
-      success: true,
-      message: "Settle Load updated successfully",
-      data: updated,
-    });
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: "Settle Load update failed",
-      error: error.message,
-    });
-  }
-});
+  saveLoadSettlement("edit"),
+);
 app.post("/api/receipt", ensureConnection, securityRouter.authorizeRequest("TRANSACTIONS", "RECEIPT", "add"), async (req, res) => {
   const session = await mongoose.startSession();
   try {
@@ -23217,7 +23022,7 @@ app.post("/api/receipt", ensureConnection, securityRouter.authorizeRequest("TRAN
       drawerBankName: req.body.drawerBankName || req.body.drawerBank || "",
       upiId: req.body.upiId || "", transactionNo: req.body.transactionNo || "",
       receiptAmount, chequeNo: req.body.chequeNo || "", chequeDate: req.body.chequeDate || "", micr: req.body.micr || "",
-      receiptBills: [{ trnSeries: billSeries, trnNo: billNo, trnDate: salesBill.BillDate || "", amount: receiptAmount, adjustAmt: 0, balanceAmt: Number(salesBill.NetAmount || 0) - receiptAmount, nowAdjust: receiptAmount, remark: req.body.narration || "" }],
+      receiptBills: [{ salesInvoiceId: String(salesBill._id), trnSeries: billSeries, trnNo: billNo, trnDate: salesBill.BillDate || "", amount: receiptAmount, adjustAmt: 0, balanceAmt: Number(salesBill.NetAmount || 0) - receiptAmount, nowAdjust: receiptAmount, remark: req.body.narration || "" }],
     }], { session });
     await createHeldChequeInstrument(req, receipt, session);
     await writeAuditEvent(req, { entityType: "RECEIPT", entityId: String(receipt._id), action: "CREATE", after: { billSeries, billNo, receiptSeries, rno, receiptAmount } }, session);
@@ -23309,7 +23114,7 @@ app.get("/api/receipt/bill-balance", ensureConnection, authorizeReadFor(
   }
 });
 
-const cancelSalesBill = async ({ req, session, bill, reason }) => {
+const cancelSalesBill = async ({ req, session, bill, reason, settlementLoad, settlementId }) => {
   const distributorId = req.auth.distributorId;
   const firmId = req.auth.firmId;
   const cancelReason = String(reason || "Cancelled by user").trim();
@@ -23318,17 +23123,31 @@ const cancelSalesBill = async ({ req, session, bill, reason }) => {
   if (bill.IsBillCancelled || bill.BillStatus === "CANCELLED" || bill.isActive === false) {
     throw Object.assign(new Error("Bill is already cancelled"), { statusCode: 409 });
   }
-  if (bill.IsLoaded || bill.LoadNo) {
+  if (settlementLoad) {
+    if (Number(bill.LoadNo) !== Number(settlementLoad.LoadNo) ||
+        String(bill.LoadSeries || "").trim() !== String(settlementLoad.LoadSeries || "").trim()) {
+      throw Object.assign(new Error("Sales bill is no longer assigned to this load."), { statusCode: 409 });
+    }
+    const billRef = `${bill.BillSeries}-${bill.BillNo}`;
+    if (Number(bill.get("receiptAllocated") || 0) > 0) {
+      throw Object.assign(new Error(`Cannot cancel Sales Bill ${billRef}. A receipt payment is applied to it. Open Transactions → Receipt, search by customer name, then open the matching receipts and check their bill allocations for ${billRef}. Reverse the receipt applied to this bill and retry. If you cannot find it, ask Accounts to check the allocation.`), { statusCode: 409 });
+    }
+    if (Number(bill.CreditNoteAmount || 0) !== 0) {
+      throw Object.assign(new Error(`Cannot cancel Sales Bill ${billRef}. A credit note is applied to it. Open Vouchers → Credit Note, search for the original Bill No. ${bill.BillNo}, and verify Bill Series ${bill.BillSeries} and the customer on the matching credit note. Reverse the linked credit note and retry. If you cannot find it, ask Accounts to check the credit applied to this bill.`), { statusCode: 409 });
+    }
+  } else if (bill.IsLoaded || bill.LoadNo) {
     throw Object.assign(new Error("Loaded bill must be removed from load before cancellation"), { statusCode: 409 });
   }
   const linkedReceipt = await Receipt.findOne({ distributorId, firmId, status: { $ne: "REVERSED" }, $or: [
       { billSeries: bill.BillSeries, billNo: String(bill.BillNo) },
       { receiptBills: { $elemMatch: { trnSeries: bill.BillSeries, trnNo: String(bill.BillNo) } } },
     ] }).session(session);
-  const linkedSettlement = await SettleLoad.findOne({ distributorId, firmId, $or: [
-      { "bills.billSeries": bill.BillSeries, "bills.billNo": String(bill.BillNo) },
-      { "bills.BillSeries": bill.BillSeries, "bills.BillNo": bill.BillNo },
-    ] }).session(session);
+  const linkedSettlement = await SettleLoad.findOne({
+    distributorId, firmId,
+    ...(settlementId ? { _id: { $ne: settlementId } } : {}),
+    isActive: { $ne: false }, status: { $ne: "CANCELLED" },
+    bills: activeSettlementInvoiceReference(bill),
+  }).session(session);
   const linkedCollection = await mongoose.connection.collection("T_CollectionVoucher").findOne(
     { distributorId, firmId, status: { $ne: "REVERSED" }, bills: { $elemMatch: { billSeries: bill.BillSeries, billNo: String(bill.BillNo) } } },
     { session }
@@ -23337,7 +23156,12 @@ const cancelSalesBill = async ({ req, session, bill, reason }) => {
     { distributorId, firmId, status: { $ne: "REVERSED" }, $or: [{ billSeries: bill.BillSeries, billNo: String(bill.BillNo) }, { bills: { $elemMatch: { billSeries: bill.BillSeries, billNo: String(bill.BillNo) } } }] },
     { session }
   );
-  if (linkedReceipt) throw Object.assign(new Error("Receipt exists for this bill; reverse the receipt first"), { statusCode: 409 });
+  if (linkedReceipt) {
+    const receiptSearch = linkedReceipt.rno
+      ? `Search for Receipt No. ${linkedReceipt.rno}${linkedReceipt.receiptSeries ? ` (series ${linkedReceipt.receiptSeries})` : ""}.`
+      : "Search by customer name and check the bill allocations on the matching receipts.";
+    throw Object.assign(new Error(`Cannot cancel Sales Bill ${bill.BillSeries}-${bill.BillNo}. A receipt is linked to it. Open Transactions → Receipt. ${receiptSearch} Reverse the linked receipt and retry cancellation.`), { statusCode: 409 });
+  }
   if (linkedSettlement) throw Object.assign(new Error("Settled bill cannot be cancelled directly"), { statusCode: 409 });
   if (linkedCollection || linkedPdc) throw Object.assign(new Error("Collection/PDC exists for this bill; reverse it before cancellation"), { statusCode: 409 });
 
@@ -30841,59 +30665,52 @@ app.delete(
       });
     }
 
-    const settleLoad = await SettleLoad.findOne({
-      _id: id,
-      distributorId,
-      firmId,
-      isActive: true
-    });
+    const scope = authenticatedTenantScope(req, res, req.body);
+    if (!scope) return;
 
-    if (!settleLoad) {
-      return res.status(404).json({
-        success: false,
-        message: "Settle Load not found"
-      });
-    }
-
-    if ((settleLoad.bills || []).some((bill) => Number(bill.receiptAmount || 0) > 0)) {
-      return res.status(409).json({ success: false, message: "This settlement contains receipts and cannot be cancelled without reversing its financial entries." });
-    }
-
-    // Get all bills from this settle load
-    const billConditions = (settleLoad.bills || [])
-      .map(b => ({
-        BillSeries: String(b.billSeries || "").trim(),
-        BillNo: Number(b.billNo || 0)
-      }))
-      .filter(b => b.BillSeries && b.BillNo);
-
-    // Unload bills back to pending state
-    if (billConditions.length > 0) {
-      await SalesHeader.updateMany(
-        {
-          distributorId,
-          firmId,
-          isActive: true,
-          $or: billConditions
-        },
-        {
-          $set: {
-            IsLoaded: false,
-            LoadSeries: "",
-            LoadNo: null
-          }
+    const session = await mongoose.startSession();
+    let settleLoad;
+    try {
+      await session.withTransaction(async () => {
+        settleLoad = await SettleLoad.findOne({ _id: id, ...scope, isActive: true }).session(session);
+        if (!settleLoad) {
+          throw Object.assign(new Error("Settle Load not found"), { statusCode: 404 });
         }
-      );
+        if ((settleLoad.bills || []).some((bill) => Number(bill.receiptAmount || 0) > 0)) {
+          throw Object.assign(new Error("This settlement contains receipts and cannot be cancelled without reversing its financial entries."), { statusCode: 409 });
+        }
+
+        const load = { LoadSeries: settleLoad.loadSeries, LoadNo: settleLoad.loadNo };
+        const billIds = [];
+        for (const snapshot of settleLoad.bills || []) {
+          const bill = await resolveLoadedSalesInvoice({
+            sales: SalesHeader, scope, load, snapshot, session, allowMissing: true,
+          });
+          if (bill) billIds.push(bill._id);
+        }
+        if (billIds.length) {
+          await SalesHeader.updateMany(
+            { ...scope, _id: { $in: billIds }, LoadSeries: load.LoadSeries, LoadNo: Number(load.LoadNo) },
+            { $set: { IsLoaded: false, LoadSeries: "", LoadNo: null } },
+            { session },
+          );
+        }
+        await SettleLoad.updateOne(
+          { _id: id, ...scope, isActive: true },
+          { $set: { isActive: false, status: "CANCELLED", cancelledAt: new Date(), cancelledBy: req.auth.userId } },
+          { session },
+        );
+        await writeAuditEvent(req, { entityType: "SETTLEMENT", entityId: String(id), action: "CANCEL", before: settleLoad.toObject() }, session);
+      });
+    } finally {
+      await session.endSession();
     }
-
-    await SettleLoad.findOneAndUpdate({ _id: id, distributorId, firmId }, { $set: { isActive: false, status: "CANCELLED", cancelledAt: new Date(), cancelledBy: req.auth.userId } });
-    await writeAuditEvent(req, { entityType: "SETTLEMENT", entityId: String(id), action: "CANCEL", before: settleLoad.toObject() });
-
     res.json({
       success: true,
       message: `Settle Load ${settleLoad.loadSeries}-${settleLoad.loadNo} cancelled and bills are unloaded`
     });
   } catch (error) {
+    if (error.statusCode) return res.status(error.statusCode).json({ success: false, message: error.message });
     console.error("Delete settle load error:", error);
     res.status(500).json({
       success: false,

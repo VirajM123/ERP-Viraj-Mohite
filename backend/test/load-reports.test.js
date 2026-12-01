@@ -24,9 +24,21 @@ test("cancel report uses current product name and leaves unavailable historical 
 
 test("cancelled bill preserves amount and reports zero delivered", () => {
   const cancelled = { ...settlement, bills: [{ ...settlement.bills[0], billAmount: 0, receiptAmount: 0, cancel: "Y", status: "Cancelled" }] };
-  const [summary] = buildLoadReports({ type: "summary", loads: [load], settlements: [cancelled], sales: [sale] });
-  const [detail] = buildLoadReports({ type: "cancel", loads: [load], settlements: [cancelled], sales: [sale] });
+  const sales = [{ ...sale, IsBillCancelled: true }];
+  const [summary] = buildLoadReports({ type: "summary", loads: [load], settlements: [cancelled], sales });
+  const [detail] = buildLoadReports({ type: "cancel", loads: [load], settlements: [cancelled], sales });
   assert.deepEqual([summary.cancelBill, summary.cancelBillAmt, detail.deliverQty], [1, 100, 0]);
+});
+
+test("legacy settlement removal of the referenced active invoice does not count as cancellation", () => {
+  const removed = { ...settlement, bills: [{ ...settlement.bills[0], SalesBillId: "A", receiptAmount: 0, cancel: "Y", status: "Cancelled" }] };
+  const sales = [{ ...sale, _id: "A" }, { ...sale, _id: "B", IsBillCancelled: true }];
+  const args = { loads: [load], settlements: [removed], sales };
+  const [summary] = buildLoadReports({ ...args, type: "summary" });
+  assert.deepEqual([summary.totalBill, summary.totalBillAmt, summary.cancelBill], [1, 100, 0]);
+  assert.deepEqual(buildLoadReports({ ...args, type: "cancel" }), []);
+  const [collection] = buildLoadReports({ ...args, type: "collection" });
+  assert.deepEqual([collection.finalAmount, collection.pendingAmount], [0, 0]);
 });
 
 test("cancel report retains products removed after loading and compares the saved load quantity", () => {

@@ -11375,7 +11375,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
           totalReceiptAdjustAmt += receiptAmount;
         }
 
-        if (status === "Pending" || status === "Partial") {
+        if (["Sign", "Undelivered", "Pending", "Partial"].includes(status)) {
           totalPendingBills += 1;
           totalPendingAmt += pendingAmount;
         }
@@ -11570,10 +11570,12 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     const currentItem = settleLoadItems[index];
 
     if (!currentItem) return;
+    const removingFromLoad = field === "status" && value === "Removed from Load";
+    const markingPendingPayment = field === "status" && value === "Pending Payment";
 
     if (
-      ["pending", "adjust", "cancel"].includes(field) &&
-      isSettleLoadItemFinalized(currentItem)
+      ["status", "pending", "adjust", "cancel"].includes(field) &&
+      isSettleLoadItemFinalized(currentItem, { allowBillEdit: field === "status" && !removingFromLoad && !markingPendingPayment })
     ) {
       alert(
         "This bill already has a settlement action. It cannot be changed or collected again from this settlement."
@@ -11591,14 +11593,18 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     let updatedItems = settleLoadItems.map((item, itemIndex) => {
       if (itemIndex !== index) return item;
 
+      if (field === "status" && !removingFromLoad && !markingPendingPayment) {
+        return { ...item, status: value };
+      }
+
       /*
       * PENDING
       * Bill keeps its original amount.
       * It becomes available for the next Create Load,
       * but only after Save Settle Load.
       */
-      if (field === "pending") {
-        const makePending = value === "Y";
+      if (field === "pending" || markingPendingPayment) {
+        const makePending = value === "Y" || markingPendingPayment;
 
         return {
           ...item,
@@ -11622,7 +11628,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
           cancel: "N",
           adjust: "N",
 
-          transferToNextLoad: makePending,
+          transferToNextLoad: makePending && !markingPendingPayment,
 
           status: makePending
             ? "Pending"
@@ -11647,10 +11653,10 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       /*
       * CANCEL
       * Set bill amount, receipt and pending amount to zero.
-      * No backend API is called here.
+      * Only the explicit invoice action requests financial reversal.
       */
-      if (field === "cancel") {
-        const makeCancelled = value === "Y";
+      if (field === "cancel" || removingFromLoad) {
+        const makeCancelled = value === "Y" || removingFromLoad;
 
         if (makeCancelled) {
           return {
@@ -11663,11 +11669,12 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
             pendingAmount: 0,
 
             cancel: "Y",
+            cancelInvoice: !removingFromLoad,
             pending: "N",
             adjust: "N",
 
             transferToNextLoad: false,
-            status: "Cancelled",
+            status: removingFromLoad ? "Removed from Load" : "Cancelled",
 
             receiptSeries: "",
             receiptNo: "",
@@ -11765,8 +11772,8 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     const params = new URLSearchParams({
       distributorId,
       firmId,
-      billSeries: item.billSeries || "",
-      billNo: String(item.billNo || ""),
+      billSeries: item.billSeries || item.BillSeries || "",
+      billNo: String(item.billNo || item.BillNo || ""),
       billAmount: String(item.billAmount || 0),
     });
 
@@ -12586,6 +12593,8 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       0
     );
 
+    if (item.invoiceAction === "REMOVE_FROM_LOAD" || item.status === "Removed from Load") return "Removed from Load";
+
     if (
       item.cancel === "Y" ||
       item.cancelled === true ||
@@ -12614,7 +12623,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       return "Partial";
     }
 
-    return "Pending";
+    return item.status === "Undelivered" ? "Undelivered" : "Sign";
   };
 
   /* Settlement decisions affect receipt/allocation records and are immutable
@@ -12805,13 +12814,14 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
             cancel:
               isCancelled ? "Y" : "N",
+            cancelInvoice: isCancelled && item.cancelInvoice === true,
 
             transferToNextLoad:
-              isPending,
+              item.transferToNextLoad === true && !isCancelled,
 
             status:
               isCancelled
-                ? "Cancelled"
+                ? getSettleItemStatus(item)
                 : isPending
                   ? "Pending"
                   : pendingAmount <= 0 &&
@@ -12821,7 +12831,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
                       ? "Partial"
                       : item.adjust === "Y"
                         ? "Adjusted"
-                        : "Pending",
+                        : getSettleItemStatus(item),
           };
         }
       );
@@ -12892,15 +12902,14 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       const result = await response.json();
 
       if (!response.ok || !result.success) {
-        alert(
-          result.message ||
-          "Failed to save Settle Load."
-        );
+        setIsSavingSettleLoad(false);
+        setTimeout(() => alert(result.message || "Failed to save Settle Load."), 0);
         return;
       }
 
       unfinishedSettleLoad.current = false;
       setSettleLoadSaved(true);
+      window.dispatchEvent(new Event("erp:settlement-committed"));
       setOriginalSettleLoadItems(
         JSON.parse(JSON.stringify(settleLoadItems))
       );
@@ -13438,6 +13447,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         salesman: b.salesman || "",
 
         billType: b.billType || "Credit",
+        originalBillAmount: Number(b.originalBillAmount ?? b.billAmount ?? 0),
         billAmount: Number(b.billAmount || 0),
         receiptAmount: Number(b.receiptAmount || 0),
         pendingAmount: Number(b.pendingAmount || 0),
@@ -26049,7 +26059,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
                 0
               );
 
-              let updatedStatus = "Pending";
+              let updatedStatus = currentItem.status === "Undelivered" ? "Undelivered" : "Sign";
 
               if (
                 updatedBillAmount <= 0 ||
@@ -49975,6 +49985,7 @@ else if (item === 'Import Data From Desktop') {
         return;
       }
 
+      window.dispatchEvent(new Event("erp:settlement-committed"));
       alert(`Settle Load ${displayName} deleted successfully.`);
 
       // --- Refresh the list after deletion ---
@@ -57151,7 +57162,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                             "-"
                           );
 
-                        const amount = Number(
+                        const amount = isSalesBillingList && loadStatus === "cancelled" ? 0 : Number(
                           item.amount ??
                           source.NetAmount ??
                           source.netAmount ??
@@ -59557,7 +59568,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
       await handleEditVoucher(
         type,
         actualItem,
-        salesMenu
+        salesMenu,
+        { cancelledView: type === "Sales" && salesLoadStatus(actualItem) === "cancelled" }
       );
     });
   };
@@ -59601,7 +59613,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
   const handleEditVoucher = async (
     type,
     item,
-    salesMenu = "Billing"
+    salesMenu = "Billing",
+    { cancelledView = false } = {}
   ) => {
 
     console.log(
@@ -59632,6 +59645,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
 
     if (
       isSalesBill &&
+      !cancelledView &&
       billIsLoaded &&
       runtimeGeneralSetup
         .allowEditBillAfterLoad !== true
@@ -60316,6 +60330,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
           billSeries,
           billNo: String(billNo),
           billId: String(billId),
+          ...(cancelledView ? { cancelledView: "1" } : {}),
           salesEntryType:
             salesMenu === "Counter Sales"
               ? "COUNTER_SALES"
@@ -60330,7 +60345,29 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
           return;
         }
 
-        const bill = result.bill;
+        const bill = cancelledView ? {
+          ...result.bill,
+          GrossAmount: 0, gross: 0,
+          TPRAmount: 0, tpr: 0,
+          SchemeAmount: 0, scheme: 0,
+          StarDiscountAmount: 0, star: 0,
+          CashDiscountAmount: 0, cd: 0,
+          DisplayAmount: 0, display: 0,
+          CouponAmount: 0, coupon: 0,
+          AddLessAmount: 0, TaxableValue: 0,
+          CGSTAmount: 0, cgst: 0,
+          SGSTAmount: 0, sgst: 0,
+          IGSTAmount: 0, igst: 0,
+          CessAmount: 0, cess: 0,
+          CreditNoteAmount: 0, creditNoteAmount: 0,
+          OriginalNetAmount: 0, NetAmount: 0,
+          items: (result.bill.items || []).map((item) => ({
+            ...item,
+            rate: 0, rateGst: 0,
+            tprAmt: 0, schemeAmt: 0, cdAmt: 0, starAmt: 0,
+            taxable: 0, sgst: 0, cgst: 0, igst: 0, amount: 0,
+          })),
+        } : result.bill;
 
         /* =========================================================
           SET LOADED BILL STATUS
@@ -64813,7 +64850,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                               getSettleItemStatus(item);
 
                             const pendingAmount =
-                              currentStatus === "Cancelled"
+                              isCancelled
                                 ? 0
                                 : Math.max(
                                   Number(
@@ -64890,7 +64927,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                         );
                                       }}
                                     >
-                                      Pending
+                                      Transfer to Next Load
                                     </button>
 
                                     <button
@@ -64900,22 +64937,17 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                       onClick={async () => {
                                         setSelectedSettleBillIndex(index);
 
+                                        let currentPendingAmount;
                                         try {
-                                          await loadReceiptLookups();
+                                          [, currentPendingAmount] = await Promise.all([
+                                            loadReceiptLookups(),
+                                            getBillPendingAmount(item),
+                                          ]);
                                         } catch (error) {
                                           alert(error.message);
                                           return;
                                         }
 
-                                        const currentPendingAmount = Math.max(
-                                          Number(
-                                            item.originalBillAmount ??
-                                            item.billAmount ??
-                                            item.BillAmount ??
-                                            0
-                                          ) - Number(item.receiptAmount || 0),
-                                          0
-                                        );
                                         if (
                                           currentPendingAmount <= 0 ||
                                           item.adjust === "Y" ||
@@ -64985,6 +65017,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                       className="settle-row-button settle-cancel-button"
                                       disabled={isFormReadOnly || settlementActionFinalized}
                                       onClick={() => {
+                                        if (!window.confirm("Cancel the sales invoice and reverse its stock and accounting effects when this settlement is saved?")) return;
                                         setSelectedSettleBillIndex(index);
 
                                         updateSettleLoadItem(
@@ -64994,22 +65027,39 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                         );
                                       }}
                                     >
-                                      {isCancelled ? "Cancelled" : "Cancel"}
+                                      {isCancelled ? (currentStatus === "Removed from Load" ? "Removed" : "Cancelled") : "Cancel Invoice"}
                                     </button>
                                   </div>
                                 </td>
 
                                 {/* STATUS */}
                                 <td className="settle-status-cell">
-                                  <span
-                                    className={`settle-status-badge settle-status-${String(
-                                      currentStatus
-                                    )
-                                      .toLowerCase()
-                                      .replace(/\s+/g, "-")}`}
-                                  >
-                                    {currentStatus}
-                                  </span>
+                                  {!isFormReadOnly && !isSettleLoadItemFinalized(item, { allowBillEdit: true }) ? (
+                                    <select
+                                      aria-label="Bill status"
+                                      className="settle-row-button settle-status-control settle-status-select"
+                                      value={currentStatus}
+                                      onChange={(event) => {
+                                        setSelectedSettleBillIndex(index);
+                                        updateSettleLoadItem(index, "status", event.target.value);
+                                      }}
+                                    >
+                                      <option value="Sign">Sign</option>
+                                      <option value="Undelivered">Undelivered</option>
+                                      <option value="Pending Payment">Pending Payment</option>
+                                      <option value="Removed from Load">Remove from Load</option>
+                                    </select>
+                                  ) : (
+                                    <span
+                                      className={`settle-row-button settle-status-control settle-status-badge settle-status-${String(
+                                        currentStatus
+                                      )
+                                        .toLowerCase()
+                                        .replace(/\s+/g, "-")}`}
+                                    >
+                                      {currentStatus}
+                                    </span>
+                                  )}
                                 </td>
 
                                 {/* BILL TYPE */}

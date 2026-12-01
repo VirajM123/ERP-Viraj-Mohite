@@ -1,0 +1,367 @@
+ERP TRANSACTION INTEGRITY AUDIT AND SOLUTION REPORT
+1 December 2026 | Total Solution ERP | React, Express, MongoDB
+
+STATUS
+Implementation and verification results appear in Sections 7–8. Sections 1–6
+record the pre-implementation baseline and the broader remediation plan.
+This report covers selected repository paths, an isolated backend regression run,
+and the findings recorded in ERP_TRANSACTION_INTEGRITY_AUDIT.md. The current
+checkout is the source of truth for code behavior when that document differs.
+The solutions below are proposed work. This report made no application changes
+or production data changes. Existing workspace edits were retained.
+
+1. VERIFIED SOURCE FINDINGS AND PROPOSED FIXES
+
+HIGH | Party Outstanding can omit an active bill.
+Evidence: backend/p0Features.js:352-382 selects active sales headers, then
+suppresses them if any active settlement contains bills.cancel = Y with the same
+series and numeric bill number. This comparison has no invoice ID, financial
+year, date or party. A historic collection removal or reused series/number can
+therefore suppress an unrelated active bill. The current test at
+backend/test/p0-features.test.js:50 expects settlement-based suppression.
+Current backend/server.js:21493 also calls cancelSalesBill for newly marked
+cancellations. That behavior does not prove older flags reversed invoices.
+Solution: use canonical sales cancellation state for financial reports. Keep
+collection removals distinct from invoice cancellations. Link settlement rows to
+scoped immutable invoice IDs. For ambiguous historic rows, report conflicts
+before any repair. Change the old test to distinguish a cancelled invoice from
+an active invoice with a historical settlement flag. Test repeated numbers
+across financial years and tenants, and repeat cancellation without another
+reversal.
+
+HIGH | Legacy sales amounts can disappear from outstanding.
+Evidence: backend/p0Features.js:363,378,1080,1091 reads NetAmount alone on these
+paths. A document with BillAmount only contributes zero in Party Outstanding
+and can be dropped. The actual frequency is unknown.
+Solution: confirm legacy field semantics against invoices. Use NetAmount when
+present, including an explicit zero, and fall back to a validated BillAmount
+when absent. Apply the same confirmed rule to ageing, billing exposure,
+credit control and dashboard outstanding wherever those views represent the
+same balance. Use exact money arithmetic, preserve receipt and opening
+allocations, and test missing, zero, partial, full and reversed allocations.
+
+POTENTIALLY HIGH | Sales Service has no journal integration at its write routes.
+Evidence: backend/service.js:234-291 saves, edits and deactivates T_SalesService
+and writes audit events within a transaction. Those handlers do not call
+accounting posting or reversal. Whether financial posting is required remains
+open until compared with existing service-voucher rules and sample journals.
+Solution: establish the approved revenue, party, tax and account mapping. If
+the voucher posts financially, use shared journal create, replace and reverse
+operations in the voucher session. Preview missing historical postings and
+exclude vouchers already represented by another posting.
+
+TEST FAILURE | Desktop Sales zero-quantity stock assertion.
+Evidence: backend/test/desktop-import.test.js:379 expects an immediate continue
+inside the zero-quantity branch. The branch can retain historical item data
+before continuing. The failure establishes a source-pattern mismatch.
+Solution: verify the intended import behavior with a behavioral regression
+covering zero-only and mixed quantities. Assert no stock change or inventory
+movement for zero lines, exactly one effect for positive lines, and preserved
+historical item metadata. Fix the runtime path if the behavioral test fails.
+
+VERIFICATION GAP | Documented follow-ups differ from the checkout.
+The Markdown audit describes header-only outstanding and a
+backend/loadIntegrityPreview.js command. The checked report still reads
+settlement flags and the named script was missing from its documented path.
+Do not use the Markdown follow-up as deployment evidence. Confirm the exact
+release revision and locate or implement the read-only preview before use.
+The baseline audit records purchase movements and cancellation stock checks
+in backend/server.js and identifies Inv_StockMovement as the report source.
+Historical movement completeness remains unknown.
+
+2. TRANSACTION-TO-REPORT DEPENDENCIES
+
+Coverage is partial. Named source paths were inspected or cross-referenced with
+the baseline audit. Remaining groups indicate the next source tracing targets.
+For each implemented create, edit, cancellation, reversal and renumbering path,
+record the exact handler, collection, source ID, posting, cache key and React
+fetcher before sign-off.
+
+Transaction              | Sources/effects                          | Reports to refresh or verify
+Sales Billing            | T_Sal_Header, journal, stock, allocation | Sales, GST/HSN, stock, ledger, outstanding, ageing, dashboard
+Purchase Billing         | T_Pur_Header, journal, Inv_StockMovement | Purchase, GST input, valuation, stock, supplier outstanding
+Load/settlement/return   | T_Load_Header, T_SettleLoad, sales refs  | Pending load, settlement, collections, delivery; financial reports for an actual posting
+Sales Service            | T_SalesService, audit; confirm postings  | Service register and applicable financial/GST reports
+Journal vouchers         | backend/p0Features.js journal routes    | Journal, ledgers, trial balance, P&L, balance sheet
+Returns, credit/debit    | Source bills, adjustments and journals   | Return/note registers, GST, stock and outstanding
+Receipts/payments/contra | Voucher, party allocation, bank/cash    | Cash/bank books, ledgers, outstanding, ageing, collections
+Opening balance/stock    | Opening rows and initial balances        | Opening, stock, ledger, financial statements, ageing
+Stock adjust/transfer    | Movements, stock identity and valuation  | Stock ledger, batch/godown, valuation, movement
+PDC/bank reconciliation  | Receipt, instrument, match and journal   | PDC, bank reconciliation, bank book, outstanding on bounce
+Orders/schemes/serials   | Order, reservations, discounts, serials  | Pending orders, availability, scheme and serial/IMEI
+E-invoice/E-way bill      | Invoice, registered identifier, status   | Statutory registers and dashboard
+
+Expand this matrix to goods/damage returns, rate differences, conversion,
+approval/rejection, restore, dates, series, statutory corrections and every
+additional route discovered. Verify year, tenant, date, pagination and
+precision rules in each report including nested joins and exports.
+
+3. PERMANENT TRANSACTION PROCESSING SOLUTION
+
+Observed example: Party Outstanding reads sales documents and independently
+filters them by a mutable settlement reference. Historical data and invoice
+cancellation can disagree. Purchase has transaction-aware paths that should
+be reused where compatible.
+
+Target workflow:
+  Authenticate and authorize -> resolve scoped document ID and current version
+  -> validate period, operation and dependencies -> compute exact posting plan
+  -> write document, journal, movement, balances, allocations, audit and outbox
+     in one MongoDB session -> commit -> refresh affected reports and dashboards.
+
+Use version checks and scoped idempotency keys with payload fingerprints.
+Place number allocation in the same transaction and enforce the appropriate
+tenant, document type, year and series uniqueness after a duplicate scan.
+For edits, reverse the original effects using the saved posting and stock
+identities, then post the replacement. A 100-to-70 PCS edit restores 30 PCS.
+Changing batch, MRP, godown or product restores the original stock key first.
+Cancel by appending an idempotent reversal and preserving the original history.
+Validate receipt, load, journal, statutory and period dependencies before
+writes. Every required write must use the same session and any required write
+failure must abort the operation. Validate transaction support on the target
+MongoDB configuration before deployment.
+
+Use balanced, decimal-safe journal entries and documented rounding. Derive
+stock movements from stored base units and conversion factors, preserving
+stock identity, free quantities, reserved/loaded/damaged state and serial/IMEI
+uniqueness. Apply matching transfer legs together. Preserve existing account
+mappings, APIs, layouts and supported business rules.
+
+Publish scoped changes only after commit through a retryable outbox where
+delivery is needed. Refresh targeted frontend queries on successful saves.
+Use tenant-scoped cache keys including report parameters and use consistent
+reads for immediate post-save balances. For cross-session updates, verify
+existing traffic and refresh needs before adding a tenant-filtered event feed.
+Measure and index the affected report queries and avoid whole-firm rebuilds
+after individual transactions.
+
+4. RECONCILIATION AND HISTORICAL PREVIEW
+
+Initial investigation scope: DIST-1006 / FIRM-2006 / UNIQUE ENTERPRISES.
+These identifiers are investigation inputs. No live database reconciliation
+or historical repair preview was executed. The audit's supplied snapshot
+describes UE/95 as an active unpaid invoice for INR 4,381, with a later
+settlement removal. Treat this amount as expected from the supplied snapshot,
+pending confirmation of the current invoice, active journal, allocation and
+settlement history. UE/110 requires independent verification.
+
+READ_ONLY: Compare source documents, active posting events, reversal links,
+allocations, stock movements and authoritative snapshots within one explicit
+tenant and period. Identify missing and duplicate effects, unbalanced journals,
+orphan or ambiguous references, cancelled effects, incorrect outstanding,
+batch/valuation and serial discrepancies, and report/UI mismatches.
+PREVIEW: Export proposed corrections with source ID, version, evidence,
+before/after values, impacted reports, monetary/stock deltas and ambiguity.
+Compare ambiguous records with signed or original documents and require review.
+APPLY: Use an approved versioned manifest and a verified backup. Revalidate
+scope, expected versions and invariants, and apply each consistent repair
+group transactionally with an idempotent operation ID and audit event.
+Reconcile again after every batch. Preserve the history of original records.
+
+5. VERIFICATION AND ACCEPTANCE
+
+npm.cmd --prefix backend test: 348 tests, 347 passed, 1 failed, 0 skipped.
+Failure: desktop sales skip stock movement only for zero-quantity historical items.
+The backend test preload blocks network/database access. Existing tests cover
+balanced vouchers, reversals, opening allocations, cheque workflows, tenant
+scope, and some load and purchase behavior. The remaining failing source
+assertion requires resolution before an all-pass claim.
+
+Still open: live accounting, stock and outstanding reconciliation, historic
+repair preview, real MongoDB rollback and concurrent saves, end-to-end React
+report refresh, cache propagation, performance benchmarks, release/restore
+rehearsal and complete coverage of audited modules and operations.
+
+Required regression scenarios include sales and purchase create/edit/cancel;
+quantity, identity, party, amount, date and number changes; returns and notes;
+receipt/payment allocation changes; load handoffs and duplicate assignment;
+cheque clearance/bounce; GST and serials; injected failures at each write;
+concurrent billing and duplicate submissions; locked periods and cross-tenant
+lookups; and committed report refresh with no event after rollback. Check
+database records and all affected reports for each scenario.
+
+Benchmark the same seeded dataset and concurrency before and after. Compare
+p50/p95 write and report latency, examined documents, conflict/retry rates
+and report refresh delay. Acceptance requires balanced journals, one effect
+per authorized operation, reconciled stock and allocations, safe reversals,
+stable references, consistent reports, tenant isolation and a passing suite.
+
+6. DEPLOYMENT AND ROLLBACK
+
+[ ] Record matching frontend/backend release versions and existing indexes.
+[ ] Validate the MongoDB transaction topology in staging and run full tests.
+[ ] Capture a consistent backup and restore it to an isolated environment.
+[ ] Run read-only checks and preview. Resolve duplicate keys before unique
+    indexes and obtain separate approval for any historical data write.
+[ ] Deploy compatible changes incrementally. Smoke-test save, edit,
+    cancellation and fresh reports in a controlled tenant.
+[ ] Monitor posting failures, conflicts, report lag and reconciliation totals.
+[ ] If verification fails, pause the affected workflow and revert application
+    artifacts to the last compatible release. Preserve subsequent valid
+    postings and audit history. Reverse an approved repair via audited
+    compensating operations. Use a restore only with a recovery plan that
+    accounts for valid writes since the backup.
+
+Source files modified for this deliverable: none.
+Deliverable: ERP_TRANSACTION_INTEGRITY_REPORT_AND_SOLUTIONS.txt
+
+7. IMPLEMENTATION FOLLOW-UP
+
+Party Outstanding and sales amount handling
+  Root cause: the report inferred invoice cancellation from a settlement
+  series/number flag and several sales reads assumed NetAmount was populated.
+  Change: backend/p0Features.js reads the scoped invoice lifecycle directly.
+  NetAmount is authoritative when present, including zero. BillAmount is the
+  fallback already used by the sales edit/journal checks, pending load search
+  and sales cancellation. The same amount selection now applies to Party
+  Outstanding, customer ageing, billing customer balance, credit validation,
+  Credit Control and the dashboard sales and outstanding aggregation.
+  Example: an active legacy INR 4,381 invoice with INR 81 allocated and an old
+  collection removal contributes INR 4,300. A genuinely cancelled invoice
+  contributes zero. An explicit NetAmount of zero stays zero.
+  Verification: the targeted report test failed before the change. The real
+  replica-set HTTP test covers duplicate display numbers, cancellation,
+  tenant isolation, zero, legacy amount and report visibility across rollback.
+  Limit: this does not establish the correctness of every stored allocation
+  or other report endpoints. Monetary storage and rounding were retained.
+
+Settle Load actions, invoice identity and concurrency
+  Root cause: the same cancellation flag represented different historical
+  actions. Pending payment was serialized as a load transfer. Some settlement
+  updates located invoices by display number, and whole-settlement cancellation
+  wrote assignment changes, status and audit separately. The save path retried
+  commit but could return a 500 on a transient error during the transaction.
+  Change: backend/server.js and backend/settlementAllocation.js commit the save
+  with transaction retry support. Invoice reversal requires an explicit
+  cancelInvoice flag and the existing sales cancellation permission. A row
+  removal releases the assignment without reversing the invoice. Payment
+  pending stays assigned and transfer explicitly releases it. New removals
+  and cancellations resolve a trusted invoice ID within the authenticated
+  firm and load. Legacy resolution checks available date and party and rejects
+  ambiguity. Whole-settlement cancellation uses one session for the scoped
+  unload, status and audit. Cancellation dependency checks also recognize
+  active settlement references by invoice ID and ignore old removals and
+  transfers. src/Dashboard.jsx exposes the separate actions in
+  the existing controls. Frontend and backend changes belong in the same release
+  because older clients used the bare cancel flag for the invoice action.
+  Example: removing UE/95 from Load 7 keeps its INR 100 receivable. Marking
+  UE/96 pending leaves it on Load 7. Cancelling Load 7's settlement releases
+  only its owned assignment. The separate UE/96 on Load 8 stays assigned.
+  Verification: a live replica-set run reproduced a transient write conflict
+  before the retry fix. The real authenticated API test passed with the
+  transactional save and checked persisted assignment and invoice fields.
+  Limits: legacy receipt allocation and reversal dependency queries still
+  contain bill-number lookups. Older settlement POST and PUT routes have
+  independent write paths. A full physical-stock and journal reversal with
+  representative serial/IMEI and period cases still requires verification.
+
+Load reports and post-commit reads
+  Root cause: load reports counted the historical row flag as a financial
+  cancellation and picked the last sales document for duplicate display
+  numbers. Active views could continue using a prior result after save.
+  Change: backend/loadReports.js resolves invoice IDs first and uses only a
+  unique date/party-qualified reference for older rows. Removed rows retain
+  their historical face amount and are excluded from collection totals and
+  cancellation quantities. src/DashboardHome.jsx and src/Report.jsx re-fetch
+  active dashboard and generated report views on the same-tab settlement
+  commit event. The targeted requests ask the browser for fresh data.
+  Example: an active INR 100 invoice marked removed contributes INR 100 to
+  historical load value and zero to operational collection/cancellation.
+  Verification: the load report test failed before the classification fix.
+  Headless Chrome logged in through the ERP landing page, rendered INR 300
+  in the Total Outstanding tile and re-fetched INR 301 after a controlled
+  fixture update and the same commit event used by the settlement form.
+  Limits: cross-tab refresh, distributed cache invalidation and all other
+  transaction mutation events remain open. Legacy receipt matching in load
+  collection reports was not migrated.
+
+Desktop historical zero-quantity sales
+  Root cause: backend/test/desktop-import.test.js expected the first statement
+  in the zero-quantity branch to be continue. The runtime intentionally retains
+  the imported metadata on outward saves before skipping any stock operation.
+  Change: the replacement regression executes the existing stock helper.
+  Example: the zero line retains its imported fields and issues zero stock
+  queries. A mixed restoration changes only the positive product by two units.
+  A normal sale rejects zero quantity. No stock runtime logic changed here.
+
+Sales Service and historical reconciliation
+  backend/service.js persists vouchers and audit events. The desktop import
+  catalog includes the same voucher endpoint. The reviewed source and tests
+  did not establish posting rules or whether equivalent journals exist outside
+  these paths. Journal creation and reversal were therefore not added.
+  backend/loadIntegrityPreview.js now implements the documented read-only
+  command against a tenant-filtered JSON snapshot. It lists missing and
+  ambiguous invoice references and active invoices carrying removal flags.
+  The synthetic test covers Extended JSON IDs, scope and a recorded balance.
+  Usage: node backend/loadIntegrityPreview.js snapshot.json DIST-1006 FIRM-2006 PREVIEW
+  Omit PREVIEW to list findings in READ_ONLY mode. PREVIEW includes the amount
+  expected in the corrected Party Outstanding report for flagged active
+  invoices and marks the historic settlement entry for review.
+  A current, authorized snapshot for this tenant was unavailable. UE/95 and
+  UE/110 remain unverified against current records. The utility does not
+  implement an approved repair manifest or APPLY.
+
+Verification record
+  Isolated backend suite: 352 passed, 0 failed.
+  Disposable MongoDB replica set: both integration checks passed. Evidence
+  includes HTTP before/after rollback and commit, authenticated settlement
+  save and cancellation, and equivalent INR 300 balances across outstanding,
+  ageing, credit control, billing customer details and the dashboard.
+  Frontend build: passed. Vite reported bundle size and mixed import warnings.
+  Browser: confirmed login and dashboard rendering/revalidation using the
+  real app, API and synthetic database. Direct browser clicks through the
+  settlement form and physical stock/journal reversal remain unverified.
+
+Remaining implementation scope
+  The full form-to-report matrix, number and reference migration, legacy
+  settlement entry points, general idempotency, GST and stock/serial workflow
+  validation, reconciliation beyond loads, performance benchmarks and the
+  remaining report end-to-end flows are open. No production data was changed,
+  and no deployment or push was performed.
+
+8. PHASE 2 SETTLEMENT CORRECTIONS
+
+Legacy POST /api/settle-load and PUT /api/settle-load/:id previously wrote
+T_SettleLoad independently of the transactional save. POST could save a
+removal and leave the invoice assigned, or unload a pending invoice by its
+display number. PUT could replace saved bill links without applying the
+corresponding transaction effects.
+
+backend/server.js now invokes the existing transactional settlement save for
+all three write routes. The legacy POST remains create-only and PUT uses the
+authenticated tenant and settlement ID to obtain the existing load. PUT
+rejects attempts to move the settlement to a different load. The normal save
+route checks edit permission before modifying an existing settlement.
+The legacy endpoints require an explicit boolean cancelInvoice when cancel
+is Y. False means collection removal and true requests invoice cancellation
+subject to the existing permission and business checks.
+
+Settlement stock ownership, bill type and assignment writes use invoice IDs
+within the current load. References for legacy load rows are resolved against
+the saved snapshot. New receipt reservations use the invoice ID from the
+owned load. backend/settlementAllocation.js blocks a reservation if a prior
+receipt total and a competing same-number invoice make attribution ambiguous.
+This correction covers settlement-generated receipts. General receipt and
+payment reference migration remains open.
+
+Example: removing a bill previously saved the old settlement but left its
+LoadNo set to 7. The same action now clears that assignment and keeps the
+invoice active and outstanding. Payment pending stays assigned and a duplicate
+display number on Load 8 stays untouched. A legacy PUT metadata change keeps
+the persisted invoice link. A legacy request with an ambiguous cancel flag
+fails before any settlement write.
+
+Affected records and views: T_SettleLoad, T_Load_Header, T_Sal_Header and
+settlement receipt allocations. Load, Party Outstanding, ageing, credit and
+dashboard reports consume the corrected committed state. No report formula or
+frontend layout changes were made in this increment.
+
+The pre-change isolated baseline was 352 passing tests. The real MongoDB
+legacy POST regression initially failed with LoadNo 7 in place of null.
+The final isolated suite passed all 353 tests. Both disposable replica-set
+checks passed. The settlement check covers legacy POST and PUT, whole
+settlement cancellation, other-load isolation and outstanding readback.
+The allocation unit regression checks scoped writes and refusal of ambiguous
+historic amounts. This phase does not verify every ERP transaction family,
+physical stock and journal reversals, general receipt migration, the approved
+historical APPLY workflow or current DIST-1006/FIRM-2006 records.

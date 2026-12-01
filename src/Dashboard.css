@@ -18634,17 +18634,18 @@ body
   gap: 5px;
 }
 
-.settle-row-button {
+.settle-row-button,
+.settle-premium-page .settle-premium-table select.settle-row-button {
   min-width: 51px;
-  height: 23px;
+  height: 23px !important;
   padding: 0 7px;
-  border: 0;
-  border-radius: 4px;
+  border: 0 !important;
+  border-radius: 4px !important;
   color: #ffffff;
   font-family: inherit;
-  font-size: 9px;
-  font-weight: 800;
-  line-height: 1;
+  font-size: 9px !important;
+  font-weight: 800 !important;
+  line-height: 1 !important;
   cursor: pointer;
   white-space: nowrap;
   transition:
@@ -18652,7 +18653,7 @@ body
     transform 0.16s ease;
 }
 
-.settle-row-button:hover {
+.settle-row-button:is(button, select):hover {
   opacity: 0.88;
   transform: translateY(-1px);
 }
@@ -18675,20 +18676,23 @@ body
 
 /* Status */
 
-.settle-status-cell {
+.settle-premium-table .settle-status-cell {
   text-align: center;
+  vertical-align: middle;
 }
 
-.settle-status-badge {
-  min-width: 62px;
-  padding: 4px 8px;
-  border-radius: 999px;
+.settle-premium-table .settle-status-control {
+  box-sizing: border-box;
+  width: 72px;
+  vertical-align: middle;
+}
+
+.settle-premium-table .settle-status-badge {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 9px;
-  font-weight: 800;
-  line-height: 1;
+  color: inherit;
+  cursor: inherit;
   text-transform: capitalize;
 }
 
@@ -19017,9 +19021,24 @@ body
   gap: 6px !important;
 }
 
-.settle-row-button {
+.settle-row-button,
+.settle-premium-page .settle-premium-table select.settle-row-button {
   min-width: 54px !important;
   padding: 0 8px !important;
+}
+
+.settle-premium-page .settle-premium-table select.settle-status-select {
+  min-height: 0 !important;
+  margin: 0;
+  appearance: none;
+  text-align: center;
+  background: #fff3d6 !important;
+  color: #92400e;
+}
+
+.settle-premium-page .settle-premium-table .settle-status-select option {
+  background-color: #fff3d6;
+  color: #92400e;
 }
 
 .settle-row-button:disabled {

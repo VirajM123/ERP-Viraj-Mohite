@@ -114,7 +114,9 @@ test('opening receipts reduce outstanding, reject over-allocation and restore on
   await assert.rejects(allocateOpening(req, id, 1, 'Cr', 'A1', h.session, '2026-04-02'), /selected party/);
   await assert.rejects(allocateOpening(req, id, 1, 'Dr', 'WRONG', h.session, '2026-04-02'), /selected party/);
   await assert.rejects(allocateOpening(req, id, 1, 'Dr', 'A1', h.session, '2026-03-31'), /precede/);
-  await releaseOpening(id, 400, h.session);
+  await assert.rejects(releaseOpening(id, 400, h.session, { ...req.auth, firmId: 'OTHER' }), /could not be reversed/);
+  assert.equal(openingBillRows(h.data.rows)[0].balance, 200);
+  await releaseOpening(id, 400, h.session, req.auth);
   assert.equal(openingBillRows(h.data.rows)[0].balance, 600);
 });
 

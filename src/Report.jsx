@@ -703,7 +703,7 @@ const Report = ({
       if (["Credit Control Report", "Permission Audit Report", "Damage Stock Report"].includes(selectedReport)) { query.delete("fromDate"); query.delete("toDate"); }
       if (selectedReport === "Dashboard Reconciliation" && (!p0Filters.fromDate || !p0Filters.toDate || p0Filters.fromDate > p0Filters.toDate)) throw new Error("Select a valid reconciliation date range.");
       if (selectedReport === "Dashboard Reconciliation") { query.set("date", p0Filters.toDate); query.set("collectionFromDate", p0Filters.fromDate); query.set("collectionToDate", p0Filters.toDate); }
-      const response = await secureFetch(`${API_BASE_URL}${P0_REPORT_ENDPOINTS[selectedReport]}?${query}`);
+      const response = await secureFetch(`${API_BASE_URL}${P0_REPORT_ENDPOINTS[selectedReport]}?${query}`, { cache: "no-store" });
       const result = await response.json();
       if (!response.ok || result.success === false) {
         const unmapped = Array.isArray(result.unmappedAccounts) && result.unmappedAccounts.length
@@ -721,6 +721,14 @@ const Report = ({
     } catch (error) { setP0Rows([]); setP0Summary(null); setP0Generated(false); setP0Error(error.message || "Report could not be generated."); }
     finally { setP0Loading(false); }
   };
+
+  useEffect(() => {
+    const endpoint = P0_REPORT_ENDPOINTS[selectedReport];
+    if (!p0Generated || !endpoint || endpoint.endsWith("/permission-audit")) return;
+    const refresh = () => { void generateP0Report(); };
+    window.addEventListener("erp:settlement-committed", refresh);
+    return () => window.removeEventListener("erp:settlement-committed", refresh);
+  });
 
   const p0ColumnDefinitions = useMemo(() => {
     const configured = FIXED_REPORT_COLUMNS[selectedReport];

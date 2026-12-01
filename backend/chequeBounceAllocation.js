@@ -1,5 +1,6 @@
 import { releaseOpening } from "./openingBalances.js";
 import { toPaise } from "./bankReconciliationRules.js";
+import { receiptInvoiceReference } from "./receiptInvoiceReference.js";
 
 const conflict = message => Object.assign(new Error(message), { statusCode: 409 });
 
@@ -35,13 +36,10 @@ export async function releaseBouncedReceiptAllocations({ receipt, distributorId,
     const paise = toPaise(total.toFixed(2));
     if (Math.abs(total * 100 - paise) > 1e-7) throw conflict("Receipt allocation has more than two decimal places.");
     if (item.openingTransactionId) {
-      await releaseOpeningAllocation(item.openingTransactionId, paise / 100, session);
+      await releaseOpeningAllocation(item.openingTransactionId, paise / 100, session, { distributorId, firmId });
       continue;
     }
-    const numberText = String(item.trnNo || "").trim();
-    if (!numberText) throw conflict("A receipt bill reference is missing.");
-    const number = Number.isFinite(Number(numberText)) ? Number(numberText) : numberText;
-    const filter = { distributorId, firmId, BillSeries: String(item.trnSeries || ""), BillNo: number };
+    const filter = { distributorId, firmId, ...receiptInvoiceReference(item) };
     const invoices = await salesCollection.find(filter, { session, projection: { receiptAllocated: 1 } }).limit(2).toArray();
     if (invoices.length !== 1) throw conflict("A receipt bill cannot be identified uniquely. Review it before recording a bounce.");
     const result = await salesCollection.updateOne({ ...filter, _id: invoices[0]._id, receiptAllocated: { $gte: paise / 100 } }, { $inc: { receiptAllocated: -(paise / 100) } }, { session });

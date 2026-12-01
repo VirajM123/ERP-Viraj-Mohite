@@ -38,6 +38,7 @@ export default function DashboardHome({ userName, firmName, accountCount, itemCo
   const [period, setPeriod] = useState("today");
   const [fromDate, setFromDate] = useState(firstOfMonth(businessDateIST()));
   const [summary, setSummary] = useState(null);
+  const [settlementRevision, setSettlementRevision] = useState(0);
   const [error, setError] = useState("");
   const [taskTab, setTaskTab] = useState("invoices");
   const [trendDays, setTrendDays] = useState("7");
@@ -50,6 +51,11 @@ export default function DashboardHome({ userName, firmName, accountCount, itemCo
   const collectionStart = collectionPeriod === "today" ? date : collectionPeriod === "week" ? shiftDate(weekStart(date), -7) : firstOfMonth(date);
   const collectionEnd = collectionPeriod === "week" ? shiftDate(weekStart(date), -1) : date;
   useEffect(() => {
+    const refresh = () => setSettlementRevision((revision) => revision + 1);
+    window.addEventListener("erp:settlement-committed", refresh);
+    return () => window.removeEventListener("erp:settlement-committed", refresh);
+  }, []);
+  useEffect(() => {
     let cancelled = false;
     const query = new URLSearchParams({
       date,
@@ -57,7 +63,7 @@ export default function DashboardHome({ userName, firmName, accountCount, itemCo
       collectionFromDate: collectionStart,
       collectionToDate: collectionEnd,
     });
-    secureFetch(`${API_URL}/p0/dashboard/summary?${query}`)
+    secureFetch(`${API_URL}/p0/dashboard/summary?${query}`, { cache: "no-store" })
       .then(async (response) => {
         const result = await response.json();
         if (!response.ok || !result.success) throw new Error(result.message || "Unable to load dashboard summary");
@@ -65,7 +71,7 @@ export default function DashboardHome({ userName, firmName, accountCount, itemCo
       })
       .catch((cause) => { if (!cancelled) { setSummary(null); setError(cause.message || "Unable to load dashboard summary"); } });
     return () => { cancelled = true; };
-  }, [date, periodStart, collectionStart, collectionEnd]);
+  }, [date, periodStart, collectionStart, collectionEnd, settlementRevision]);
 
   const flash = summary?.flashCard;
   const salesPoints = summary?.salesTrend || [];

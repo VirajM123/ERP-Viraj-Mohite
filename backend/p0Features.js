@@ -34,6 +34,11 @@ const JournalVoucher = mongoose.models.T_JournalVoucher || mongoose.model("T_Jou
 
 const tenant = (req, extra = {}) => ({ ...extra, distributorId: req.auth.distributorId, firmId: req.auth.firmId });
 const number = (value) => Number.isFinite(Number(value)) ? Number(value) : 0;
+const salesAmount = (bill) => number(bill.NetAmount ?? bill.BillAmount);
+const salesAmountExpression = { $ifNull: ["$NetAmount", { $ifNull: ["$BillAmount", 0] }] };
+const reportNumber = (input) => ({ $convert: { input, to: "double", onError: 0, onNull: 0 } });
+const salesPendingExpression = { $max: [{ $subtract: [reportNumber(salesAmountExpression), reportNumber("$receiptAllocated")] }, 0] };
+const activeSales = { isActive: { $ne: false }, IsBillCancelled: { $ne: true }, BillStatus: { $not: /^cancelled$/i } };
 const isValidReportDate = (value) => {
   if (!value) return true;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
@@ -159,10 +164,14 @@ export const recordStockMovements = async ({ distributorId, firmId, godown, item
   }
 
   const rows = (items || []).map((item) => {
-    const qty = itemQty(item);
+    const salesMovement = sourceType === "SALES";
+    const stockKey = salesMovement ? item.salesStockKey : null;
+    const qty = salesMovement
+      ? number(item.qty ?? item.quantity ?? item.Qty) + number(item.free ?? item.Free ?? item.freeQty)
+      : itemQty(item);
     return {
       distributorId, firmId, godown: String(godown || ""), productCode: itemCode(item), productName: itemName(item),
-      batch: itemBatch(item), mrp: itemMrp(item), movementDate: String(movementDate || ""), sourceType, sourceId: String(sourceId),
+      batch: stockKey?.batchNo ?? itemBatch(item), mrp: stockKey?.mrp ?? itemMrp(item), movementDate: String(movementDate || ""), sourceType, sourceId: String(sourceId),
       documentNo: String(documentNo || ""), quantityIn: direction > 0 ? qty : 0, quantityOut: direction < 0 ? qty : 0, userId: String(userId || "system"),
     };
   }).filter((row) => row.productCode && (row.quantityIn > 0 || row.quantityOut > 0));
@@ -196,9 +205,9 @@ export const validateCustomerCredit = async ({ req, session }) => {
   // time grow with the imported history rather than the current voucher.
   const today = new Date().toISOString().slice(0, 10);
   const [salesExposure = {}] = await Sales.aggregate([
-    { $match: tenant(req, { PartyCode: account.accountCode, isActive: { $ne: false }, IsBillCancelled: { $ne: true } }) },
+    { $match: tenant(req, { PartyCode: account.accountCode, ...activeSales }) },
     { $project: {
-      pending: { $max: [{ $subtract: [{ $ifNull: ["$NetAmount", 0] }, { $ifNull: ["$receiptAllocated", 0] }] }, 0] },
+      pending: salesPendingExpression,
       DueDate: { $ifNull: ["$DueDate", ""] },
     } },
     { $group: {
@@ -334,8 +343,8 @@ export default function createP0FeaturesRouter(securityRouter) {
 
       const [salesExposure, openings] = await Promise.all([
         Sales.aggregate([
-          { $match: tenant(req, { PartyCode: accountCode, isActive: { $ne: false }, IsBillCancelled: { $ne: true } }) },
-          { $group: { _id: null, outstanding: { $sum: { $max: [{ $subtract: [{ $ifNull: ['$NetAmount', 0] }, { $ifNull: ['$receiptAllocated', 0] }] }, 0] } } } },
+          { $match: tenant(req, { PartyCode: accountCode, ...activeSales }) },
+          { $group: { _id: null, outstanding: { $sum: salesPendingExpression } } },
         ]),
         openingOutstanding(req, 'Dr', null, accountCode),
       ]);
@@ -358,24 +367,15 @@ export default function createP0FeaturesRouter(securityRouter) {
         regex: accountPattern,
       } } }
       : {};
-    const [sales, purchases, openings, cancelledBills] = await Promise.all([
-      mongoose.models.T_Sal_Header.find(tenant(req, { isActive: { $ne: false }, IsBillCancelled: { $ne: true }, BillStatus: { $not: /^cancelled$/i }, ...accountFilter('PartyCode', 'PartyName') }))
-        .select("PartyCode PartyName BillSeries BillNo BillDate NetAmount receiptAllocated").lean(),
+    const [sales, purchases, openings] = await Promise.all([
+      mongoose.models.T_Sal_Header.find(tenant(req, { ...activeSales, ...accountFilter('PartyCode', 'PartyName') }))
+        .select("PartyCode PartyName BillSeries BillNo BillDate NetAmount BillAmount receiptAllocated").lean(),
       mongoose.models.T_Pur_Header.find(tenant(req, { isActive: { $ne: false }, ...accountFilter('supplierCode', 'supplierName') }))
         .select("supplierCode supplierName vouSer vouNo invoiceDate netAmt paymentAllocated").lean(),
       openingOutstanding(req),
-      mongoose.models.T_SettleLoad.aggregate([
-        { $match: tenant(req, { isActive: { $ne: false }, status: { $ne: 'CANCELLED' }, 'bills.cancel': 'Y' }) },
-        { $unwind: '$bills' },
-        { $match: { 'bills.cancel': 'Y' } },
-        { $project: { _id: 0, series: '$bills.billSeries', number: '$bills.billNo' } },
-      ]),
     ]);
-    const billKey = (series, billNo) => JSON.stringify([String(series ?? '').trim(), Number(billNo)]);
-    const cancelledBillKeys = new Set(cancelledBills.map(row => billKey(row.series, row.number)));
-    const outstandingSales = sales.filter(row => !cancelledBillKeys.has(billKey(row.BillSeries, row.BillNo)));
     let rows = [
-      ...outstandingSales.map(row => ({ accountCode: row.PartyCode, accountName: row.PartyName, source: 'Sales', type: 'SAL', series: row.BillSeries, number: row.BillNo, date: row.BillDate, originalAmount: number(row.NetAmount), broughtForward: '', allocated: number(row.receiptAllocated), debit: Math.max(0, number(row.NetAmount) - number(row.receiptAllocated)), credit: 0 })),
+      ...sales.map(row => ({ accountCode: row.PartyCode, accountName: row.PartyName, source: 'Sales', type: 'SAL', series: row.BillSeries, number: row.BillNo, date: row.BillDate, originalAmount: salesAmount(row), broughtForward: '', allocated: number(row.receiptAllocated), debit: outstandingAfterAllocation(salesAmount(row), row.receiptAllocated), credit: 0 })),
       ...purchases.map(row => ({ accountCode: row.supplierCode, accountName: row.supplierName, source: 'Purchase', type: 'PUR', series: row.vouSer, number: row.vouNo, date: row.invoiceDate, originalAmount: number(row.netAmt), broughtForward: '', allocated: number(row.paymentAllocated), debit: 0, credit: Math.max(0, number(row.netAmt) - number(row.paymentAllocated)) })),
       ...openings.map(row => ({ accountCode: row.accountCode, accountName: row.accountName, source: 'Opening', type: row.transactionType, series: row.transactionSeries, number: row.transactionNo, date: row.date, originalAmount: row.originalAmount, broughtForward: row.balanceAmount, allocated: row.allocatedAmount, debit: row.balanceType === 'Dr' ? row.balanceAmount - row.allocatedAmount : 0, credit: row.balanceType === 'Cr' ? row.balanceAmount - row.allocatedAmount : 0 })),
     ].filter(row => row.debit > 0 || row.credit > 0);
@@ -1052,7 +1052,7 @@ export default function createP0FeaturesRouter(securityRouter) {
         const dateField = isCustomer ? "BillDate" : "invoiceDate";
         const query = {
           ...scope, ...activeQuery,
-          ...(isCustomer ? { IsBillCancelled: { $ne: true }, BillStatus: { $ne: "CANCELLED" } } : {}),
+          ...(isCustomer ? activeSales : {}),
         };
         const documents = source ? await source.find(query).sort({ [dateField]: 1 }).lean() : [];
         const openings = await openingOutstanding(req, isCustomer ? "Dr" : "Cr");
@@ -1077,7 +1077,7 @@ export default function createP0FeaturesRouter(securityRouter) {
         let rows = documents.map((document) => {
           const debitNoteAdjustment = isCustomer ? 0 : number(debitNotesByBill.get(`${text(document.supplierCode)}\u0000${text(document.vouSer)}\u0000${text(document.vouNo)}`));
           const balance = isCustomer
-            ? outstandingAfterAllocation(document.NetAmount, document.receiptAllocated)
+            ? outstandingAfterAllocation(salesAmount(document), document.receiptAllocated)
             : number(document.netAmt) - number(document.paymentAllocated) - debitNoteAdjustment;
           const ageDate = isCustomer ? text(document.DueDate || document.BillDate) : text(document.invoiceDate);
           const parsedAgeDate = ageDate ? Date.parse(`${ageDate}T00:00:00Z`) : Number.NaN;
@@ -1088,7 +1088,7 @@ export default function createP0FeaturesRouter(securityRouter) {
             ...(isCustomer
               ? { AccountCode: document.PartyCode || "", Account: document.PartyName || "", Invoice: [document.BillSeries, document.BillNo].filter(Boolean).join("-") }
               : { AccountCode: document.supplierCode || "", Account: document.supplierName || "", Invoice: [document.vouSer, document.vouNo].filter(Boolean).join("-") }),
-            Date: ageDate, OriginalAmount: isCustomer ? number(document.NetAmount) : number(document.netAmt),
+            Date: ageDate, OriginalAmount: isCustomer ? salesAmount(document) : number(document.netAmt),
             Allocated: isCustomer ? number(document.receiptAllocated) : number(document.paymentAllocated),
             ...(isCustomer ? {} : { DebitNoteAdjustment: debitNoteAdjustment }), Outstanding: balance,
             ...(isCustomer ? { AgeDays: ageDays, ...ageingBucketAmounts(ageDays, balance) } : {}),
@@ -1292,11 +1292,11 @@ export default function createP0FeaturesRouter(securityRouter) {
     if (!Account || !Sales) return res.status(503).json({ success: false, message: "Credit control data source is unavailable." });
     const accounts = Account ? await Account.find(tenant(req, { isActive: { $ne: false } }))
       .select("accountCode accountName blackListed creditAmt creditDays creditBills").lean() : [];
-    const sales = Sales ? await Sales.find(tenant(req, { isActive: { $ne: false }, IsBillCancelled: { $ne: true } })).select({ PartyCode: 1, NetAmount: 1, receiptAllocated: 1, DueDate: 1 }).lean() : [];
+    const sales = Sales ? await Sales.find(tenant(req, activeSales)).select({ PartyCode: 1, NetAmount: 1, BillAmount: 1, receiptAllocated: 1, DueDate: 1 }).lean() : [];
     const openingBills = await openingOutstanding(req, 'Dr');
     sales.push(...openingBills.map(row => ({ PartyCode: row.accountCode, NetAmount: row.balanceAmount, receiptAllocated: row.allocatedAmount, DueDate: row.postingDate })));
     const today = new Date().toISOString().slice(0, 10);
-    const rows = accounts.map((account) => { const bills = sales.filter((bill) => bill.PartyCode === account.accountCode); const outstanding = bills.reduce((sum, bill) => sum + Math.max(0, number(bill.NetAmount) - number(bill.receiptAllocated)), 0); return { accountCode: account.accountCode, accountName: account.accountName, blackListed: account.blackListed, creditLimit: number(account.creditAmt), creditDays: number(account.creditDays), maximumBills: number(account.creditBills), pendingBills: bills.filter((bill) => number(bill.NetAmount) - number(bill.receiptAllocated) > 0).length, outstanding, overdue: bills.some((bill) => number(bill.NetAmount) - number(bill.receiptAllocated) > 0 && String(bill.DueDate || "") < today) ? "YES" : "NO" }; });
+    const rows = accounts.map((account) => { const bills = sales.filter((bill) => bill.PartyCode === account.accountCode); const outstanding = bills.reduce((sum, bill) => sum + Math.max(0, salesAmount(bill) - number(bill.receiptAllocated)), 0); return { accountCode: account.accountCode, accountName: account.accountName, blackListed: account.blackListed, creditLimit: number(account.creditAmt), creditDays: number(account.creditDays), maximumBills: number(account.creditBills), pendingBills: bills.filter((bill) => salesAmount(bill) - number(bill.receiptAllocated) > 0).length, outstanding, overdue: bills.some((bill) => salesAmount(bill) - number(bill.receiptAllocated) > 0 && String(bill.DueDate || "") < today) ? "YES" : "NO" }; });
     res.json({ success: true, rows: filterCreditControlRows(rows, req.query.account) });
   });
   router.get("/dashboard/summary", async (req, res) => {
@@ -1335,9 +1335,9 @@ export default function createP0FeaturesRouter(securityRouter) {
     const previousMonth = new Date(`${selectedMonth}-01T00:00:00Z`);
     previousMonth.setUTCMonth(previousMonth.getUTCMonth() - 1);
     const previousMonthKey = previousMonth.toISOString().slice(0, 7);
-    const salesMatch = { ...scope, isActive: { $ne: false }, IsBillCancelled: { $ne: true } };
+    const salesMatch = { ...scope, ...activeSales };
     const numeric = (field) => ({ $convert: { input: field, to: "double", onError: 0, onNull: 0 } });
-    const pending = { $max: [{ $subtract: [numeric("$NetAmount"), numeric("$receiptAllocated")] }, 0] };
+    const pending = salesPendingExpression;
     const pendingEInvoiceMatch = {
       BillDate: { $lte: selectedDate },
       SalesEntryType: { $ne: "COUNTER_SALES" },
@@ -1348,19 +1348,19 @@ export default function createP0FeaturesRouter(securityRouter) {
       Sales ? Sales.aggregate([
         { $match: salesMatch },
         { $facet: {
-          totals: [{ $group: { _id: null, totalSales: { $sum: numeric("$NetAmount") }, outstanding: { $sum: pending }, totalInvoices: { $sum: 1 }, overdue: { $sum: { $cond: [{ $lt: [{ $ifNull: ["$DueDate", ""] }, today] }, pending, 0] } } } }],
+          totals: [{ $group: { _id: null, totalSales: { $sum: numeric(salesAmountExpression) }, outstanding: { $sum: pending }, totalInvoices: { $sum: 1 }, overdue: { $sum: { $cond: [{ $lt: [{ $ifNull: ["$DueDate", ""] }, today] }, pending, 0] } } } }],
           flash: [{ $group: { _id: null,
-            today: { $sum: { $cond: [{ $eq: ["$BillDate", selectedDate] }, numeric("$NetAmount"), 0] } },
-            period: { $sum: { $cond: [{ $and: [{ $gte: ["$BillDate", selectedStart] }, { $lte: ["$BillDate", selectedDate] }] }, numeric("$NetAmount"), 0] } },
-            month: { $sum: { $cond: [{ $eq: [{ $substrBytes: [{ $ifNull: ["$BillDate", ""] }, 0, 7] }, selectedMonth] }, numeric("$NetAmount"), 0] } },
-            previousMonth: { $sum: { $cond: [{ $eq: [{ $substrBytes: [{ $ifNull: ["$BillDate", ""] }, 0, 7] }, previousMonthKey] }, numeric("$NetAmount"), 0] } },
+            today: { $sum: { $cond: [{ $eq: ["$BillDate", selectedDate] }, numeric(salesAmountExpression), 0] } },
+            period: { $sum: { $cond: [{ $and: [{ $gte: ["$BillDate", selectedStart] }, { $lte: ["$BillDate", selectedDate] }] }, numeric(salesAmountExpression), 0] } },
+            month: { $sum: { $cond: [{ $eq: [{ $substrBytes: [{ $ifNull: ["$BillDate", ""] }, 0, 7] }, selectedMonth] }, numeric(salesAmountExpression), 0] } },
+            previousMonth: { $sum: { $cond: [{ $eq: [{ $substrBytes: [{ $ifNull: ["$BillDate", ""] }, 0, 7] }, previousMonthKey] }, numeric(salesAmountExpression), 0] } },
           } } ],
-          recentInvoices: [{ $sort: { BillDate: -1, BillNo: -1, _id: -1 } }, { $limit: 10 }, { $project: { _id: 0, billNo: { $concat: [{ $ifNull: ["$BillSeries", ""] }, { $convert: { input: "$BillNo", to: "string", onError: "", onNull: "" } }] }, date: "$BillDate", party: "$PartyName", amount: "$NetAmount", pending } }],
-          pendingEInvoices: [{ $match: { BillDate: { $lte: selectedDate }, SalesEntryType: { $ne: "COUNTER_SALES" } } }, { $sort: { BillDate: -1, BillNo: -1, _id: -1 } }, { $limit: 12 }, { $project: { billNo: { $concat: [{ $ifNull: ["$BillSeries", ""] }, { $convert: { input: "$BillNo", to: "string", onError: "", onNull: "" } }] }, date: "$BillDate", party: "$PartyName", amount: "$NetAmount", irnNo: "$IRNNo" } }],
-          generateEInvoices: [{ $match: pendingEInvoiceMatch }, { $sort: { BillDate: -1, BillNo: -1, _id: -1 } }, { $limit: 12 }, { $project: { billNo: { $concat: [{ $ifNull: ["$BillSeries", ""] }, { $convert: { input: "$BillNo", to: "string", onError: "", onNull: "" } }] }, date: "$BillDate", party: "$PartyName", amount: "$NetAmount", irnNo: "$IRNNo" } }],
+          recentInvoices: [{ $sort: { BillDate: -1, BillNo: -1, _id: -1 } }, { $limit: 10 }, { $project: { _id: 0, billNo: { $concat: [{ $ifNull: ["$BillSeries", ""] }, { $convert: { input: "$BillNo", to: "string", onError: "", onNull: "" } }] }, date: "$BillDate", party: "$PartyName", amount: salesAmountExpression, pending } }],
+          pendingEInvoices: [{ $match: { BillDate: { $lte: selectedDate }, SalesEntryType: { $ne: "COUNTER_SALES" } } }, { $sort: { BillDate: -1, BillNo: -1, _id: -1 } }, { $limit: 12 }, { $project: { billNo: { $concat: [{ $ifNull: ["$BillSeries", ""] }, { $convert: { input: "$BillNo", to: "string", onError: "", onNull: "" } }] }, date: "$BillDate", party: "$PartyName", amount: salesAmountExpression, irnNo: "$IRNNo" } }],
+          generateEInvoices: [{ $match: pendingEInvoiceMatch }, { $sort: { BillDate: -1, BillNo: -1, _id: -1 } }, { $limit: 12 }, { $project: { billNo: { $concat: [{ $ifNull: ["$BillSeries", ""] }, { $convert: { input: "$BillNo", to: "string", onError: "", onNull: "" } }] }, date: "$BillDate", party: "$PartyName", amount: salesAmountExpression, irnNo: "$IRNNo" } }],
           generateEInvoiceCount: [{ $match: pendingEInvoiceMatch }, { $count: "total" }],
-          topCustomers: [{ $group: { _id: { $ifNull: ["$PartyName", { $ifNull: ["$PartyCode", "Unknown"] }] }, amount: { $sum: numeric("$NetAmount") } } }, { $sort: { amount: -1 } }, { $limit: 5 }, { $project: { _id: 0, name: "$_id", amount: 1 } }],
-          salesTrend: [{ $group: { _id: { $ifNull: ["$BillDate", "No date"] }, sales: { $sum: numeric("$NetAmount") } } }, { $sort: { _id: -1 } }, { $limit: 30 }, { $sort: { _id: 1 } }, { $project: { _id: 0, label: "$_id", sales: 1, collections: { $literal: 0 } } }],
+          topCustomers: [{ $group: { _id: { $ifNull: ["$PartyName", { $ifNull: ["$PartyCode", "Unknown"] }] }, amount: { $sum: numeric(salesAmountExpression) } } }, { $sort: { amount: -1 } }, { $limit: 5 }, { $project: { _id: 0, name: "$_id", amount: 1 } }],
+          salesTrend: [{ $group: { _id: { $ifNull: ["$BillDate", "No date"] }, sales: { $sum: numeric(salesAmountExpression) } } }, { $sort: { _id: -1 } }, { $limit: 30 }, { $sort: { _id: 1 } }, { $project: { _id: 0, label: "$_id", sales: 1, collections: { $literal: 0 } } }],
           topProducts: [
             { $unwind: "$items" },
             { $project: {

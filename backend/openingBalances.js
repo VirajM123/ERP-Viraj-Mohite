@@ -183,8 +183,9 @@ export async function allocateOpening(req, id, amount, side, party, session, doc
   return row;
 }
 
-export async function releaseOpening(id, amount, session) {
-  const result = await OpeningTransaction.updateOne({ _id: id, allocatedAmount: { $gte: money(amount) } }, { $inc: { allocatedAmount: -money(amount) } }, { session });
+export async function releaseOpening(id, amount, session, { distributorId, firmId }) {
+  if (!distributorId || !firmId) throw fail('Opening allocation requires a firm.', 409);
+  const result = await OpeningTransaction.updateOne({ distributorId, firmId, _id: id, allocatedAmount: { $gte: money(amount) } }, { $inc: { allocatedAmount: -money(amount) } }, { session });
   if (result.modifiedCount !== 1) throw fail('Opening allocation could not be reversed.', 409);
 }
 

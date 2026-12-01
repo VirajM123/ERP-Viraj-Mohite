@@ -4,6 +4,8 @@ import createP0FeaturesRouter, {
   ageingBucketAmounts,
   buildStockMovementReportRows,
   consolidateStockMovementRows,
+  recordStockMovements,
+  StockMovement,
   filterCreditControlRows,
   filterPermissionAuditRows,
   financialRows,
@@ -14,6 +16,20 @@ import createP0FeaturesRouter, {
   stockAdjustmentQuantity,
   validateJournalLines,
 } from "../p0Features.js";
+
+test("sales movement uses the actual stock batch and MRP including free quantity", async (t) => {
+  const session = {};
+  t.mock.method(StockMovement, "insertMany", async (rows, options) => {
+    assert.equal(options.session, session);
+    return rows;
+  });
+  const [row] = await recordStockMovements({
+    distributorId: "D", firmId: "F", godown: "G", sourceType: "SALES", sourceId: "invoice",
+    items: [{ productCode: "P", batchNo: ".", mrp: 0, qty: 3, freeQty: 2, salesStockKey: { batchNo: "B", mrp: 45 } }],
+    direction: -1, session,
+  });
+  assert.deepEqual([row.batch, row.mrp, row.quantityOut], ["B", 45, 5]);
+});
 import { Journal } from "../accounting.js";
 import mongoose from "mongoose";
 import { OpeningTransaction } from "../openingBalances.js";
@@ -47,13 +63,14 @@ test("billing customer details are tenant-scoped and include remaining sales and
   }
 });
 
-test("party outstanding excludes saved Settle Load cancellations from rows and totals", async (t) => {
+test("party outstanding keeps active legacy invoices despite historical settlement cancellation flags", async (t) => {
   const auth = { distributorId: 'D1', firmId: 'F1' };
   const bill = { PartyCode: 'U9014', PartyName: 'Sarowar Super Market', BillNo: 146, NetAmount: 900 };
   const models = {
     T_Sal_Header: { find: () => ({ select: () => ({ lean: async () => [
-      { ...bill, BillSeries: 'UE' },
+      { ...bill, BillSeries: 'UE', NetAmount: undefined, BillAmount: 4381 },
       { ...bill, BillSeries: 'OTHER', receiptAllocated: 250 },
+      { ...bill, BillSeries: 'ZERO', NetAmount: 0, BillAmount: 900 },
     ] }) }) },
     T_Pur_Header: { find: () => ({ select: () => ({ lean: async () => [] }) }) },
     T_SettleLoad: { aggregate: async (pipeline) => {
@@ -76,8 +93,8 @@ test("party outstanding excludes saved Settle Load cancellations from rows and t
   const res = { json(body) { this.body = body; } };
   await route.stack.at(-1).handle({ auth, query: { account: 'U9014' } }, res);
 
-  assert.deepEqual(res.body.rows.map(row => [row.series, row.number, row.debit]), [['OTHER', 146, 650]]);
-  assert.deepEqual(res.body.summary, { debit: 650, credit: 0 });
+  assert.deepEqual(res.body.rows.map(row => [row.series, row.number, row.debit]), [['UE', 146, 4381], ['OTHER', 146, 650]]);
+  assert.deepEqual(res.body.summary, { debit: 5031, credit: 0 });
 });
 
 test("overdue bills do not block customers without a configured credit-days limit", () => {

@@ -372,11 +372,34 @@ test("desktop sales preserve mixed positive and zero-quantity items without chan
   assert.equal(historical.NetAmount, 21);
 });
 
-test("desktop sales skip stock movement only for zero-quantity historical items", () => {
+test("desktop sales preserve zero-quantity history without touching stock", async () => {
   const server = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8");
   assert.match(server, /allowZeroQuantityItems: req\.body\._desktopImport === true/);
   assert.match(server, /skipZeroQuantityItems:\s*req\.body\._desktopImport === true/);
-  assert.match(server, /if \(skipZeroQuantityItems && totalQty === 0\) \{\s*continue;/);
+  const start = server.indexOf("const applySalesStockMovement =");
+  const end = server.indexOf("\n};", start);
+  const queries = [];
+  const stock = {
+    findOne(filter) {
+      queries.push(["read", filter]);
+      return { session: () => ({ lean: async () => ({ MRP: 20 }) }) };
+    },
+    async findOneAndUpdate(filter, update) {
+      queries.push(["write", filter, update]);
+    },
+  };
+  const apply = new Function("Stock", `${server.slice(start, end + 3)} return applySalesStockMovement;`)(stock);
+  const zero = { productCode: "HIST", qty: 0, batchNo: "old" };
+  const positive = { productCode: "LIVE", qty: 2, batchNo: "current", mrp: 20 };
+  const scope = { distributorId: "D1", firmId: "F1", gdCode: "G1", skipZeroQuantityItems: true };
+  assert.deepEqual(await apply({ ...scope, items: [zero], direction: -1 }), [zero]);
+  assert.deepEqual(queries, []);
+  await assert.rejects(apply({ ...scope, items: [zero], direction: -1, skipZeroQuantityItems: false }), /Quantity is required/);
+  const restored = await apply({ ...scope, items: [zero, positive], direction: 1 });
+  assert.equal(restored.length, 1);
+  assert.deepEqual(restored[0].salesStockKey, { batchNo: "current", mrp: 20 });
+  assert.deepEqual(queries.map(([operation, filter]) => [operation, filter.ProdCode]), [["read", "LIVE"], ["write", "LIVE"]]);
+  assert.equal(queries[1][2].$inc.Qty, 2);
 });
 
 test("desktop receipts retain unmatched and excessive legacy allocations without overpaying sales bills", () => {

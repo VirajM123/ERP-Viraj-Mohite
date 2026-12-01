@@ -1,3 +1,4 @@
+import { receiptInvoiceReference } from "./receiptInvoiceReference.js";
 import express from "express";
 import mongoose from "mongoose";
 import { createHash } from "node:crypto";
@@ -144,6 +145,7 @@ editUser: {
 
 receiptBills: [
   {
+    salesInvoiceId: String,
     openingTransactionId: { type: String, default: '' },
     legacyUnmatched: { type: Boolean, default: false },
     trnSeries: {
@@ -430,18 +432,14 @@ const releaseReceiptAllocationsForReversal = async (req, receipt, session) => {
     if (!allocationPaise) continue;
     const amount = allocationPaise / 100;
     if (item.openingTransactionId) {
-      await releaseOpening(item.openingTransactionId, amount, session);
+      await releaseOpening(item.openingTransactionId, amount, session, req.auth);
       continue;
     }
-    const series = String(item.trnSeries || "").trim();
-    const numberText = String(item.trnNo || "").trim();
-    if (!series || !numberText) throw reversalError("Receipt contains a bill reference that cannot be reversed.");
-    const number = Number.isFinite(Number(numberText)) ? Number(numberText) : numberText;
-    const billFilter = tenantFilter(req, { BillSeries: series, BillNo: number });
+    const billFilter = tenantFilter(req, receiptInvoiceReference(item));
     const matches = await sales.find(billFilter, { session, projection: { _id: 1 } }).limit(2).toArray();
     if (matches.length !== 1) throw reversalError("The original sales bill is missing or ambiguous. Reconcile the receipt before reversal.");
     const released = await sales.updateOne(
-      { _id: matches[0]._id, receiptAllocated: { $gte: amount } },
+      { ...billFilter, _id: matches[0]._id, receiptAllocated: { $gte: amount } },
       { $inc: { receiptAllocated: -amount } },
       { session },
     );
@@ -970,25 +968,6 @@ const Payment = mongoose.models.T_Payment || mongoose.model("T_Payment", payment
 
 const getPurchaseModel = () => mongoose.models.T_Pur_Header;
 
-const findPurchaseForAllocation = async (req, allocation, session) => {
-  const Purchase = getPurchaseModel();
-  if (!Purchase) throw new Error("Purchase model is unavailable.");
-  const numericVoucher = Number(String(allocation.voucherNo).match(/(\d+)$/)?.[1] || allocation.voucherNo);
-  if (!Number.isFinite(numericVoucher) || numericVoucher <= 0) {
-    throw Object.assign(new Error(`Invalid purchase voucher ${allocation.voucherNo}.`), { statusCode: 400 });
-  }
-  const series = String(allocation.trnSeries || "").trim();
-  const purchase = await Purchase.findOne(tenantFilter(req, {
-    vouNo: numericVoucher,
-    isActive: { $ne: false },
-    ...(series ? { vouSer: series } : {}),
-  })).session(session);
-  if (!purchase) {
-    throw Object.assign(new Error(`Purchase ${series}-${numericVoucher} was not found.`), { statusCode: 404 });
-  }
-  return purchase;
-};
-
 const reservePaymentAllocations = async (req, allocations, partyName, session) => {
   const reserved = [];
   const purchaseAllocations = allocations.filter((allocation) => !allocation.openingTransactionId);
@@ -1021,9 +1000,10 @@ const reservePaymentAllocations = async (req, allocations, partyName, session) =
     const filter = purchaseFilters[purchaseAllocations.indexOf(allocation)];
     const matches = (purchasesByNumber.get(filter.vouNo) || []).filter((item) =>
       (!Object.hasOwn(filter, "vouSer") || item.vouSer === filter.vouSer));
-    const purchase = matches.length > 1
-      ? await findPurchaseForAllocation(req, allocation, session)
-      : matches[0];
+    if (matches.length > 1) {
+      throw reversalError("The purchase voucher reference is ambiguous. Select the voucher series and retry.");
+    }
+    const [purchase] = matches;
     if (!purchase) {
       throw Object.assign(new Error(`Purchase ${allocation.trnSeries}-${filter.vouNo} was not found.`), { statusCode: 404 });
     }
@@ -1049,38 +1029,25 @@ const reservePaymentAllocations = async (req, allocations, partyName, session) =
   return reserved;
 };
 
-const releasePaymentAllocations = async (allocations, session) => {
+const releasePaymentAllocations = async (req, allocations, session) => {
   const Purchase = getPurchaseModel();
-  if (!Purchase) return;
   for (const allocation of allocations || []) {
+    const amount = Number(allocation.allocatedAmount || 0);
+    if (!Number.isFinite(amount) || amount < 0) throw reversalError("Invalid stored payment allocation.");
+    if (!amount) continue;
     if (allocation.openingTransactionId) {
-      await releaseOpening(allocation.openingTransactionId, allocation.allocatedAmount, session);
+      await releaseOpening(allocation.openingTransactionId, amount, session, req.auth);
       continue;
     }
-    if (!allocation.purchaseId || Number(allocation.allocatedAmount || 0) <= 0) continue;
-
-    const purchase = await Purchase.findOne(
-      { _id: allocation.purchaseId },
-      { paymentAllocated: 1 }
-    ).session(session);
-
-    if (!purchase) continue;
-
-    const nextPaymentAllocated = Math.max(
-      0,
-      Number(purchase.paymentAllocated || 0) -
-        Number(allocation.allocatedAmount || 0)
+    if (!Purchase || !allocation.purchaseId) throw reversalError("The original purchase allocation requires reconciliation.");
+    const result = await Purchase.updateOne(
+      tenantFilter(req, { _id: allocation.purchaseId, paymentAllocated: { $gte: amount } }),
+      { $inc: { paymentAllocated: -amount } },
+      { session },
     );
-
-    await Purchase.updateOne(
-      { _id: allocation.purchaseId },
-      { $set: { paymentAllocated: nextPaymentAllocated } },
-      { session }
-    );
+    if (result.modifiedCount !== 1) throw reversalError("The purchase allocation is missing or insufficient. Reconcile the payment before reversal.");
   }
 };
-
-
 /* ==========================
 CONTRA SCHEMA
 ========================== */
@@ -1432,7 +1399,7 @@ router.put(
         const payment = await Payment.findOne(tenantFilter(req, { _id: req.params.id, status: "POSTED" })).session(session);
         if (!payment) throw Object.assign(new Error("Payment not found or already reversed."), { statusCode: 404 });
         const before = payment.toObject();
-        await releasePaymentAllocations(payment.allocations, session);
+        await releasePaymentAllocations(req, payment.allocations, session);
         await reverseOpeningAwareJournal({
           distributorId: req.auth.distributorId, firmId: req.auth.firmId, sourceType: "PAYMENT", sourceId: String(payment._id),
           createdBy: req.auth.userId, documentDate: req.body.vDate || payment.vDate, reason: req.body.reason || "Payment edit reversal", requirePostedJournal: true,
@@ -1481,7 +1448,7 @@ router.delete(
         payment = await Payment.findOne(tenantFilter(req, { _id: req.params.id, status: "POSTED" })).session(session);
         if (!payment) throw Object.assign(new Error("Payment not found or already reversed."), { statusCode: 404 });
         const before = payment.toObject();
-        await releasePaymentAllocations(payment.allocations, session);
+        await releasePaymentAllocations(req, payment.allocations, session);
         await reverseOpeningAwareJournal({
           distributorId: req.auth.distributorId, firmId: req.auth.firmId, sourceType: "PAYMENT", sourceId: String(payment._id),
           createdBy: req.auth.userId, documentDate: payment.vDate, reason: req.body?.reason || "Payment cancellation", requirePostedJournal: true,
@@ -1509,9 +1476,9 @@ router.post(
   securityRouter.authorizeRequest("TRANSACTIONS", "RECEIPT", "add"),
   async (req, res) => {
     const session = await mongoose.startSession();
+    const body = req.body || {};
+    const idempotencyKey = String(req.headers["idempotency-key"] || body.idempotencyKey || "").trim();
     try {
-      const body = req.body || {};
-      const idempotencyKey = String(req.headers["idempotency-key"] || body.idempotencyKey || "").trim();
       if (idempotencyKey.length < 16 || idempotencyKey.length > 200) {
         return res.status(400).json({ success: false, message: "A stable Idempotency-Key is required." });
       }
@@ -1603,11 +1570,10 @@ router.post(
           const matches = (invoicesByNumber.get(billFilter.BillNo) || []).filter((item) =>
             (!Object.hasOwn(billFilter, "BillSeries") || item.BillSeries === billFilter.BillSeries) &&
             (!Object.hasOwn(billFilter, "BillDate") || item.BillDate === billFilter.BillDate));
-          // A series-free legacy reference may be ambiguous. Keep MongoDB's
-          // original findOne selection for that rare case.
-          const invoice = matches.length > 1
-            ? await sales.findOne(billFilter, { session, projection: { NetAmount: 1, BillAmount: 1, partyCode: 1, AccountCode: 1, receiptAllocated: 1 } })
-            : matches[0];
+          if (matches.length > 1) {
+            throw reversalError("The sales bill reference is ambiguous. Select the bill series and date and retry.");
+          }
+          const [invoice] = matches;
           if (!invoice && body._desktopImport === true) {
             // Desktop exports can contain receipts for bills from an older
             // period that is outside the selected Sales export. Retain the
@@ -1618,6 +1584,7 @@ router.post(
           }
           if (!invoice) throw Object.assign(new Error(`Sales bill ${bill.trnSeries}-${bill.trnNo} was not found in this firm.`), { statusCode: 404 });
 
+          bill.salesInvoiceId = String(invoice._id);
           const legacyAllocated = priorByBill.get(JSON.stringify([bill.trnSeries, bill.trnNo])) || 0;
           const allocation = bill.nowAdjust + bill.discAmt;
           const amountField = Number(invoice.NetAmount ?? invoice.BillAmount ?? 0);
@@ -2664,6 +2631,9 @@ drawerBankName:
           session
         );
 
+        const originalsByReference = new Map((currentReceipt.receiptBills || [])
+          .filter((bill) => bill.salesInvoiceId)
+          .map((bill) => [JSON.stringify([bill.trnSeries, bill.trnNo, bill.trnDate]), bill.salesInvoiceId]));
         // Then reserve the revised bill allocations. A series-free reference
         // is accepted only when it identifies exactly one sales bill.
         for (const bill of adjustedBills) {
@@ -2689,9 +2659,11 @@ drawerBankName:
           const billNo = Number.isFinite(Number(bill.trnNo))
             ? Number(bill.trnNo)
             : bill.trnNo;
+          const originalInvoiceId = originalsByReference.get(JSON.stringify([bill.trnSeries, bill.trnNo, bill.trnDate]));
           const billFilter = tenantFilter(req, {
-            BillNo: billNo,
-            ...(bill.trnSeries ? { BillSeries: bill.trnSeries } : {}),
+            ...(originalInvoiceId
+              ? receiptInvoiceReference({ salesInvoiceId: originalInvoiceId })
+              : { BillNo: billNo, ...(bill.trnSeries ? { BillSeries: bill.trnSeries } : {}), ...(bill.trnDate ? { BillDate: bill.trnDate } : {}) }),
           });
           const salesBills = await sales
             .find(
@@ -2725,12 +2697,15 @@ drawerBankName:
           }
 
           const salesBill = salesBills[0];
+          bill.salesInvoiceId = String(salesBill._id);
           const billAmount = Number(
             salesBill.NetAmount ?? salesBill.BillAmount ?? 0
           );
           const reserved = await sales.updateOne(
             {
               _id: salesBill._id,
+              distributorId,
+              firmId,
               $expr: {
                 $gte: [
                   {
