@@ -30,6 +30,7 @@ export const buildEligiblePdcChequeRows = (receipts, criteria = {}) => {
   const fromDate = normalizePdcChequeDate(criteria.fromDate);
   const toDate = normalizePdcChequeDate(criteria.toDate);
   const houseBank = clean(criteria.houseBank || criteria.houseBankName || criteria.bankName);
+  const bankAliases = new Set([houseBank, ...(criteria.bankAliases || []).map(clean)].filter(Boolean));
   const clearingType = clean(criteria.clearingType).replace(/\s+/g, " ");
 
   if (!houseBank || !fromDate || !toDate || fromDate > toDate) return [];
@@ -42,7 +43,7 @@ export const buildEligiblePdcChequeRows = (receipts, criteria = {}) => {
       const drawerBank = clean(receipt?.drawerBankName || receipt?.drawerBank);
 
       if (!chequeNo || !chequeDate || chequeDate < fromDate || chequeDate > toDate) return false;
-      if (!receiptBank || receiptBank === "cash" || receiptBank !== houseBank) return false;
+      if (!receiptBank || receiptBank === "cash" || !bankAliases.has(receiptBank)) return false;
       if (clearingType === "same bank") return drawerBank === houseBank;
       if (clearingType === "local bank") return drawerBank !== houseBank;
       return true;

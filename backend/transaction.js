@@ -4116,34 +4116,44 @@ router.get(
       const editDocketId = String(req.query.docketId || "").trim();
       if (editDocketId && !mongoose.isValidObjectId(editDocketId)) return res.status(400).json({ success: false, message: "Invalid PDC docket." });
       if (editDocketId && !(await PDCDocket.exists(tenantFilter(req, { _id: editDocketId, status: { $ne: "REVERSED" }, documentStatus: "DRAFT" })))) return res.status(409).json({ success: false, message: "Only a draft PDC docket can be edited." });
-      const heldInstruments = await ChequeInstrument.find(tenantFilter(req, {
-        houseBankAccountId: houseBank,
-        $or: [{ status: "HELD", currentDocketId: null }, ...(editDocketId ? [{ status: "DRAFT_DOCKET", currentDocketId: editDocketId }] : [])],
-      }))
-        .select("_id sourceReceiptId").lean();
-      const receiptIds = heldInstruments.map(item => item.sourceReceiptId);
-      const instrumentsByReceipt = new Map(heldInstruments.map(item => [String(item.sourceReceiptId), item]));
-      const receipts = receiptIds.length ? await Receipt.find(tenantFilter(req, {
+      const escapedBank = houseBank.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const account = await mongoose.model("Mas_OtherAccount").findOne(tenantFilter(req, {
+        accountName: new RegExp(`^\\s*${escapedBank}\\s*$`, "i"),
+        accountGroup: /^\s*bank\s+accounts?\s*$/i,
+      })).select("accountName accountCode").lean();
+      const bankAliases = [houseBank, account?.accountCode].filter(Boolean);
+      const bankPatterns = bankAliases.map(value => new RegExp(`^\\s*${String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "i"));
+      const receipts = await Receipt.find(tenantFilter(req, {
         status: { $ne: "REVERSED" },
-        _id: { $in: receiptIds },
         chequeNo: { $exists: true, $nin: ["", null] },
+        bankCash: { $in: bankPatterns },
       }))
-        .select("_id rno billSeries partyId partyCode partyName bankCash receiptAmount chequeNo chequeDate drawerBankName drawerBank drawerBankBranch branch")
+        .select("_id rno billSeries partyId partyCode partyName bankCash receiptAmount chequeNo chequeDate drawerBankName drawerBank drawerBankBranch branch pdcDocketId")
         .sort({ chequeDate: 1, rno: 1, _id: 1 })
-        .lean() : [];
+        .lean();
+
+      const matchingReceipts = buildEligiblePdcChequeRows(receipts, { houseBank, bankAliases, fromDate, toDate, clearingType, clearingDate });
+      const instruments = matchingReceipts.length ? await ChequeInstrument.find(tenantFilter(req, {
+        sourceReceiptId: { $in: matchingReceipts.map(row => row.receiptId) },
+      })).select("_id sourceReceiptId status currentDocketId").lean() : [];
+      const instrumentsByReceipt = new Map(instruments.map(item => [String(item.sourceReceiptId), item]));
+      const receiptsById = new Map(receipts.map(item => [String(item._id), item]));
 
       // Receipt cheque dates from desktop imports can be stored as DD/MM/YYYY
       // or as an ISO timestamp.  A MongoDB string range would compare those
       // raw formats lexicographically and silently omit valid cheques.  The
       // shared eligibility helper normalizes both the receipt and requested
       // dates before applying the inclusive bank/date filters.
-      const data = buildEligiblePdcChequeRows(receipts, {
-        houseBank,
-        fromDate,
-        toDate,
-        clearingType,
-        clearingDate,
-      }).map(row => ({ ...row, chequeInstrumentId: String(instrumentsByReceipt.get(String(row.receiptId))._id) }));
+      const data = matchingReceipts.flatMap(row => {
+        const instrument = instrumentsByReceipt.get(row.receiptId);
+        const receipt = receiptsById.get(row.receiptId);
+        const available = instrument?.status === "HELD" && !instrument.currentDocketId && !receipt.pdcDocketId;
+        const inDraft = editDocketId && instrument?.status === "DRAFT_DOCKET" && String(instrument.currentDocketId) === editDocketId;
+        const unverified = (!instrument || instrument.status === "LEGACY_UNVERIFIED") && !receipt.pdcDocketId;
+        if (!available && !inDraft && !unverified) return [];
+        return [{ ...row, chequeInstrumentId: instrument ? String(instrument._id) : "", selectable: Boolean(available || inDraft), unverified: Boolean(unverified) }];
+      }).sort((a, b) => normalizePdcChequeDate(a.chequeDate).localeCompare(normalizePdcChequeDate(b.chequeDate)) || Number(a.receiptNo) - Number(b.receiptNo))
+        .map((row, index) => ({ ...row, srNo: index + 1 }));
 
       res.set("Cache-Control", "no-store");
       return res.json({ success: true, data, count: data.length });
