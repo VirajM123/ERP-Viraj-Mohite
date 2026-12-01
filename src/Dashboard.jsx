@@ -13465,6 +13465,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
         adjust: b.adjust || "N",
         pending: b.pending || "N",
+        transferToNextLoad: b.transferToNextLoad === true || b.pending === "Y",
         cancel: b.cancel || "N",
         status: b.status || "Pending",
       }));
@@ -14220,6 +14221,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
   const [showCreateLoadSalesmanBox, setShowCreateLoadSalesmanBox] = useState(false);
   const [createLoadItems, setCreateLoadItems] = useState([]);
   const createLoadBillsRequestRef = useRef(0);
+  const [createLoadBillsError, setCreateLoadBillsError] = useState("");
   const createLoadNumberRequestRef = useRef(0);
   const [showCreateLoadAreaBox, setShowCreateLoadAreaBox] =
     useState(false);
@@ -40232,6 +40234,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       options = {}
     ) => {
       const requestId = ++createLoadBillsRequestRef.current;
+      setCreateLoadBillsError("");
       const currentForm =
         formData || createLoadFormData;
 
@@ -40335,6 +40338,16 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
           toDate:
             currentForm.billToDate,
         });
+        const company = companies.find((entry) =>
+          String(entry.companyName || entry.name || entry.companyCode || entry.code || "").trim() === params.get("company"));
+        const companyCode = String(company?.companyCode || company?.code || "").trim();
+        if (companyCode) params.set("companyCode", companyCode);
+        const selectedCodes = new Set(selectedSalesmen);
+        for (const salesman of salesmen) {
+          const code = String(salesman.salesmanCode || salesman.code || "").trim();
+          const name = String(salesman.salesmanName || salesman.name || "").trim();
+          if (selectedCodes.has(code) && name) params.append("salesmanNames", name);
+        }
 
         /*
         * During edit, backend also returns bills currently
@@ -40344,7 +40357,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
           params.set("editLoadId", editLoadId);
         }
 
-        const response = await fetch(
+        const response = await secureFetch(
           `${API_URL}/create-load/sales-bills?${params.toString()}`
         );
 
@@ -40411,6 +40424,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         return loadedBills;
       } catch (error) {
         if (requestId !== createLoadBillsRequestRef.current) return [];
+        setCreateLoadBillsError(error.message || "Failed to load bills.");
         console.error(
           "Create Load bill loading error:",
           error
@@ -40465,6 +40479,8 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       createLoadItems,
       editingCreateLoadId,
       editingCreateLoadBills,
+      companies,
+      salesmen,
     ]
   );
   useEffect(() => {
@@ -40492,6 +40508,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       ).trim() !== "";
 
     if (!allFieldsSelected) {
+      setCreateLoadBillsError("");
       if (!editingCreateLoadId) setCreateLoadItems([]);
       return;
     }
@@ -40519,6 +40536,8 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
     createLoadFormData.billFromDate,
     createLoadFormData.billToDate,
     editingCreateLoadId,
+    companies,
+    salesmen,
   ]);
 
   useEffect(() => {
@@ -64927,7 +64946,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                         );
                                       }}
                                     >
-                                      Transfer to Next Load
+                                      Pending
                                     </button>
 
                                     <button
@@ -65027,7 +65046,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                         );
                                       }}
                                     >
-                                      {isCancelled ? (currentStatus === "Removed from Load" ? "Removed" : "Cancelled") : "Cancel Invoice"}
+                                      {isCancelled ? (currentStatus === "Removed from Load" ? "Removed" : "Cancelled") : "Cancel"}
                                     </button>
                                   </div>
                                 </td>
@@ -65046,8 +65065,6 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                     >
                                       <option value="Sign">Sign</option>
                                       <option value="Undelivered">Undelivered</option>
-                                      <option value="Pending Payment">Pending Payment</option>
-                                      <option value="Removed from Load">Remove from Load</option>
                                     </select>
                                   ) : (
                                     <span
@@ -68999,9 +69016,14 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                       colSpan={9}
                                       className="premium-load-no-data"
                                     >
-                                      {createLoadItems.length === 0
-                                        ? "Select company, salesman and date range to load bills"
-                                        : "No bills match the selected filters"}
+                                      {createLoadBillsError || (
+                                        createLoadFormData.company &&
+                                        createLoadFormData.selectedSalesman?.length &&
+                                        createLoadFormData.billFromDate &&
+                                        createLoadFormData.billToDate
+                                          ? "No bills match the selected filters"
+                                          : "Select company, salesman and date range to load bills"
+                                      )}
                                     </td>
                                   </tr>
                                 ) : (

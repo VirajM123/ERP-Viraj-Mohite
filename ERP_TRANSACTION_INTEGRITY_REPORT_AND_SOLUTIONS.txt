@@ -2,7 +2,7 @@ ERP TRANSACTION INTEGRITY AUDIT AND SOLUTION REPORT
 1 December 2026 | Total Solution ERP | React, Express, MongoDB
 
 STATUS
-Implementation and verification results appear in Sections 7–8. Sections 1–6
+Implementation and verification results appear in Sections 7–9. Sections 1–6
 record the pre-implementation baseline and the broader remediation plan.
 This report covers selected repository paths, an isolated backend regression run,
 and the findings recorded in ERP_TRANSACTION_INTEGRITY_AUDIT.md. The current
@@ -365,3 +365,57 @@ The allocation unit regression checks scoped writes and refusal of ambiguous
 historic amounts. This phase does not verify every ERP transaction family,
 physical stock and journal reversals, general receipt migration, the approved
 historical APPLY workflow or current DIST-1006/FIRM-2006 records.
+
+9. PHASE 2 CONTINUATION
+
+Direct receipt allocation and reversal
+  Receipt create and edit now save a scoped sales invoice identity. Release
+  and cheque bounce prefer that immutable identity and check unique historical
+  references with the recorded bill date when present. Ambiguous receipt
+  selections now fail instead of falling back to the first MongoDB match.
+  The duplicate-key response uses the original idempotency key. On the
+  replica set, two concurrent submissions of the same receipt returned HTTP
+  201 and 500 before the scope fix. After the fix both returned the same
+  receipt ID with one allocation and one original journal.
+  The receipt fixture moved a ₹20,000 invoice to ₹15,000 outstanding after a
+  ₹5,000 receipt and ₹12,000 after editing it to ₹8,000. The net customer
+  journal credit was ₹8,000. Cancelling after a synthetic invoice number
+  change restored ₹20,000 outstanding and zero net receipt journal credit.
+  Changed source: backend/transaction.js, backend/receiptInvoiceReference.js,
+  backend/chequeBounceAllocation.js and the receipt schemas in backend/server.js.
+
+Payment and opening-balance reversal
+  Payment cancellation previously skipped missing purchases or clamped an
+  insufficient allocation to zero. It now requires a sufficient balance on the
+  saved purchase ID within the authenticated firm. The replica-set fixture
+  rejected reversing ₹5,000 against a stored ₹4,000 allocation and preserved
+  the original journal. The valid reversal released exactly ₹5,000.
+  Opening-balance release now checks distributor and firm in the write filter.
+  The scoped regression proves another firm cannot change the opening balance.
+  Changed source: backend/transaction.js and backend/openingBalances.js.
+
+Sales movement identity
+  Sales create/edit recorded raw request items in the stock movement ledger
+  even when inventory writes had resolved a different batch and MRP. Free
+  units supplied through freeQty were also missing from the ledger. The
+  corrected record uses the resolved stock rows and the sales quantity rules.
+  The regression changed batch ., MRP 0 and 3 units to batch B, MRP 45 and
+  5 units. The corrected ledger row was verified on the replica set.
+  Changed source: backend/server.js and backend/p0Features.js.
+
+Receipt balance retrieval
+  A receipt lookup by display number alone missed recorded allocations after
+  a number change. A synthetic stale invoice balance caused ₹20,000 to be
+  reported as pending instead of ₹12,000. The endpoint now retrieves stored
+  receipt links by invoice ID and uses the dated legacy reference only when it
+  has no invoice ID. It rejects duplicate invoice display references and
+  excludes unmatched and opening allocations from the sales total.
+  Changed source: backend/server.js.
+
+The detailed status, affected flows and resumption point are maintained in
+ERP_PHASE2_COMPLETION_TRACKER.md. The final backend run passed 354 tests.
+Both expanded disposable MongoDB replica-set checks and the frontend build
+passed. Receipt and payment mutations were verified through the HTTP API
+and persisted records. Browser mutation checks and comparative performance
+benchmarks remain open. Production records were not accessed or modified.
+No push or deployment was performed.

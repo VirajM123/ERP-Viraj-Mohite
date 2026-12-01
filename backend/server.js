@@ -17129,7 +17129,9 @@ app.get(
         distributorId,
         firmId,
         company = "",
+        companyCode = "",
         salesmen = "",
+        salesmanNames = [],
         fromDate = "",
         toDate = "",
         editLoadId = "",
@@ -17166,6 +17168,9 @@ app.get(
 
       const companyValue =
         String(company).trim();
+      const companyCodes = [...new Set([companyValue, String(companyCode).trim()].filter(Boolean))];
+      const salesmanNameList = [...new Set([salesmanList, salesmanNames].flat()
+        .map((name) => String(name || "").trim()).filter(Boolean))];
 
       let editingLoad = null;
 
@@ -17232,7 +17237,7 @@ app.get(
               },
               {
                 CompanyCode:
-                  companyValue,
+                  { $in: companyCodes },
               },
             ],
           },
@@ -17249,7 +17254,7 @@ app.get(
           $or: [
             {
               SalesmanName: {
-                $in: salesmanList,
+                $in: salesmanNameList,
               },
             },
             {
@@ -17273,8 +17278,14 @@ app.get(
       const activeLoads = billNumbers.length ? await LoadHeader.find({
         DistributorId: distributorId, FirmId: firmId, IsCancelled: { $ne: true },
         "Bills.BillNo": { $in: billNumbers },
-      }).select("Bills").lean() : [];
-      const bills = excludeBillsInOtherLoads(candidateBills, activeLoads, editingLoad?._id);
+      }).select("Bills Status LoadSeries LoadNo").lean() : [];
+      const settledLoadKeys = activeLoads.filter((load) => load.Status === "SETTLED")
+        .map((load) => ({ loadSeries: load.LoadSeries, loadNo: String(load.LoadNo) }));
+      const settlements = settledLoadKeys.length ? await SettleLoad.find({
+        distributorId, firmId, isActive: true, status: "SETTLED", $or: settledLoadKeys,
+        "bills.pending": "Y",
+      }).select("loadSeries loadNo bills.SalesBillId bills.pending bills.cancel bills.receiptAmount").lean() : [];
+      const bills = excludeBillsInOtherLoads(candidateBills, activeLoads, editingLoad?._id, settlements);
       const codes = [...new Set(bills.flatMap((bill) => (bill.items || []).map((item) => String(item.productCode || item.ProdCode || item.code || "").trim())).filter(Boolean))];
       const products = codes.length ? await Product.find({ distributorId, firmId, productCode: { $in: codes } }).select("productCode boxPack basicUnit weight").lean() : [];
       const weightedBills = bills.map((bill) => ({ ...bill, loadWeight: calculateLoadWeight([bill], products) }));
@@ -21859,10 +21870,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
       const pendingConditions =
         normalizedItems
           .filter(
-            (item) =>
-              item.transferToNextLoad === true &&
-              previousSnapshotByBill.get(`${item.billSeries}|${item.billNo}`)?.pending !== "Y" &&
-              previousSnapshotByBill.get(`${item.billSeries}|${item.billNo}`)?.transferToNextLoad !== true
+            (item) => item.transferToNextLoad === true
           )
           .filter((item) => item.SalesBillId)
           .map((item) => ({ _id: item.SalesBillId }));
@@ -23098,11 +23106,26 @@ app.get("/api/receipt/bill-balance", ensureConnection, authorizeReadFor(
     const { distributorId, firmId } = req.auth;
     const billSeries = String(req.query.billSeries || "").trim();
     const billNo = String(req.query.billNo || "").trim();
-    const sale = await SalesHeader.findOne({ distributorId, firmId, BillSeries: billSeries, BillNo: Number(billNo), isActive: { $ne: false }, IsBillCancelled: { $ne: true } }).lean();
+    const candidates = await SalesHeader.find({ distributorId, firmId, BillSeries: billSeries, BillNo: Number(billNo) })
+      .select("BillDate isActive IsBillCancelled BillStatus receiptAllocated NetAmount BillAmount").limit(2).lean();
+    if (candidates.length > 1) return res.status(409).json({ success: false, message: "Sales bill reference is ambiguous." });
+    const [sale] = candidates.filter((invoice) =>
+      invoice.isActive !== false && invoice.IsBillCancelled !== true && !/^cancelled$/i.test(invoice.BillStatus || ""));
     if (!sale) return res.status(404).json({ success: false, message: "Sales bill not found." });
-    const receipts = await Receipt.find({ distributorId, firmId, status: { $ne: "REVERSED" }, receiptBills: { $elemMatch: { trnSeries: billSeries, trnNo: billNo } } }).lean();
+    const salesInvoiceId = String(sale._id);
+    const receipts = await Receipt.find({
+      distributorId, firmId, status: { $ne: "REVERSED" },
+      receiptBills: { $elemMatch: { $or: [
+        { salesInvoiceId },
+        { salesInvoiceId: { $in: [null, ""] }, trnSeries: billSeries, trnNo: billNo },
+      ] } },
+    }).select("receiptBills").lean();
     const fromReceipts = receipts.reduce((sum, receipt) => sum + (receipt.receiptBills || []).reduce((total, bill) => {
-      if (bill.openingTransactionId || bill.trnSeries !== billSeries || String(bill.trnNo) !== billNo) return total;
+      if (bill.openingTransactionId || bill.legacyUnmatched) return total;
+      const matches = bill.salesInvoiceId
+        ? bill.salesInvoiceId === salesInvoiceId
+        : bill.trnSeries === billSeries && String(bill.trnNo) === billNo && (!bill.trnDate || !sale.BillDate || bill.trnDate === sale.BillDate);
+      if (!matches) return total;
       return total + (bill.legacyOverAllocation ? Number(bill.appliedAmount || 0) : Number(bill.nowAdjust || 0) + Number(bill.discAmt || 0));
     }, 0), 0);
     const paidAmount = Math.max(Number(sale.receiptAllocated || 0), fromReceipts);

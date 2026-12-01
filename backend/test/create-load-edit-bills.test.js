@@ -18,9 +18,15 @@ test('editing a load displays only its saved bills even when the lookup also ret
     useCallback: (fn) => fn, createLoadBillsRequestRef: { current: 0 }, createLoadFormData: form,
     createLoadItems: [], editingCreateLoadId: 'load1', editingCreateLoadBills: savedBills,
     getFirmSession: () => ({ distributorId: 'D', firmId: 'F' }), URLSearchParams, API_URL: '/api',
-    fetch: async () => ({ ok: true, json: async () => ({ success: true, bills: [
+    companies: [{ companyName: 'C', companyCode: 'C1' }],
+    salesmen: [{ salesmanCode: 'S1', salesmanName: 'Salesman One' }],
+    secureFetch: async (url) => {
+      state.params = new URL(url, 'http://localhost').searchParams;
+      return { ok: true, json: async () => ({ success: true, bills: [
       { BillSeries: 'S', BillNo: 1, loadWeight: 180 }, { BillSeries: 'S', BillNo: 2, loadWeight: 20 },
-    ] }) }),
+      ] }) };
+    },
+    setCreateLoadBillsError: (error) => { state.error = error; },
     setCreateLoadItems: (items) => { state.items = items; }, alert: (message) => { throw new Error(message); }, console,
   };
   await vm.runInNewContext(`${source.slice(mapStart, mapEnd)}\n${source.slice(fetchStart, fetchEnd)}\nloadCreateLoadBills(false);`, context);
@@ -28,6 +34,9 @@ test('editing a load displays only its saved bills even when the lookup also ret
   assert.equal(state.items[0].billNo, '1');
   assert.equal(state.items[0].loadWeight, 180);
   assert.equal(state.items[0].selected, true);
+  assert.equal(state.params.get('companyCode'), 'C1');
+  assert.deepEqual(state.params.getAll('salesmanNames'), ['Salesman One']);
+  assert.equal(state.error, '');
 });
 
 test('opening a summary-only list row fetches and displays all saved bills', async () => {
@@ -67,6 +76,7 @@ test('editing retains saved bills when lookup filters are incomplete', () => {
   const context = {
     useEffect: (fn) => { effect = fn; }, openFormFor: 'Create Load', editingCreateLoadId: 'load-1',
     createLoadFormData: { company: '', selectedSalesman: [], billFromDate: '', billToDate: '' },
+    companies: [], salesmen: [], setCreateLoadBillsError: () => {},
     setCreateLoadItems: () => { cleared = true; }, window: {},
   };
   vm.runInNewContext(source.slice(start, end), context);

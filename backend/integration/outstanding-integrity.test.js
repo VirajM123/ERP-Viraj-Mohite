@@ -190,7 +190,7 @@ test("real settlement endpoints release a selected load assignment without cance
   const original = { ...scope, IsLoaded: true, isActive: true, NetAmount: 100, BillSeries: "UE", BillDate: "2026-11-30", PartyCode: "P" };
   const inserted = await sales.insertMany([
     { ...original, BillNo: 95, LoadSeries: "L", LoadNo: 7, NetAmount: null, BillAmount: 100 },
-    { ...original, BillNo: 96, LoadSeries: "L", LoadNo: 7 },
+    { ...original, BillNo: 96, BillDate: "2026-10-01", CompanyCode: "PENDING-TEST", SalesmanName: "Legacy Salesman", LoadSeries: "L", LoadNo: 7 },
     { ...original, BillNo: 96, LoadSeries: "L", LoadNo: 8, BillDate: "2025-11-30" },
   ]);
   const [removedId, pendingId, otherId] = Object.values(inserted.insertedIds);
@@ -256,6 +256,25 @@ test("real settlement endpoints release a selected load assignment without cance
   const edited = await db.collection("T_SettleLoad").findOne({ _id: persisted._id });
   assert.equal(edited.narration, "Edited through the legacy route");
   assert.equal(edited.bills[0].SalesBillId, String(removedId));
+  const createLoadPath = `/create-load/sales-bills?distributorId=${scope.distributorId}&firmId=${scope.firmId}&company=Pending%20Company&companyCode=PENDING-TEST&salesmen=SM&salesmanNames=Legacy%20Salesman&fromDate=2026-09-10`;
+  // Historical settled load still lists the invoice, although the sales header is unassigned.
+  await sales.updateOne({ _id: pendingId }, { $set: { LoadSeries: "", LoadNo: null, IsLoaded: false } });
+  const historicalPending = await request(`${createLoadPath}&toDate=2026-10-01`, { token });
+  assert.deepEqual(historicalPending.bills.map((bill) => bill._id), [String(pendingId)]);
+  await sales.updateOne({ _id: pendingId }, { $set: { LoadSeries: "L", LoadNo: 7, IsLoaded: true } });
+  await request(`/settle-load/${saved.data._id}`, {
+    method: "PUT", token, body: {
+      items: [payload.items[0], { ...payload.items[1], billDate: "2026-10-01", transferToNextLoad: true }],
+    },
+  });
+  const eligible = await request(`${createLoadPath}&toDate=2026-10-01`, { token });
+  assert.deepEqual(eligible.bills.map((bill) => bill._id), [String(pendingId)]);
+  const outsideRange = await request(`${createLoadPath}&toDate=2026-09-30`, { token });
+  assert.deepEqual(outsideRange.bills, []);
+  const differentSalesman = await request(`${createLoadPath.replace("salesmen=SM&salesmanNames=Legacy%20Salesman", "salesmen=OTHER")}&toDate=2026-10-01`, { token });
+  assert.deepEqual(differentSalesman.bills, []);
+  const differentCompany = await request(`${createLoadPath.replace("company=Pending%20Company&companyCode=PENDING-TEST", "company=OTHER")}&toDate=2026-10-01`, { token });
+  assert.deepEqual(differentCompany.bills, []);
   assert.equal((await request("/p0/reports/party-outstanding", { token })).summary.debit, 300);
   const ageing = await request("/p0/reports/catalog/customer-ageing", { token });
   assert.equal(ageing.rows.reduce((sum, row) => sum + row.Outstanding, 0), 300);
@@ -306,7 +325,10 @@ test("real settlement endpoints release a selected load assignment without cance
     .reduce((sum, { credit, debit }) => sum + credit - debit, 0);
   assert.equal(await partyCredit(), 8000);
   assert.equal(await journals.countDocuments(journalFilter), 3);
-  await sales.updateOne({ _id: invoiceId }, { $set: { BillNo: 101 } });
+  await sales.updateOne({ _id: invoiceId }, { $set: { BillNo: 101, receiptAllocated: 0 } });
+  assert.deepEqual(await request("/receipt/bill-balance?billSeries=DIRECT&billNo=101", { token }),
+    { success: true, paidAmount: 8000, pendingAmount: 12000 });
+  await sales.updateOne({ _id: invoiceId }, { $set: { receiptAllocated: 8000 } });
   await request(`${receiptPath}/${receiptData._id}`, { method: "DELETE", body: scope, token });
   assert.equal((await sales.findOne({ _id: invoiceId })).receiptAllocated, 0);
   assert.equal(await directOutstanding(), 20000);
