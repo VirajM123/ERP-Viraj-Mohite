@@ -1,3 +1,5 @@
+import { receiptHasCheque } from "./chequeReceiptLifecycle.js";
+
 const clean = (value) => String(value ?? "").trim().toLowerCase();
 
 // Older dockets did not save a receipt ID. Their receipt number and cheque
@@ -42,7 +44,7 @@ export const buildEligiblePdcChequeRows = (receipts, criteria = {}) => {
       const receiptBank = clean(receipt?.bankCash);
       const drawerBank = clean(receipt?.drawerBankName || receipt?.drawerBank);
 
-      if (!chequeNo || !chequeDate || chequeDate < fromDate || chequeDate > toDate) return false;
+      if (!receiptHasCheque(receipt) || !chequeNo || !chequeDate || chequeDate < fromDate || chequeDate > toDate) return false;
       if (!receiptBank || receiptBank === "cash" || !bankAliases.has(receiptBank)) return false;
       if (clearingType === "same bank") return drawerBank === houseBank;
       if (clearingType === "local bank") return drawerBank !== houseBank;

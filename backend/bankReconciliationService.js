@@ -40,7 +40,7 @@ export async function reconcileCheque(req, input, session) {
   const existing = await BankReconciliationMatch.find({ ...tenant, statementLineId: line._id, status: "ACTIVE" }).session(session).lean();
   const allocatedPaise = existing.reduce((sum, row) => sum + toPaise(row.amount), 0);
   const checked = validateMatch({ instrument, receipt, statement: line, allocatedPaise, amount: receipt.receiptAmount, clearanceDate: line.statementDate });
-  if (String(receipt.bankCash || "") !== String(instrument.houseBankAccountId)) fail("The receipt bank changed. Review the cheque.");
+  if (String(receipt.bankCash || "").trim() !== String(instrument.houseBankAccountId)) fail("The receipt bank changed. Review the cheque.");
   if (instrument.accountingMode === "PDC_CLEARING" && !instrument.clearingAccountCode) fail("The PDC clearing account is missing.");
   await validateFinancialOperation(req, { ...tenant, dates: [checked.clearanceDate] }, session);
   const matchId = new mongoose.Types.ObjectId();

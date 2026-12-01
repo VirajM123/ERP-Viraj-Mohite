@@ -358,15 +358,24 @@ export default function createP0FeaturesRouter(securityRouter) {
         regex: accountPattern,
       } } }
       : {};
-    const [sales, purchases, openings] = await Promise.all([
-      mongoose.models.T_Sal_Header.find(tenant(req, { isActive: { $ne: false }, IsBillCancelled: { $ne: true }, ...accountFilter('PartyCode', 'PartyName') }))
+    const [sales, purchases, openings, cancelledBills] = await Promise.all([
+      mongoose.models.T_Sal_Header.find(tenant(req, { isActive: { $ne: false }, IsBillCancelled: { $ne: true }, BillStatus: { $not: /^cancelled$/i }, ...accountFilter('PartyCode', 'PartyName') }))
         .select("PartyCode PartyName BillSeries BillNo BillDate NetAmount receiptAllocated").lean(),
       mongoose.models.T_Pur_Header.find(tenant(req, { isActive: { $ne: false }, ...accountFilter('supplierCode', 'supplierName') }))
         .select("supplierCode supplierName vouSer vouNo invoiceDate netAmt paymentAllocated").lean(),
       openingOutstanding(req),
+      mongoose.models.T_SettleLoad.aggregate([
+        { $match: tenant(req, { isActive: { $ne: false }, status: { $ne: 'CANCELLED' }, 'bills.cancel': 'Y' }) },
+        { $unwind: '$bills' },
+        { $match: { 'bills.cancel': 'Y' } },
+        { $project: { _id: 0, series: '$bills.billSeries', number: '$bills.billNo' } },
+      ]),
     ]);
+    const billKey = (series, billNo) => JSON.stringify([String(series ?? '').trim(), Number(billNo)]);
+    const cancelledBillKeys = new Set(cancelledBills.map(row => billKey(row.series, row.number)));
+    const outstandingSales = sales.filter(row => !cancelledBillKeys.has(billKey(row.BillSeries, row.BillNo)));
     let rows = [
-      ...sales.map(row => ({ accountCode: row.PartyCode, accountName: row.PartyName, source: 'Sales', type: 'SAL', series: row.BillSeries, number: row.BillNo, date: row.BillDate, originalAmount: number(row.NetAmount), broughtForward: '', allocated: number(row.receiptAllocated), debit: Math.max(0, number(row.NetAmount) - number(row.receiptAllocated)), credit: 0 })),
+      ...outstandingSales.map(row => ({ accountCode: row.PartyCode, accountName: row.PartyName, source: 'Sales', type: 'SAL', series: row.BillSeries, number: row.BillNo, date: row.BillDate, originalAmount: number(row.NetAmount), broughtForward: '', allocated: number(row.receiptAllocated), debit: Math.max(0, number(row.NetAmount) - number(row.receiptAllocated)), credit: 0 })),
       ...purchases.map(row => ({ accountCode: row.supplierCode, accountName: row.supplierName, source: 'Purchase', type: 'PUR', series: row.vouSer, number: row.vouNo, date: row.invoiceDate, originalAmount: number(row.netAmt), broughtForward: '', allocated: number(row.paymentAllocated), debit: 0, credit: Math.max(0, number(row.netAmt) - number(row.paymentAllocated)) })),
       ...openings.map(row => ({ accountCode: row.accountCode, accountName: row.accountName, source: 'Opening', type: row.transactionType, series: row.transactionSeries, number: row.transactionNo, date: row.date, originalAmount: row.originalAmount, broughtForward: row.balanceAmount, allocated: row.allocatedAmount, debit: row.balanceType === 'Dr' ? row.balanceAmount - row.allocatedAmount : 0, credit: row.balanceType === 'Cr' ? row.balanceAmount - row.allocatedAmount : 0 })),
     ].filter(row => row.debit > 0 || row.credit > 0);

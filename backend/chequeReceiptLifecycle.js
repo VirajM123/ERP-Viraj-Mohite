@@ -1,0 +1,92 @@
+import mongoose from "mongoose";
+import { ChequeInstrument, ChequeLifecycleEvent } from "./bankReconciliationModels.js";
+import { businessDateIST } from "./businessDate.js";
+
+const clean = value => String(value ?? "").trim();
+const modeKey = value => clean(value).toUpperCase().replace(/[\s_-]+/g, "_");
+const transferModes = /^(?:CASH(?:_IN_HAND)?|UPI|NEFT|RTGS|IMPS|NACH|ECS|ACH|(?:ONLINE|BANK|WIRE|ELECTRONIC|FUNDS?)_(?:PAYMENT|TRANSFER)|NET_?BANKING|CARD|ONLINE|OTHER)(?:_.*)?$/;
+const nonChequeBankKeys = /^(?:CASH(?:_IN_HAND)?|UPI|NEFT|RTGS|IMPS|NACH|ECS|ACH)$/;
+const chequeModes = /^(?:CHEQUE|CHECK|CHQ|PDC|POST_DATED_CHEQUE)$/;
+
+export const isNonChequePayment = receipt => {
+  const bank = modeKey(receipt?.bankCash);
+  const reference = clean(receipt?.chequeNo);
+  const mode = modeKey(receipt?.receiptMode || receipt?.paymentMode);
+  return nonChequeBankKeys.test(bank) || nonChequeBankKeys.test(modeKey(receipt?.bankCashGroup)) || transferModes.test(mode) ||
+    /^(?:UPI|NEFT|RTGS|IMPS|NACH|ECS|ACH)(?:$|[^a-z])/i.test(reference) || Boolean(receipt?.upiId) ||
+    Boolean(receipt?.transactionNo && !receipt?.drawerBankName && !chequeModes.test(mode));
+};
+
+export const receiptHasCheque = receipt => {
+  if (!clean(receipt?.chequeNo) || isNonChequePayment(receipt)) return false;
+  return chequeModes.test(modeKey(receipt.receiptMode || receipt.paymentMode)) ||
+    Boolean(clean(receipt.chequeDate || receipt.drawerBankName || receipt.drawerBank || receipt.micr));
+};
+
+export const chequeScope = ({ distributorId, firmId, userId }) => {
+  if (![distributorId, firmId, userId].every(value => clean(value))) {
+    throw Object.assign(new Error("Authenticated cheque tenant and user are required."), { statusCode: 403 });
+  }
+  return { distributorId, firmId };
+};
+
+export const receiptChequeLabel = receipt => `Receipt ${receipt.receiptSeries || "RC"}-${receipt.rno}, cheque ${receipt.chequeNo}`;
+
+export const findChequeBankAccount = async (auth, bankKey, session) => {
+  const scope = chequeScope(auth);
+  const bank = clean(bankKey);
+  const pattern = new RegExp(`^\\s*${bank.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "i");
+  const accounts = bank ? await mongoose.connection.collection("Mas_OtherAccount").find({
+    ...scope,
+    accountGroup: /^\s*bank\s+accounts?\s*$/i,
+    isActive: { $ne: false },
+    $or: [{ accountCode: bank }, { accountName: pattern }],
+  }, { session, projection: { accountName: 1, accountCode: 1 } }).limit(2).toArray() : [];
+  return accounts.length === 1 ? accounts[0] : null;
+};
+
+export const resolveChequeHouseBank = async (auth, receipt, session) => {
+  const bank = clean(receipt.bankCash);
+  if (!await findChequeBankAccount(auth, bank, session)) {
+    throw Object.assign(new Error(`${receiptChequeLabel(receipt)}: map the receipt to one active house bank in this firm.`), { statusCode: 422 });
+  }
+  // Reconciliation and the existing receipt journal both use the recorded bank key.
+  return bank;
+};
+
+export const appendChequeEvent = (req, values, session) => ChequeLifecycleEvent.create([{
+  ...values,
+  ...chequeScope(req.auth),
+  userId: req.auth.userId,
+}], { session });
+
+export const createHeldChequeInstrument = async (req, receipt, session, {
+  status = "HELD", eventType = "RECEIVED", reason = "",
+} = {}) => {
+  if (!receiptHasCheque(receipt)) {
+    if (clean(receipt.chequeNo) && !isNonChequePayment(receipt)) {
+      console.warn(JSON.stringify({
+        event: "CHEQUE_PAYMENT_MODE_REVIEW_REQUIRED", ...chequeScope(req.auth),
+        sourceReceiptId: String(receipt._id), receiptSource: receipt.receiptSource,
+      }));
+    }
+    return null;
+  }
+  const scope = chequeScope(req.auth);
+  if (!session?.inTransaction() || receipt.distributorId !== scope.distributorId || receipt.firmId !== scope.firmId) {
+    throw new Error("Cheque instrument creation requires the receipt tenant transaction.");
+  }
+  const filter = { ...scope, sourceReceiptId: receipt._id };
+  const existing = await ChequeInstrument.findOne(filter).session(session);
+  if (existing) return existing;
+  const bank = await resolveChequeHouseBank(req.auth, receipt, session);
+  const [instrument] = await ChequeInstrument.create([{
+    ...filter, houseBankAccountId: bank, status, accountingMode: "LEGACY_BANK_POSTED",
+  }], { session });
+  await appendChequeEvent(req, {
+    chequeInstrumentId: instrument._id, eventType, toStatus: status,
+    effectiveDate: eventType === "RECEIVED" ? String(receipt.receiptDate || businessDateIST()) : businessDateIST(),
+    reason,
+  }, session);
+  return instrument;
+};

@@ -7,6 +7,7 @@ import "./VoucherForms.css";
 import { useERP } from "./context/ERPContext";
 import { API_URL } from "./api/config";
 import { businessDateIST } from "./utils/businessDate";
+import { renderPdcDocketPrint } from "./utils/pdcDocketPrint";
 import {
   Plus,
   FileSpreadsheet,
@@ -61,6 +62,7 @@ const Transaction = ({
   const paymentPermission = usePermission("TRANSACTIONS", "PAYMENT");
   const journalPermission = usePermission("TRANSACTIONS", "JOURNAL_VOUCHER");
   const chequeBouncePermission = usePermission("TRANSACTIONS", "CHEQUE_BOUNCE");
+  const chequeVerificationPermission = usePermission("TRANSACTIONS", "BANK_RECONCILIATION");
   const pdcDocketPermission = usePermission("TRANSACTIONS", "PDC_DOCKET");           // NEW
 const contraPermission = usePermission("TRANSACTIONS", "CONTRA");                 // NEW
 const collectionVoucherPermission = usePermission("TRANSACTIONS", "COLLECTION_VOUCHER"); // NEW
@@ -392,6 +394,15 @@ if (menu === "PDC Docket") {
   const pdcChequeLoadTimerRef = useRef(null);
   const pdcChequeLoadControllerRef = useRef(null);
   const pdcChequeLoadRequestRef = useRef(0);
+  const pdcSaveInFlight = useRef(false);
+  const pdcActionInFlight = useRef(false);
+  const [pdcSaving, setPdcSaving] = useState(false);
+  const [pdcActionPending, setPdcActionPending] = useState(false);
+  const [pdcPrintPreview, setPdcPrintPreview] = useState(null);
+  const [pdcPrintReady, setPdcPrintReady] = useState(false);
+  const pdcPrintDialog = useRef(null);
+  const pdcPrintFrame = useRef(null);
+  const pdcPrintRequest = useRef(null);
   const pdcDocketClearingDateRef = useRef("");
   useEffect(() => {
     if (activeTransaction !== "PDC Docket" || transactionFormMode?.["PDC Docket"] !== true) return undefined;
@@ -5556,6 +5567,7 @@ const saveChequeBounce =
   const savePDCDocket =
     async () => {
       try {
+        if (pdcSaveInFlight.current) return;
         const docketNumber =
   requireVoucherNumber(
     pdcDocketFormData.docVNo,
@@ -5675,6 +5687,9 @@ const method = editPDCDocketId
   ? "PUT"
   : "POST";
 
+pdcSaveInFlight.current = true;
+setPdcSaving(true);
+
 const response = await secureFetch(url, {
   method,
 
@@ -5739,6 +5754,9 @@ const response = await secureFetch(url, {
           error.message ||
           "PDC Docket Save Failed"
         );
+      } finally {
+        pdcSaveInFlight.current = false;
+        setPdcSaving(false);
       }
     };
   const loadPDCDockets = async (shouldApply = () => true) => {
@@ -10353,6 +10371,51 @@ setTransactionFormMode((prev) => ({
     );
   };
 
+  const runPdcAction = async (path, body, onSuccess) => {
+    if (pdcActionInFlight.current) return;
+    pdcActionInFlight.current = true;
+    setPdcActionPending(true);
+    try {
+      const response = await secureFetch(`${API_URL}/transaction/pdc-docket/${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.message || "Unable to update the cheque lifecycle.");
+      await onSuccess();
+    } catch (error) {
+      alert(error.message);
+    } finally {
+      pdcActionInFlight.current = false;
+      setPdcActionPending(false);
+    }
+  };
+
+  const verifyPdcCheques = (rows) => {
+    const references = rows.map(row => `receipt ${row.receiptNo}, cheque ${row.chequeNo}`).join("\n");
+    const reason = window.prompt(`Confirm that each physical cheque below is in hand and has never been deposited, cleared or returned. Enter the verification reason (at least 8 characters).\n\n${references}`);
+    if (!reason?.trim()) return;
+    return runPdcAction("legacy-cheques/verify", {
+      receiptIds: rows.map(row => row.receiptId), confirmedHeld: true, reason,
+    }, async () => {
+      alert(`${rows.length} cheque(s) verified.`);
+      await loadPDCDocketGrid();
+    });
+  };
+
+  const presentPdcDocket = (docket) => {
+    const presentedDate = window.prompt("Enter the date this docket was presented to the bank (YYYY-MM-DD).", docket.depositDate || "");
+    if (!presentedDate) return;
+    return runPdcAction(`${docket._id}/present`, { presentedDate }, async () => {
+      alert("Docket marked as presented.");
+      await loadPDCDocketList({
+        page: pdcDocketListCurrentPage, limit: pdcDocketListRowsPerPage,
+        search: pdcDocketListSearchDebounced, filters: pdcDocketAppliedFilters,
+      });
+    });
+  };
+
   const handlePDCDocketChequeSelect = (
     rowIndex
   ) => {
@@ -10361,7 +10424,7 @@ setTransactionFormMode((prev) => ({
         const updatedRows =
           previousRows.map(
             (row, index) =>
-              index === rowIndex
+              index === rowIndex && row.selectable !== false
                 ? {
                   ...row,
                   selected:
@@ -10383,11 +10446,8 @@ setTransactionFormMode((prev) => ({
     setPDCDocketItems(
       (previousRows) => {
         const allCurrentlySelected =
-          previousRows.length > 0 &&
-          previousRows.every(
-            (row) =>
-              row.selected === true
-          );
+          previousRows.some(row => row.selectable !== false) &&
+          previousRows.every(row => row.selectable === false || row.selected === true);
 
         const updatedRows =
           previousRows.map(
@@ -10395,7 +10455,7 @@ setTransactionFormMode((prev) => ({
               ...row,
 
               selected:
-                !allCurrentlySelected
+                row.selectable !== false && !allCurrentlySelected
             })
           );
 
@@ -14777,151 +14837,26 @@ setTransactionFormMode((prev) => ({
     </div>
   );
 
-  // PDC Docket Print
-  const printPDCDocket = (docket) => {
-    const h = docket.header || docket || {};
-    const rows = docket.cheques || docket.details || [];
-    const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (character) => ({
-      "&": "&amp;",
-      "<": "&lt;",
-      ">": "&gt;",
-      "\"": "&quot;",
-      "'": "&#39;",
-    })[character]);
+  const printPDCDocket = async (docket) => {
+    const id = docket._id || docket.id || docket.header?._id;
+    if (!id) return alert("This PDC docket has no saved reference.");
+    const request = new AbortController();
+    pdcPrintRequest.current?.abort();
+    pdcPrintRequest.current = request;
+    setPdcPrintPreview(null);
+    setPdcPrintReady(false);
+    if (!pdcPrintDialog.current.open) pdcPrintDialog.current.showModal();
 
-    const houseBankName =
-      h.bankName || h.houseBankName || h.houseBank || "-";
-
-    const houseBankAccountNo =
-      h.houseBankAccountNo || h.bankAccountNo || h.accountNumber || h.bankCode || "-";
-
-    const houseBankIFSC =
-      h.houseBankIFSC || h.ifscCode || h.ifsc || "-";
-
-    const houseBankBranch =
-      h.houseBankBranch || h.branchName || h.branch || "-";
-
-    const printWindow = window.open("", "_blank", "width=900,height=650");
-
-    printWindow.document.write(`
-      <html>
-        <head>
-          <title>PDC Docket Print</title>
-          <style>
-            body {
-              font-family: "Courier New", monospace;
-              font-size: 13px;
-              padding: 20px;
-              color: #000;
-            }
-
-            .print-title {
-              text-align: center;
-              font-weight: bold;
-              margin-bottom: 10px;
-            }
-
-            .top-section {
-              display: flex;
-              justify-content: space-between;
-              margin-bottom: 10px;
-            }
-
-            .info-line {
-              margin: 2px 0;
-            }
-
-            table {
-              width: 100%;
-              border-collapse: collapse;
-              margin-top: 10px;
-            }
-
-            th, td {
-              border: 1px solid #555;
-              padding: 4px 6px;
-              font-size: 12px;
-              text-align: left;
-            }
-
-            th {
-              font-weight: bold;
-            }
-
-            .amount {
-              text-align: right;
-            }
-
-            .total-row td {
-              font-weight: bold;
-            }
-
-            @media print {
-              button {
-                display: none;
-              }
-            }
-          </style>
-        </head>
-        <body>
-          <div class="print-title">101 - RATNAHIRA ENTERPRISES</div>
-
-          <div class="top-section">
-            <div>
-              <div class="info-line">DOCKET NO : ${escapeHtml(h.pdcNo || h.docVNo || "-")}</div>
-              <div class="info-line">TOTAL CHEQUES : ${escapeHtml(h.totalCheques || 0)}</div>
-              <div class="info-line">DOCKET VALUE : ${parseFloat(h.totalAmount || 0).toFixed(2)}</div>
-              <div class="info-line">BANK NAME : ${escapeHtml(houseBankName)}</div>
-              <div class="info-line">BANK A/C NO : ${escapeHtml(houseBankAccountNo)}</div>
-              <div class="info-line">IFSC CODE : ${escapeHtml(houseBankIFSC)}</div>
-              <div class="info-line">BRANCH : ${escapeHtml(houseBankBranch)}</div>
-            </div>
-
-            <div>
-              <div class="info-line">Page No. :</div>
-              <div class="info-line">Date : ${escapeHtml(h.depositDate || "-")}</div>
-            </div>
-          </div>
-
-          <table>
-            <thead>
-              <tr>
-                <th>Cheque No</th>
-                <th>ChqDate</th>
-                <th>Bank Name</th>
-                <th>TotAmt</th>
-                <th>Party Name</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${rows.length === 0
-        ? `<tr><td colspan="5" style="text-align:center;">No Cheque Details</td></tr>`
-        : rows.map(row => `
-                      <tr>
-                        <td>${escapeHtml(row.chequeNo || row.chqNo || "-")}</td>
-                        <td>${escapeHtml(row.chequeDate || row.chqDate || "-")}</td>
-                        <td>${escapeHtml(row.bankName || "-")}</td>
-                        <td class="amount">${parseFloat(row.amount || row.chequeAmount || 0).toFixed(2)}</td>
-                        <td>${escapeHtml(row.partyName || "-")}</td>
-                      </tr>
-                    `).join("")
-      }
-
-              <tr class="total-row">
-                <td colspan="3" style="text-align:center;">Total</td>
-                <td class="amount">${parseFloat(h.totalAmount || 0).toFixed(2)}</td>
-                <td></td>
-              </tr>
-            </tbody>
-          </table>
-
-          <br />
-          <button onclick="window.print()">Print</button>
-        </body>
-      </html>
-    `);
-
-    printWindow.document.close();
+    try {
+      const response = await secureFetch(`${API_URL}/transaction/pdc-docket/${encodeURIComponent(id)}/print`, {
+        signal: request.signal,
+      });
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.message || "Unable to load PDC print details.");
+      if (!request.signal.aborted) setPdcPrintPreview({ html: renderPdcDocketPrint(result) });
+    } catch (error) {
+      if (!request.signal.aborted) setPdcPrintPreview({ error: error.message || "Unable to print the PDC docket." });
+    }
   };
   /* =========================================================
    PDC DOCKET FILTERING AND PAGINATION
@@ -15599,6 +15534,9 @@ setTransactionFormMode((prev) => ({
                               >
                                 <Printer size={16} />
                               </button>
+{pdcDocketPermission.edit && header.documentStatus === "DRAFT" && (
+  <button type="button" disabled={pdcActionPending} onClick={() => presentPdcDocket(docket)}>Present</button>
+)}
 {pdcDocketPermission.delete && (
                               <button
                                 type="button"
@@ -15782,8 +15720,9 @@ setTransactionFormMode((prev) => ({
               type="button"
               className="pdc-save-header-btn"
               onClick={savePDCDocket}
+              disabled={pdcSaving}
             >
-              <Save size={18} /> {editPDCDocketId ? "Update PDC" : "Save PDC"}
+              <Save size={18} /> {pdcSaving ? "Saving…" : editPDCDocketId ? "Update PDC" : "Save PDC"}
             </button>
 
             <button
@@ -16046,6 +15985,9 @@ setTransactionFormMode((prev) => ({
               <div className="pdc-compact-heading-title"><span aria-hidden="true" /> <h3>Cheque Details</h3></div>
               <div className="pdc-grid-count">
                 <span>Loaded: <strong>{pdcDocketItems.length}</strong></span>
+                {pdcDocketItems.some(item => item.unverified) && (
+                  <span>Pending verification: <strong>{pdcDocketItems.filter(item => item.unverified).length}</strong></span>
+                )}
                 <span>Selected: <strong>{pdcDocketFormData.totalCheques || 0}</strong></span>
                 <span>Selected Amount: <strong>₹{Number(pdcDocketFormData.totalAmount || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong></span>
               </div>
@@ -16063,6 +16005,14 @@ setTransactionFormMode((prev) => ({
                 <Plus size={19} />
                 {pdcDocketChequesStatus === "loading" ? "Loading…" : "Load Cheques"}
               </button>
+              {!isFormReadOnly && chequeVerificationPermission.edit &&
+                pdcDocketItems.filter(item => item.unverified).length > 1 &&
+                pdcDocketItems.filter(item => item.unverified).length <= 50 && (
+                <button type="button" className="pdc-load-btn" disabled={pdcActionPending}
+                  onClick={() => verifyPdcCheques(pdcDocketItems.filter(item => item.unverified))}>
+                  Verify pending cheques
+                </button>
+              )}
             </div>
           </div>
 
@@ -16079,11 +16029,8 @@ setTransactionFormMode((prev) => ({
                     <input
                       type="checkbox"
                       checked={
-                        pdcDocketItems.length > 0 &&
-                        pdcDocketItems.every(
-                          (item) =>
-                            item.selected === true
-                        )
+                        pdcDocketItems.some(item => item.selectable !== false) &&
+                        pdcDocketItems.every(item => item.selectable === false || item.selected === true)
                       }
                       onChange={
                         handlePDCDocketSelectAll
@@ -16161,15 +16108,18 @@ setTransactionFormMode((prev) => ({
                         >
                           <input
                             type="checkbox"
-                            checked={
-                              item.selected === true
-                            }
+                            disabled={item.selectable === false}
+                            checked={item.selected === true}
                             onChange={() =>
                               handlePDCDocketChequeSelect(
                                 index
                               )
                             }
                           />
+                          {item.unverified && <span>Pending verification</span>}
+                          {item.unverified && !isFormReadOnly && chequeVerificationPermission.edit && (
+                            <button type="button" disabled={pdcActionPending} onClick={() => verifyPdcCheques([item])}>Verify</button>
+                          )}
                         </td>
 
                         <td>{index + 1}</td>
@@ -18770,6 +18720,7 @@ setTransactionFormMode((prev) => ({
     );
   };
   return (
+    <>
     <div
       className={`transaction-page ${isFormReadOnly ? "is-form-read-only" : ""} ${activeTransaction === "PDC Docket" && transactionFormMode?.["PDC Docket"] ? "pdc-docket-form-page" : ""}`}
       onClickCapture={(event) => {
@@ -18829,6 +18780,45 @@ setTransactionFormMode((prev) => ({
           : renderCollectionVoucherList())}
       {activeTransaction === "Bank Reconciliation / Unreconciliation" && <BankReconciliation />}
     </div>
+      <dialog
+        ref={pdcPrintDialog}
+        className="pdc-print-preview"
+        aria-labelledby="pdc-print-preview-title"
+        onClose={() => {
+          pdcPrintRequest.current?.abort();
+          setPdcPrintPreview(null);
+          setPdcPrintReady(false);
+        }}
+      >
+        <div className="pdc-print-preview-layout">
+          <header className="pdc-print-preview-toolbar">
+            <div>
+              <h2 id="pdc-print-preview-title">PDC Docket Print Preview</h2>
+              <p>A4 portrait</p>
+            </div>
+            <div className="pdc-print-preview-actions">
+              <button type="button" disabled={!pdcPrintReady} onClick={() => pdcPrintFrame.current?.contentWindow?.print()}>
+                <Printer size={15} /> Print
+              </button>
+              <button type="button" onClick={() => pdcPrintDialog.current.close()}>Close</button>
+            </div>
+          </header>
+          {pdcPrintPreview?.html ? (
+            <iframe
+              ref={pdcPrintFrame}
+              className="pdc-print-preview-frame"
+              title="PDC docket pages"
+              srcDoc={pdcPrintPreview.html}
+              onLoad={() => setPdcPrintReady(true)}
+            />
+          ) : pdcPrintPreview?.error ? (
+            <p className="pdc-print-preview-status" role="alert">{pdcPrintPreview.error}</p>
+          ) : (
+            <p className="pdc-print-preview-status" role="status">Loading PDC print details…</p>
+          )}
+        </div>
+      </dialog>
+    </>
   );
 };
 export default Transaction;

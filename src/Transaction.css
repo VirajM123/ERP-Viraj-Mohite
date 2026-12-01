@@ -13115,3 +13115,81 @@ background:#f3f4f6;
   .transaction-page .erp-transaction-list-page { width: calc(100% - 12px); margin: 6px; padding: 8px; }
   .transaction-page .erp-transaction-list-page > [class*="summary-grid"] { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
 }
+
+.pdc-print-preview {
+  width: min(940px, calc(100vw - 32px));
+  height: min(860px, calc(100dvh - 32px));
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #e2e8f0;
+  color: #172033;
+  box-shadow: 0 20px 56px #11182744;
+}
+
+.pdc-print-preview::backdrop {
+  background: #172033a6;
+}
+
+.pdc-print-preview-layout {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.pdc-print-preview-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding: 12px 16px;
+  border-bottom: 1px solid #cbd5e1;
+  background: #fff;
+}
+
+.pdc-print-preview-toolbar h2,
+.pdc-print-preview-toolbar p {
+  margin: 0;
+}
+
+.pdc-print-preview-toolbar h2 { font-size: 16px; }
+.pdc-print-preview-toolbar p { color: #475569; font-size: 12px; }
+
+.pdc-print-preview-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.pdc-print-preview-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  background: white;
+  color: #172033;
+  font: inherit;
+  cursor: pointer;
+}
+
+.pdc-print-preview-actions button:first-child {
+  border-color: #1d4ed8;
+  background: #1d4ed8;
+  color: #fff;
+}
+
+.pdc-print-preview-actions button:disabled { opacity: .55; cursor: default; }
+
+.pdc-print-preview-frame {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+}
+
+.pdc-print-preview-status { margin: 24px; }

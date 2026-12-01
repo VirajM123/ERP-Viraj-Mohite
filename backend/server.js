@@ -6,6 +6,7 @@ import createOpeningBalancesRouter, { saveAccountWithOpenings } from "./openingB
 import mongoose from "mongoose";
 import cors from "cors";
 import dotenv from "dotenv";
+import { createHeldChequeInstrument } from "./chequeReceiptLifecycle.js";
 import createTransactionRouter from "./transaction.js"; 
 import generalSetupRoutes from "./generalSetup.js";
 import companyWiseSeriesRoutes from "./companyWiseSeries.js";
@@ -8743,7 +8744,7 @@ await applySalesStockMovement({
    APPLY EDITED BILL STOCK
 ========================================================= */
 
-await applySalesStockMovement({
+const editedStockItems = await applySalesStockMovement({
   items,
 
   distributorId,
@@ -8762,7 +8763,7 @@ await applySalesStockMovement({
 });
 
 
-    const normalizedItems = items.map((item, index) => {
+    const normalizedItems = editedStockItems.map((item, index) => {
       const finalQty = Number(item.qty ?? item.quantity ?? item.Qty ?? 0);
       const finalFree = Number(item.free ?? item.Free ?? 0);
 
@@ -12443,6 +12444,7 @@ const applySalesStockMovement = async ({
       ? items
       : [];
 
+  const stockItems = [];
   for (const item of safeItems) {
     const prodCode = String(
       item.productCode ||
@@ -12487,6 +12489,7 @@ const applySalesStockMovement = async ({
       salesQty + freeQty;
 
     if (skipZeroQuantityItems && totalQty === 0) {
+      if (direction < 0) stockItems.push(item);
       continue;
     }
 
@@ -12540,36 +12543,37 @@ const applySalesStockMovement = async ({
       );
     }
 
-    const { existingStock, effectiveBatchNo, effectiveMrp } =
-      await resolveStockRowContext({
-        distributorId,
-        firmId,
-        gdCode,
-        prodCode,
-        batchNo,
-        mrp,
-        session,
-      });
-
+    const savedStockKey = direction > 0 ? item.salesStockKey : null;
     const stockFilter = {
-      distributorId:
-        String(distributorId).trim(),
-
-      firmId:
-        String(firmId).trim(),
-
-      GDCode:
-        String(gdCode).trim(),
-
-      ProdCode:
-        prodCode,
-
-      Batch:
-        effectiveBatchNo,
-
-      MRP:
-        effectiveMrp,
+      distributorId: String(distributorId).trim(),
+      firmId: String(firmId).trim(),
+      GDCode: String(gdCode).trim(),
+      ProdCode: prodCode,
+      Batch: savedStockKey?.batchNo ?? batchNo,
+      MRP: savedStockKey?.mrp ?? (Number.isFinite(mrp) ? mrp : 0),
     };
+
+    let existingStock;
+    if (direction > 0) {
+      existingStock = await Stock.findOne(stockFilter).session(session).lean();
+      if (!savedStockKey && !(mrp > 0) && !existingStock) {
+        const { MRP, ...batchFilter } = stockFilter;
+        const batchRows = await Stock.find(batchFilter).limit(2).session(session).lean();
+        if (batchRows.length > 1) {
+          throw Object.assign(new Error(`Original stock MRP is ambiguous for product ${prodCode}, batch ${batchNo}.`), { statusCode: 409 });
+        }
+        [existingStock] = batchRows;
+        stockFilter.MRP = existingStock?.MRP ?? MRP;
+      }
+    } else {
+      const { effectiveBatchNo, effectiveMrp } = await resolveStockRowContext({
+        distributorId, firmId, gdCode, prodCode, batchNo, mrp, session,
+      });
+      stockFilter.Batch = effectiveBatchNo;
+      stockFilter.MRP = effectiveMrp;
+    }
+
+    const withStockKey = (batchNo, mrp) => ({ ...item, salesStockKey: { batchNo, mrp } });
 
     /*
      * Restoring old Sales stock always increases quantity.
@@ -12594,13 +12598,8 @@ const applySalesStockMovement = async ({
             ProdCode:
               prodCode,
 
-            Batch:
-              batchNo,
-
-            MRP:
-              Number.isFinite(mrp)
-                ? mrp
-                : 0,
+            Batch: stockFilter.Batch,
+            MRP: stockFilter.MRP,
           },
 
           $set: {
@@ -12668,6 +12667,7 @@ const applySalesStockMovement = async ({
         }
       );
 
+      stockItems.push(withStockKey(stockFilter.Batch, stockFilter.MRP));
       continue;
     }
 
@@ -12687,7 +12687,7 @@ const applySalesStockMovement = async ({
         ? Boolean(await Stock.exists(stockFilter).session(session))
         : true;
 
-      await Stock.findOneAndUpdate(
+      const updatedStock = await Stock.findOneAndUpdate(
         stockFilter,
         {
          $setOnInsert: {
@@ -12756,6 +12756,7 @@ const applySalesStockMovement = async ({
         }
       );
 
+      stockItems.push(withStockKey(updatedStock.Batch, updatedStock.MRP));
       continue;
     }
 
@@ -12829,7 +12830,9 @@ const applySalesStockMovement = async ({
         `Enable "Negative Stock" in General Setup to allow billing.`
       );
     }
+    stockItems.push(withStockKey(stockFilter.Batch, stockFilter.MRP));
   }
+  return stockItems;
 };
 
 app.post(
@@ -13029,7 +13032,7 @@ app.post(
          and the entire MongoDB transaction is cancelled.
       ===================================================== */
 
-      await applySalesStockMovement({
+      const savedStockItems = await applySalesStockMovement({
         items,
 
         distributorId,
@@ -13237,7 +13240,7 @@ app.post(
 
               creditControl,
 
-               items,
+              items: savedStockItems,
 
               isActive:
                 true,
@@ -21418,15 +21421,12 @@ app.post(
             ),
 
             receiptMode:
-              item.receiptMode || "",
+              item.receiptMode || item.paymentMode || "",
 
             bankCode:
               item.bankCode || "",
 
-            bankCash:
-              item.bankCash ||
-              item.bankName ||
-              "",
+            bankCash: String(item.bankCash || item.bankName || "").trim(),
 
             bankName:
               item.bankName ||
@@ -21627,11 +21627,14 @@ app.post(
 
         const savedReceipt = await Receipt.findOneAndUpdate(
           {
-            _id: new mongoose.Types.ObjectId(),
+            _id: new mongoose.Types.ObjectId(), distributorId, firmId,
           },
           {
             $set: {
               distributorId, firmId, status: "POSTED",
+              receiptMode: item.receiptMode,
+              upiId: item.upiId,
+              transactionNo: item.transactionNo,
               partyId: invoice.PartyCode || item.partyCode || "",
               firmName,
 
@@ -21745,6 +21748,8 @@ app.post(
             session,
           }
         );
+        await createHeldChequeInstrument(req, savedReceipt, session, req.body._desktopImport === true
+          ? { status: "LEGACY_UNVERIFIED", eventType: "IMPORTED" } : undefined);
         await postBalancedJournal({
           distributorId, firmId, sourceType: "RECEIPT", sourceId: String(savedReceipt._id),
           documentNo: String(receiptNumber), documentDate: item.receiptDate || settlementDate,
@@ -23205,19 +23210,23 @@ app.post("/api/receipt", ensureConnection, securityRouter.authorizeRequest("TRAN
       receiptDate, receiptSeries, rno, billSeries, billNo,
       billDate: salesBill.BillDate || "", partyName: salesBill.PartyName || "",
       salesman: req.body.salesman || salesBill.SalesmanName || "", narration: req.body.narration || "",
-      bankCode: req.body.bankCode || "", bankCash: req.body.bankCash || "",
+      bankCode: req.body.bankCode || "", bankCash: String(req.body.bankCash || req.body.bankCode || "").trim(),
       loadSeries: req.body.loadSeries || "", loadNo: req.body.loadNo || "", docketNo: req.body.docketNo || "",
       addUser: req.auth.userId, receiptSource: req.body.receiptSource || "DIRECT",
+      receiptMode: req.body.receiptMode || req.body.paymentMode || "",
+      drawerBankName: req.body.drawerBankName || req.body.drawerBank || "",
+      upiId: req.body.upiId || "", transactionNo: req.body.transactionNo || "",
       receiptAmount, chequeNo: req.body.chequeNo || "", chequeDate: req.body.chequeDate || "", micr: req.body.micr || "",
       receiptBills: [{ trnSeries: billSeries, trnNo: billNo, trnDate: salesBill.BillDate || "", amount: receiptAmount, adjustAmt: 0, balanceAmt: Number(salesBill.NetAmount || 0) - receiptAmount, nowAdjust: receiptAmount, remark: req.body.narration || "" }],
     }], { session });
+    await createHeldChequeInstrument(req, receipt, session);
     await writeAuditEvent(req, { entityType: "RECEIPT", entityId: String(receipt._id), action: "CREATE", after: { billSeries, billNo, receiptSeries, rno, receiptAmount } }, session);
     await commitTransactionReliably(session);
     res.status(201).json({ success: true, message: "Receipt saved successfully", receipt });
   } catch (error) {
     if (session.inTransaction()) await session.abortTransaction();
     if (error.code === 11000) return res.status(409).json({ success: false, message: "Receipt already exists" });
-    res.status(error.message?.includes("required") ? 400 : 500).json({ success: false, message: error.message || "Receipt save failed" });
+    res.status(error.statusCode || (error.message?.includes("required") ? 400 : 500)).json({ success: false, message: error.message || "Receipt save failed" });
   } finally {
     await session.endSession();
   }
@@ -23333,7 +23342,10 @@ const cancelSalesBill = async ({ req, session, bill, reason }) => {
   if (linkedCollection || linkedPdc) throw Object.assign(new Error("Collection/PDC exists for this bill; reverse it before cancellation"), { statusCode: 409 });
 
   const before = bill.toObject();
-  await applySalesStockMovement({ items: bill.items, distributorId, firmId, firmName: bill.firmName, gdCode: bill.GDCode, direction: 1, session });
+  const restoredItems = await applySalesStockMovement({
+    items: bill.items, distributorId, firmId, firmName: bill.firmName, gdCode: bill.GDCode,
+    direction: 1, skipZeroQuantityItems: true, session,
+  });
   bill.BillStatus = "CANCELLED";
   bill.IsBillCancelled = true;
   bill.isActive = false;
@@ -23349,7 +23361,12 @@ const cancelSalesBill = async ({ req, session, bill, reason }) => {
     await reverseSourceJournal({ distributorId, firmId, sourceType: "SALES", sourceId: String(bill._id), createdBy: req.auth.userId, documentDate: businessDateIST(), reason: cancelReason, requirePostedJournal: true }, session);
   }
   await recordStockMovements({
-    distributorId, firmId, godown: bill.GDCode, items: bill.items,
+    distributorId, firmId, godown: bill.GDCode,
+    items: restoredItems.map((item) => ({
+      ...item, batchNo: item.salesStockKey.batchNo, mrp: item.salesStockKey.mrp,
+      quantity: item.qty ?? item.quantity ?? item.Qty ?? 0,
+      free: item.free ?? item.Free ?? item.freeQty ?? 0,
+    })),
     movementDate: businessDateIST(), sourceType: "SALES_CANCEL", sourceId: bill._id,
     documentNo: `${bill.BillSeries || ""}${bill.BillNo}`, direction: 1, userId: req.auth.userId, session,
   });

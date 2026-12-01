@@ -47,6 +47,39 @@ test("billing customer details are tenant-scoped and include remaining sales and
   }
 });
 
+test("party outstanding excludes saved Settle Load cancellations from rows and totals", async (t) => {
+  const auth = { distributorId: 'D1', firmId: 'F1' };
+  const bill = { PartyCode: 'U9014', PartyName: 'Sarowar Super Market', BillNo: 146, NetAmount: 900 };
+  const models = {
+    T_Sal_Header: { find: () => ({ select: () => ({ lean: async () => [
+      { ...bill, BillSeries: 'UE' },
+      { ...bill, BillSeries: 'OTHER', receiptAllocated: 250 },
+    ] }) }) },
+    T_Pur_Header: { find: () => ({ select: () => ({ lean: async () => [] }) }) },
+    T_SettleLoad: { aggregate: async (pipeline) => {
+      assert.deepEqual(pipeline[0].$match, {
+        ...auth, isActive: { $ne: false }, status: { $ne: 'CANCELLED' }, 'bills.cancel': 'Y',
+      });
+      assert.deepEqual(pipeline[2].$match, { 'bills.cancel': 'Y' });
+      return [{ series: 'UE', number: '146' }];
+    } },
+  };
+  for (const [name, model] of Object.entries(models)) {
+    const previous = Object.getOwnPropertyDescriptor(mongoose.models, name);
+    t.after(() => previous ? Object.defineProperty(mongoose.models, name, previous) : delete mongoose.models[name]);
+    mongoose.models[name] = model;
+  }
+  t.mock.method(OpeningTransaction, 'find', () => ({ session: () => ({ lean: async () => [] }) }));
+
+  const router = createP0FeaturesRouter({ authorizeRequest: () => (_req, _res, next) => next() });
+  const route = router.stack.find((layer) => layer.route?.path === '/reports/party-outstanding').route;
+  const res = { json(body) { this.body = body; } };
+  await route.stack.at(-1).handle({ auth, query: { account: 'U9014' } }, res);
+
+  assert.deepEqual(res.body.rows.map(row => [row.series, row.number, row.debit]), [['OTHER', 146, 650]]);
+  assert.deepEqual(res.body.summary, { debit: 650, credit: 0 });
+});
+
 test("overdue bills do not block customers without a configured credit-days limit", () => {
   assert.equal(isCreditDaysOverdue(0, true), false);
   assert.equal(isCreditDaysOverdue(undefined, true), false);
