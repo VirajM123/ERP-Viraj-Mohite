@@ -4589,7 +4589,8 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     };
 
     const uniqueInvoice = (copyNumber) => {
-      const productsPerPage = 5;
+      const hasPaymentQr = showBankDetails && bankQrCode;
+      const productsPerPage = hasPaymentQr ? 7 : 5;
       const itemPages = Array.from(
         { length: Math.max(1, Math.ceil(visibleItems.length / productsPerPage)) },
         (_, pageIndex) => visibleItems.slice(pageIndex * productsPerPage, (pageIndex + 1) * productsPerPage)
@@ -4622,7 +4623,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
               <div><b>GSTIN/UNIQUE ID : ${text(partyGstNo)}</b></div>
               <div>Phone: ${text(partyPhone || partyMobile)}</div>
             </div>
-            <div class="unique-party-qr">${showBankDetails && bankQrCode ? `<img class="payment-qr" src="${escapeInvoiceHtml(bankQrCode)}" alt="Payment QR code">` : ""}</div>
+            <div class="unique-party-qr">${hasPaymentQr ? `<img class="payment-qr" src="${escapeInvoiceHtml(bankQrCode)}" alt="Payment QR code">` : ""}</div>
             <div class="unique-party-card">
               <div>Details of Consignee (Shipped to)</div>
               <strong>${text(consigneeName)}</strong>
@@ -6112,7 +6113,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
               border: 0;
             }
             .invoice-report-unique_a5:has(.payment-qr) {
-              --unique-qr-size: 34mm;
+              --unique-qr-size: 29mm;
               font-size: 11px;
             }
             .unique-party:has(.payment-qr) {
@@ -6128,7 +6129,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
             }
             .unique-salesman { text-align: center; min-height: 3mm; }
             .unique-items { flex: 1 0 25mm; overflow: visible; border-top: .2mm solid #000; }
-            .invoice-report-unique_a5:has(.payment-qr) .unique-items { flex-basis: auto; }
+            .invoice-report-unique_a5:has(.payment-qr) .unique-items { flex: 0 0 auto; }
             .unique-items th, .unique-items td {
               height: auto;
               padding: .4mm .15mm;
@@ -6185,7 +6186,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
             }
             .invoice-report-unique_a5:has(.payment-qr) .unique-items :is(th, td) {
               font-size: 10.5px !important;
-              padding-block: .25mm;
+              padding-block: .1mm;
             }
 
             @media print {
