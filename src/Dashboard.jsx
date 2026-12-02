@@ -904,29 +904,16 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       }
 
       const details = result?.details || null;
-      const resolvedDetails = details;
       const savedQrCode = details?.qrCode || { fileName: "", mimeType: "", dataUrl: "" };
-      let printableQrCode = savedQrCode;
-      if (savedQrCode.dataUrl) {
-        try {
-          printableQrCode = {
-            ...savedQrCode,
-            mimeType: "image/png",
-            dataUrl: await cropPaymentQrCode(savedQrCode.dataUrl),
-          };
-        } catch (error) {
-          console.error("Saved QR image crop error:", error);
-        }
-      }
       setPrintAccountDetails({
         bankName: details?.bankName || "",
         accountName: details?.accountName || "",
         accountNumber: details?.accountNumber || "",
         ifscCode: details?.ifscCode || "",
         termsAndConditions: details?.termsAndConditions || DEFAULT_INVOICE_TERMS,
-        qrCode: printableQrCode,
+        qrCode: savedQrCode,
       });
-      return { ...(resolvedDetails || {}), qrCode: printableQrCode };
+      return { ...(details || {}), qrCode: savedQrCode };
     } catch (error) {
       console.error("Print account details load error:", error);
       return null;
@@ -1015,81 +1002,6 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     }
   };
 
-  const cropPaymentQrCode = async (dataUrl) => {
-    const image = await new Promise((resolve, reject) => {
-      const sourceImage = new Image();
-      sourceImage.onload = () => resolve(sourceImage);
-      sourceImage.onerror = reject;
-      sourceImage.src = dataUrl;
-    });
-
-    const imageWidth = image.naturalWidth || image.width;
-    const imageHeight = image.naturalHeight || image.height;
-    let cropX = 0;
-    let cropY = 0;
-    let cropSize = Math.min(imageWidth, imageHeight);
-    let qrWasDetected = false;
-
-    // Chromium can identify the exact QR bounds. Keep a white quiet zone around
-    // the code so payment apps can still scan the smaller printed version.
-    if ("BarcodeDetector" in window) {
-      try {
-        const detector = new window.BarcodeDetector({ formats: ["qr_code"] });
-        const detectedCodes = await detector.detect(image);
-        const bounds = detectedCodes[0]?.boundingBox;
-        if (bounds?.width && bounds?.height) {
-          const qrSize = Math.max(bounds.width, bounds.height);
-          const quietZone = qrSize * 0.1;
-          cropSize = Math.min(
-            Math.max(qrSize + quietZone * 2, 1),
-            imageWidth,
-            imageHeight
-          );
-          cropX = bounds.x + bounds.width / 2 - cropSize / 2;
-          cropY = bounds.y + bounds.height / 2 - cropSize / 2;
-          qrWasDetected = true;
-        }
-      } catch (error) {
-        console.debug("Automatic QR detection unavailable; using centered crop.", error);
-      }
-    }
-
-    // Payment QR screenshots are normally portrait images with the QR centered.
-    // A square image is already a cropped QR and must be left intact.
-    const aspectRatio = imageWidth / imageHeight;
-    if (!qrWasDetected && (aspectRatio < 0.9 || aspectRatio > 1.1)) {
-      cropSize = Math.min(imageWidth, imageHeight) * 0.76;
-      cropX = (imageWidth - cropSize) / 2;
-      cropY = (imageHeight - cropSize) / 2;
-    }
-
-    cropX = Math.max(0, Math.min(cropX, imageWidth - cropSize));
-    cropY = Math.max(0, Math.min(cropY, imageHeight - cropSize));
-
-    const outputSize = Math.min(640, Math.max(256, Math.round(cropSize)));
-    const canvas = document.createElement("canvas");
-    canvas.width = outputSize;
-    canvas.height = outputSize;
-    const context = canvas.getContext("2d");
-    if (!context) return dataUrl;
-
-    context.fillStyle = "#fff";
-    context.fillRect(0, 0, outputSize, outputSize);
-    context.imageSmoothingEnabled = false;
-    context.drawImage(
-      image,
-      cropX,
-      cropY,
-      cropSize,
-      cropSize,
-      0,
-      0,
-      outputSize,
-      outputSize
-    );
-    return canvas.toDataURL("image/png");
-  };
-
   const handlePrintQrCodeFile = (file) => {
     if (!file) return;
     if (!["image/png", "image/jpeg"].includes(file.type)) {
@@ -1101,17 +1013,10 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       return;
     }
     const reader = new FileReader();
-    reader.onload = async () => {
-      const originalDataUrl = String(reader.result || "");
-      let croppedDataUrl = originalDataUrl;
-      try {
-        croppedDataUrl = await cropPaymentQrCode(originalDataUrl);
-      } catch (error) {
-        console.error("QR image crop error:", error);
-      }
+    reader.onload = () => {
       setPrintAccountDetails((previous) => ({
         ...previous,
-        qrCode: { fileName: file.name, mimeType: "image/png", dataUrl: croppedDataUrl },
+        qrCode: { fileName: file.name, mimeType: file.type, dataUrl: String(reader.result || "") },
       }));
     };
     reader.readAsDataURL(file);
@@ -4598,7 +4503,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
           <div class="r2-totals"><div>Gross Amt <b>:</b><strong>${money(grossAmount)}</strong></div><div>Discount Amt <b>:</b><span>${money(totalSchemeCash + totalCnStarDis)}</span></div><div>Total Tax <b>:</b><span>${money(cgstAmount + sgstAmount + igstAmount)}</span></div><div>Credit Note Amt <b>:</b><span>${money(creditNoteAmount)}</span></div><div><strong>Net Amt</strong> <b>:</b><strong>${money(netAmount)}</strong></div><div>Program Payout <b>:</b><span>0.00</span></div><div>TCS Amt <b>:</b><span>${money(tcsAmount)}</span></div><div><strong>Receivable Amt</strong> <b>:</b><strong>${money(netAmount - creditNoteAmount)}</strong></div></div></section>
         <footer class="r2-footer">
           <div>Amt in Words : &nbsp;&nbsp; ${text(amountInWords, "Zero Only")}</div>
-          ${showBankDetails && (bankName || bankAccountName || bankAccountNo || bankIfsc || bankQrCode) ? `<div class="r2-bank"><b>Bank:</b> ${text(bankName)} &nbsp; <b>A/C:</b> ${text(bankAccountNo)} &nbsp; <b>IFSC:</b> ${text(bankIfsc)} ${bankQrCode ? `<img src="${escapeInvoiceHtml(bankQrCode)}" alt="Payment QR code" style="width:18mm;height:18mm;object-fit:contain;vertical-align:middle">` : ""}</div>` : ""}
+          ${showBankDetails && (bankName || bankAccountName || bankAccountNo || bankIfsc || bankQrCode) ? `<div class="r2-bank"><b>Bank:</b> ${text(bankName)} &nbsp; <b>A/C:</b> ${text(bankAccountNo)} &nbsp; <b>IFSC:</b> ${text(bankIfsc)} ${bankQrCode ? `<img class="payment-qr" src="${escapeInvoiceHtml(bankQrCode)}" alt="Payment QR code" style="width:18mm;height:18mm;vertical-align:middle">` : ""}</div>` : ""}
           <strong>For ${text(firmName)}</strong>
           ${showDeclaration && termsAndConditions
             ? `<div class="r2-terms"><b>Terms &amp; Conditions:</b> ${text(termsAndConditions).replace(/\r?\n/g, " &nbsp; | &nbsp; ")}</div>`
@@ -4657,7 +4562,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
           </table>
         </section>
         ${isFinalPage ? `<footer class="r3-footer">
-          <div class="r3-qr">${showBankDetails && bankQrCode ? `<img src="${escapeInvoiceHtml(bankQrCode)}" alt="Payment QR code">` : ""}</div>
+          <div class="r3-qr">${showBankDetails && bankQrCode ? `<img class="payment-qr" src="${escapeInvoiceHtml(bankQrCode)}" alt="Payment QR code">` : ""}</div>
           <div class="r3-notes">
             <div class="r3-adjustments">
               ${showScheme ? `<div><span>Scheme Amt</span><b>${money(schemeAmount)}</b></div>` : ""}
@@ -4717,7 +4622,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
               <div><b>GSTIN/UNIQUE ID : ${text(partyGstNo)}</b></div>
               <div>Phone: ${text(partyPhone || partyMobile)}</div>
             </div>
-            <div class="unique-party-qr">${showBankDetails && bankQrCode ? `<img src="${escapeInvoiceHtml(bankQrCode)}" alt="Payment QR code">` : ""}</div>
+            <div class="unique-party-qr">${showBankDetails && bankQrCode ? `<img class="payment-qr" src="${escapeInvoiceHtml(bankQrCode)}" alt="Payment QR code">` : ""}</div>
             <div class="unique-party-card">
               <div>Details of Consignee (Shipped to)</div>
               <strong>${text(consigneeName)}</strong>
@@ -5032,7 +4937,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
                   ${bankBranch ? `<div class="footer-detail-row"><span>Branch</span><b>:</b><span>${text(bankBranch)}</span></div>` : ""}
                   ${bankAccountType ? `<div class="footer-detail-row"><span>A/C Type</span><b>:</b><span>${text(bankAccountType)}</span></div>` : ""}
                 </div>
-                ${bankQrCode ? `<img class="bank-qr-code" src="${bankQrCode}" alt="Payment QR code" />` : ""}
+                ${bankQrCode ? `<img class="bank-qr-code payment-qr" src="${escapeInvoiceHtml(bankQrCode)}" alt="Payment QR code" />` : ""}
               </div>
             `
         : ""
@@ -5465,6 +5370,13 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
               padding-right: 0;
             }
             .bank-details-content { min-width: 0; }
+            .payment-qr {
+              object-fit: contain;
+              padding: 2mm;
+              background: #fff;
+              print-color-adjust: exact;
+              -webkit-print-color-adjust: exact;
+            }
             .bank-details .footer-detail-row {
               grid-template-columns: 14mm 2mm minmax(0, 1fr);
               padding-right: 1mm;
@@ -5483,12 +5395,8 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
               justify-self: end;
               width: 26mm;
               height: 26mm;
-              object-fit: contain;
               transform: translateY(-2mm);
               border: 0;
-              background: #fff;
-              print-color-adjust: exact;
-              -webkit-print-color-adjust: exact;
             }
             .invoice-a5 .bank-details {
               grid-template-columns: minmax(0, 1fr) 24mm;
@@ -5692,6 +5600,9 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
               gap: 2.5mm;
               min-width: 0;
               white-space: nowrap;
+            }
+            .invoice-report-1 .format-one-bank-details:has(.payment-qr) .bank-details-content {
+              flex-wrap: wrap;
             }
             .invoice-report-1 .format-one-bank-details .footer-section-heading {
               flex: 0 0 auto;
