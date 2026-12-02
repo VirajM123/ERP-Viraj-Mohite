@@ -6111,12 +6111,24 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
               padding: .3mm 0 0;
               border: 0;
             }
+            .invoice-report-unique_a5:has(.payment-qr) {
+              --unique-qr-size: 34mm;
+              font-size: 11px;
+            }
+            .unique-party:has(.payment-qr) {
+              grid-template-columns: minmax(0, 1fr) var(--unique-qr-size) minmax(0, 1fr);
+            }
             .unique-party-card { font-size: 13px; line-height: 1.15; }
             .unique-party-card > strong { font-size: 13px; margin: 0; }
             .unique-party-qr { display: flex; align-items: center; justify-content: center; }
-            .unique-party-qr img { width: 24mm; height: 24mm; object-fit: contain; }
+            .unique-party-qr img {
+              display: block;
+              width: var(--unique-qr-size);
+              height: var(--unique-qr-size);
+            }
             .unique-salesman { text-align: center; min-height: 3mm; }
             .unique-items { flex: 1 0 25mm; overflow: visible; border-top: .2mm solid #000; }
+            .invoice-report-unique_a5:has(.payment-qr) .unique-items { flex-basis: auto; }
             .unique-items th, .unique-items td {
               height: auto;
               padding: .4mm .15mm;
@@ -6166,6 +6178,15 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
             .unique-totals > div > :last-child { text-align: right; white-space: nowrap; }
             .unique-net-total { margin-top: .4mm; padding: 0; border: 0; font-size: 14px; }
             .unique-gst-note { grid-column: 1 / -1; grid-row: 4; margin-top: 1mm; text-align: center; font: 13px Arial, sans-serif !important; }
+
+            /* Make room for the larger QR without letting the item table overlap the totals. */
+            .invoice-report-unique_a5:has(.payment-qr) :is(.unique-party-card, .unique-party-card > strong, .unique-footer) {
+              font-size: 11px;
+            }
+            .invoice-report-unique_a5:has(.payment-qr) .unique-items :is(th, td) {
+              font-size: 10.5px !important;
+              padding-block: .25mm;
+            }
 
             @media print {
               html, body { width: 100%; margin: 0 !important; padding: 0 !important; background: #fff !important; }
