@@ -6261,7 +6261,14 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
               body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
               .invoice-preview-toolbar { display: none !important; }
               .preview-shell { width: 100%; margin: 0 !important; padding: 0 !important; background: #fff !important; }
-              .invoice-page { margin: 0 auto !important; box-shadow: none !important; }
+              .invoice-page:is(.invoice-a4, .invoice-a5) {
+                max-width: 100%;
+                margin: 0 auto !important;
+                box-shadow: none !important;
+                /* Keep the header and columns inset even if the driver overrides @page margins. */
+                padding-top: 7mm;
+                padding-inline: 6mm;
+              }
               /* Keep monetary and quantity values legible on the physical invoice. */
               .invoice-a4 .crystal-table td.number { font-size: 9.5px; font-weight: 600; }
               .invoice-a4 .invoice-quick-totals strong,

@@ -57,7 +57,7 @@ export function renderPdcDocketPrint({ docket, firm, bank = {} }) {
 
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>PDC Docket Print</title>
   <style>
-    @page { size: A4 portrait; margin: 7mm; }
+    @page { size: A4 portrait; margin: 10mm; }
     * { box-sizing: border-box; }
     body { margin: 0; font: 9pt Arial, Helvetica, sans-serif; color: #171c24; }
     header { margin-bottom: 2mm; }
@@ -66,7 +66,7 @@ export function renderPdcDocketPrint({ docket, firm, bank = {} }) {
     .page-heading { display: flex; align-items: baseline; justify-content: space-between; margin: 1.5mm 0; }
     .page-heading strong { font-size: 11pt; }
     .page-heading span { font-size: 8.5pt; }
-    .info { display: grid; grid-template-columns: 1fr 1fr; gap: .6mm 4mm; margin-bottom: 2mm; overflow-wrap: anywhere; }
+    .info { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .6mm 4mm; margin-bottom: 2mm; overflow-wrap: anywhere; }
     table { width: 100%; border-collapse: collapse; table-layout: fixed; }
     thead { display: table-header-group; }
     tr { break-inside: avoid; }
@@ -89,6 +89,9 @@ export function renderPdcDocketPrint({ docket, firm, bank = {} }) {
       .sheet + .sheet { margin-top: 16px; }
     }
     @media print {
+      /* Leave a physical inset even when print settings replace the page margins. */
+      .sheet { width: 100%; padding: 7mm 7mm 0; }
+      header { break-inside: avoid; break-after: avoid; }
       .sheet + .sheet { break-before: page; }
     }
   </style></head><body>${pages}</body></html>`;
