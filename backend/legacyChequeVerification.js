@@ -1,7 +1,7 @@
 import mongoose from "mongoose";
 import { Journal } from "./accounting.js";
 import { ChequeInstrument, ChequeLifecycleEvent } from "./bankReconciliationModels.js";
-import { appendChequeEvent, chequeScope, createHeldChequeInstrument, isNonChequePayment, receiptHasCheque, resolveChequeHouseBank } from "./chequeReceiptLifecycle.js";
+import { appendChequeEvent, chequeScope, createHeldChequeInstrument, findChequeBankAccount, isNonChequePayment, receiptHasCheque } from "./chequeReceiptLifecycle.js";
 import { businessDateIST } from "./businessDate.js";
 import { toPaise } from "./bankReconciliationRules.js";
 
@@ -41,29 +41,34 @@ export async function inspectLegacyCheque(receipt, auth, session) {
   if (await collection("T_ChequeBounce").findOne({
     ...scope, chequeNo: receipt.chequeNo, status: { $ne: "REVERSED" },
   }, options)) return { category: "POSSIBLE_BOUNCE", instrument };
-  if (await collection("T_Receipt").findOne({
-    ...scope, _id: { $ne: receipt._id }, chequeNo: receipt.chequeNo, bankCash: receipt.bankCash,
+  const bank = await findChequeBankAccount(auth, receipt.bankCash, session);
+  if (!bank) return { category: "BANK_MAPPING_REQUIRED", instrument };
+  const matchesBank = async key => {
+    const candidate = await findChequeBankAccount(auth, key, session);
+    return candidate && String(candidate._id) === String(bank._id);
+  };
+  const duplicates = await collection("T_Receipt").find({
+    ...scope, _id: { $ne: receipt._id }, chequeNo: receipt.chequeNo,
     status: { $nin: ["REVERSED", "CANCELLED", "VOIDED"] },
-  }, options)) return { category: "POSSIBLE_DUPLICATE", instrument };
-  let bank;
-  try {
-    bank = await resolveChequeHouseBank(auth, receipt, session);
-  } catch (error) {
-    if (error.statusCode !== 422) throw error;
-    return { category: "BANK_MAPPING_REQUIRED", instrument };
+  }, { session, projection: { bankCash: 1 } }).toArray();
+  for (const duplicate of duplicates) {
+    if (await matchesBank(duplicate.bankCash)) return { category: "POSSIBLE_DUPLICATE", instrument };
   }
-  if (instrument && (instrument.accountingMode !== "LEGACY_BANK_POSTED" || instrument.houseBankAccountId !== bank)) {
+  if (instrument && (instrument.accountingMode !== "LEGACY_BANK_POSTED" || !await matchesBank(instrument.houseBankAccountId))) {
     return { category: "INSTRUMENT_MAPPING_REVIEW", instrument };
   }
   const journals = await Journal.find({
     ...scope, sourceType: "RECEIPT", sourceId: String(receipt._id), status: "POSTED", reversalOf: null,
   }).limit(2).session(session || null).lean();
   const amount = toPaise(receipt.receiptAmount);
-  if (amount <= 0 || journals.length !== 1 || !journals[0].lines.some(line =>
-    line.accountCode === bank && toPaise(line.debit) === amount && !Number(line.credit))) {
-    return { category: "ACCOUNTING_REVIEW", instrument };
+  if (amount > 0 && journals.length === 1) {
+    for (const line of journals[0].lines) {
+      if (toPaise(line.debit) === amount && !Number(line.credit) && await matchesBank(line.accountCode)) {
+        return { category: instrument ? "LEGACY_UNVERIFIED" : "MISSING_INSTRUMENT", instrument, payment };
+      }
+    }
   }
-  return { category: instrument ? "LEGACY_UNVERIFIED" : "MISSING_INSTRUMENT", instrument, payment };
+  return { category: "ACCOUNTING_REVIEW", instrument };
 }
 
 export async function verifyLegacyCheque(req, receipt, reason, session) {

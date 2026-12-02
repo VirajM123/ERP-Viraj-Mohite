@@ -35,15 +35,19 @@ const query = value => ({
 
 function lifecycleFixture(t, { accounts = [{}], instrument = null, journal = true, history = null, event = false } = {}) {
   let current = instrument;
+  const bankId = new mongoose.Types.ObjectId();
   const events = [];
   const filters = [];
   t.mock.method(mongoose.connection, "collection", name => ({
     find(filter, options) {
       filters.push(filter);
       assert.equal(options.session, session);
+      if (name === "T_Receipt") {
+        return { toArray: async () => history === name ? [{ bankCash: receipt.bankCash }] : [] };
+      }
       assert.equal(name, "Mas_OtherAccount");
       assert.ok(filter.$or.some(alternative => alternative.accountName?.test(receipt.bankCash)));
-      return { limit() { return this; }, toArray() { return accounts; } };
+      return { limit() { return this; }, toArray() { return accounts.map(account => ({ _id: bankId, ...account })); } };
     },
     async findOne(filter) {
       filters.push(filter);
@@ -179,8 +183,12 @@ test("future-dated cheques cannot move from a draft to presented", async t => {
   const row = { receiptId: String(receipt._id), chequeInstrumentId: instrumentId, status: "DRAFT_DOCKET" };
   const write = t.mock.method(ChequeInstrument, "updateOne", () => assert.fail("Future cheque must not transition"));
   t.mock.method(mongoose, "startSession", async () => ({ withTransaction: async fn => fn(), endSession: async () => {} }));
+  const bankId = new mongoose.Types.ObjectId();
+  t.mock.method(mongoose.connection, "collection", () => ({
+    find: () => ({ limit() { return this; }, toArray: async () => [{ _id: bankId }] }),
+  }));
   t.mock.method(mongoose.models.T_PDCDocket, "findOne", () => query({
-    _id: id, documentStatus: "DRAFT", depositDate: "2026-01-01", cheques: [row],
+    _id: id, houseBank: receipt.bankCash, documentStatus: "DRAFT", depositDate: "2026-01-01", cheques: [row],
   }));
   t.mock.method(ChequeInstrument, "find", () => query([{ _id: instrumentId, sourceReceiptId: receipt._id, houseBankAccountId: receipt.bankCash }]));
   t.mock.method(mongoose.models.T_Receipt, "find", () => query([receipt]));

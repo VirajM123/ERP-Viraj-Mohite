@@ -42,7 +42,7 @@ import { nextDocumentNumber } from "./counters.js";
 import { businessDateIST } from "./businessDate.js";
 import { assertSalesDateAllowed } from "./generalSetupDatePolicy.js";
 import { validateFinancialEnvelope } from "./financialValidation.js";
-import createP0FeaturesRouter, { recordStockMovements, validateCustomerCredit } from "./p0Features.js";
+import createP0FeaturesRouter, { isDamageReturnMovement, recordStockMovements, validateCustomerCredit } from "./p0Features.js";
 import createServiceRouter from "./service.js";
 import createProductMappingRouter from "./productMapping.js";
 import { assertMasterNotUsed } from "./masterUsageGuard.js";
@@ -1283,7 +1283,7 @@ const Group = mongoose.model("Mas_Group", groupSchema);
 const Category = mongoose.model("Mas_Category", categorySchema);
 const Product = mongoose.model("Mas_Product", productSchema);
 
-const applyProductMasterTaxRates = async ({ items, distributorId, firmId, session }) => {
+const applyProductMasterTaxRates = async ({ items, distributorId, firmId, session, captureLoadWeightBasis = false }) => {
   const codes = items.map((item) => String(item.productCode || item.ProductCode || item.productId || item.code || String(item.product || "").split(" - ")[0] || "").trim());
   if (codes.some((code) => !code)) throw new Error("Every invoice item must contain a product code.");
   const products = await Product.find({ distributorId, firmId, productCode: { $in: [...new Set(codes)] }, isActive: true }).session(session).lean();
@@ -1291,6 +1291,9 @@ const applyProductMasterTaxRates = async ({ items, distributorId, firmId, sessio
   for (let index = 0; index < items.length; index += 1) {
     const product = productMap.get(codes[index]);
     if (!product) throw new Error(`Product ${codes[index]} was not found in this firm.`);
+    if (captureLoadWeightBasis) {
+      items[index].loadWeightBasis = { basicUnit: String(product.basicUnit || ""), weight: Number(product.weight || 0) };
+    }
     items[index].gst = Number(product.gst || 0);
     items[index].gstPercent = Number(product.gst || 0);
     items[index].GSTPercent = Number(product.gst || 0);
@@ -8661,7 +8664,7 @@ app.put(
       session,
     });
     assertSalesDateAllowed({ setup: generalSetup, existingDate: oldBill.BillDate, documentDate: BillDate, action: "edit" });
-    await applyProductMasterTaxRates({ items, distributorId, firmId, session });
+    await applyProductMasterTaxRates({ items, distributorId, firmId, session, captureLoadWeightBasis: true });
     await enforceTrustedSalesRates({ req, items, distributorId, firmId, gdCode: GDCode, generalSetup, session });
     const canonicalSales = validateFinancialEnvelope(req.body, items, { vatMode: generalSetup?.vatOn });
     items.splice(0, items.length, ...canonicalSales.items);
@@ -12961,7 +12964,7 @@ app.post(
           session,
       });
       assertSalesDateAllowed({ setup: generalSetup, documentDate: BillDate, action: "create" });
-      await applyProductMasterTaxRates({ items, distributorId, firmId, session });
+      await applyProductMasterTaxRates({ items, distributorId, firmId, session, captureLoadWeightBasis: true });
       // Historical desktop invoices must retain the rate at which they were
       // originally posted. Current-rate overrides apply only to new billing.
       if (req.body._desktopImport !== true) {
@@ -22990,60 +22993,12 @@ app.put(
   securityRouter.authorizeRequest("SALES", "SETTLE_LOAD", "edit"),
   saveLoadSettlement("edit"),
 );
-app.post("/api/receipt", ensureConnection, securityRouter.authorizeRequest("TRANSACTIONS", "RECEIPT", "add"), async (req, res) => {
-  const session = await mongoose.startSession();
-  try {
-    session.startTransaction();
-    const distributorId = req.auth.distributorId;
-    const firmId = req.auth.firmId;
-    const billSeries = String(req.body.billSeries || "").trim();
-    const billNo = String(req.body.billNo || "").trim();
-    if (!billSeries || !billNo) throw new Error("Bill Series and Bill No are required");
-
-    const exists = await Receipt.findOne({ distributorId, firmId, billSeries, billNo }).session(session);
-    if (exists) {
-      await session.abortTransaction();
-      return res.status(409).json({ success: false, message: "Receipt already saved for this bill. One bill cannot have multiple receipts." });
-    }
-    const salesBill = await SalesHeader.findOne({ distributorId, firmId, BillSeries: billSeries, BillNo: Number(billNo), isActive: true, IsBillCancelled: { $ne: true } }).session(session);
-    if (!salesBill) {
-      await session.abortTransaction();
-      return res.status(404).json({ success: false, message: "Active sales bill was not found" });
-    }
-    const receiptAmount = Number(req.body.receiptAmount);
-    if (!Number.isFinite(receiptAmount) || receiptAmount <= 0 || receiptAmount > Number(salesBill.NetAmount || 0) + 0.01) {
-      await session.abortTransaction();
-      return res.status(422).json({ success: false, message: "Receipt amount must be positive and cannot exceed the server bill balance" });
-    }
-    const receiptDate = req.body.receiptDate || businessDateIST();
-    const receiptSeries = req.body.receiptSeries || "RC";
-    const rno = await nextDocumentNumber({ distributorId, firmId, documentType: "RECEIPT", series: receiptSeries, documentDate: receiptDate, session });
-    const [receipt] = await Receipt.create([{
-      distributorId, firmId, firmName: req.auth.firmName,
-      receiptDate, receiptSeries, rno, billSeries, billNo,
-      billDate: salesBill.BillDate || "", partyName: salesBill.PartyName || "",
-      salesman: req.body.salesman || salesBill.SalesmanName || "", narration: req.body.narration || "",
-      bankCode: req.body.bankCode || "", bankCash: String(req.body.bankCash || req.body.bankCode || "").trim(),
-      loadSeries: req.body.loadSeries || "", loadNo: req.body.loadNo || "", docketNo: req.body.docketNo || "",
-      addUser: req.auth.userId, receiptSource: req.body.receiptSource || "DIRECT",
-      receiptMode: req.body.receiptMode || req.body.paymentMode || "",
-      drawerBankName: req.body.drawerBankName || req.body.drawerBank || "",
-      upiId: req.body.upiId || "", transactionNo: req.body.transactionNo || "",
-      receiptAmount, chequeNo: req.body.chequeNo || "", chequeDate: req.body.chequeDate || "", micr: req.body.micr || "",
-      receiptBills: [{ salesInvoiceId: String(salesBill._id), trnSeries: billSeries, trnNo: billNo, trnDate: salesBill.BillDate || "", amount: receiptAmount, adjustAmt: 0, balanceAmt: Number(salesBill.NetAmount || 0) - receiptAmount, nowAdjust: receiptAmount, remark: req.body.narration || "" }],
-    }], { session });
-    await createHeldChequeInstrument(req, receipt, session);
-    await writeAuditEvent(req, { entityType: "RECEIPT", entityId: String(receipt._id), action: "CREATE", after: { billSeries, billNo, receiptSeries, rno, receiptAmount } }, session);
-    await commitTransactionReliably(session);
-    res.status(201).json({ success: true, message: "Receipt saved successfully", receipt });
-  } catch (error) {
-    if (session.inTransaction()) await session.abortTransaction();
-    if (error.code === 11000) return res.status(409).json({ success: false, message: "Receipt already exists" });
-    res.status(error.statusCode || (error.message?.includes("required") ? 400 : 500)).json({ success: false, message: error.message || "Receipt save failed" });
-  } finally {
-    await session.endSession();
-  }
-});
+app.post(
+  "/api/receipt",
+  ensureConnection,
+  securityRouter.authorizeRequest("TRANSACTIONS", "RECEIPT", "add"),
+  transactionRoutes.postAlternateReceipt,
+);
 app.get("/api/receipt", ensureConnection, securityRouter.authorizeRequest("TRANSACTIONS", "RECEIPT", "view"), async (req, res) => {
   try {
     const { distributorId, firmId } = req.auth;
@@ -23161,10 +23116,24 @@ const cancelSalesBill = async ({ req, session, bill, reason, settlementLoad, set
   } else if (bill.IsLoaded || bill.LoadNo) {
     throw Object.assign(new Error("Loaded bill must be removed from load before cancellation"), { statusCode: 409 });
   }
-  const linkedReceipt = await Receipt.findOne({ distributorId, firmId, status: { $ne: "REVERSED" }, $or: [
-      { billSeries: bill.BillSeries, billNo: String(bill.BillNo) },
-      { receiptBills: { $elemMatch: { trnSeries: bill.BillSeries, trnNo: String(bill.BillNo) } } },
-    ] }).session(session);
+  const salesInvoiceId = String(bill._id);
+  const legacyReceiptReference = { trnSeries: bill.BillSeries, trnNo: String(bill.BillNo) };
+  const linkedReceipt = await Receipt.findOne({
+    distributorId, firmId, status: { $ne: "REVERSED" }, $or: [
+      { receiptBills: { $elemMatch: { salesInvoiceId } } },
+      { receiptBills: { $elemMatch: {
+        ...legacyReceiptReference,
+        salesInvoiceId: { $in: [null, ""] },
+        openingTransactionId: { $in: [null, ""] },
+        trnDate: { $in: [null, "", bill.BillDate] },
+      } } },
+      {
+        billSeries: bill.BillSeries, billNo: String(bill.BillNo),
+        "receiptBills.salesInvoiceId": { $in: [null, ""] },
+        billDate: { $in: [null, "", bill.BillDate] },
+      },
+    ],
+  }).session(session);
   const linkedSettlement = await SettleLoad.findOne({
     distributorId, firmId,
     ...(settlementId ? { _id: { $ne: settlementId } } : {}),
@@ -23296,6 +23265,7 @@ const creditNoteSchema = new mongoose.Schema(
 
     BillSeries: String,
     BillNo: Number,
+    salesInvoiceId: mongoose.Schema.Types.ObjectId,
 
     PartyCode: String,
     PartyName: String,
@@ -23634,6 +23604,8 @@ const debitNoteSchema =
         type: String,
         default: "",
       },
+
+      purchaseInvoiceId: mongoose.Schema.Types.ObjectId,
 
       BillNo: {
         type: Number,
@@ -25023,6 +24995,57 @@ app.get(
   }
 );
 
+const assertReturnQuantity = ({ originalItems, priorNotes, requestedItems, billType }) => {
+  const keyFor = (item) => [
+    String(item.productCode || item.ProductCode || item.productId || "").trim().toUpperCase(),
+    String(item.batchNo || item.Batch || item.selectedBatch?.Batch || ".").trim().toUpperCase(),
+  ].join("\u0000");
+  const quantity = (item) => Number(item.Qty ?? item.qty ?? item.quantity ?? 0)
+    + Number(item.Free ?? item.free ?? 0);
+  const remaining = new Map();
+  for (const item of originalItems) {
+    const key = keyFor(item);
+    remaining.set(key, (remaining.get(key) || 0) + quantity(item));
+  }
+  for (const note of priorNotes) for (const item of note.items || []) {
+    const key = keyFor(item);
+    remaining.set(key, (remaining.get(key) || 0) - quantity(item));
+  }
+  for (const item of requestedItems) {
+    const key = keyFor(item);
+    const balance = (remaining.get(key) || 0) - quantity(item);
+    if (balance < -0.0001) {
+      throw Object.assign(new Error(`Return quantity exceeds the remaining quantity on the original ${billType} bill for product ${item.ProductCode || item.productCode}.`), { statusCode: 409 });
+    }
+    remaining.set(key, balance);
+  }
+};
+
+const validatePurchaseReturn = async ({ distributorId, firmId, purchaseInvoiceId, billSeries, billNo, supplierCode, items, excludeNoteId, session }) => {
+  if (!purchaseInvoiceId && !(billNo > 0)) return null;
+  const matches = await PurchaseHeader.find({
+    distributorId, firmId, isActive: true,
+    ...(purchaseInvoiceId ? { _id: purchaseInvoiceId } : { vouSer: billSeries, vouNo: billNo }),
+  }).limit(2).session(session).lean();
+  if (matches.length > 1) {
+    throw Object.assign(new Error("Original purchase bill reference is ambiguous."), { statusCode: 409 });
+  }
+  const [purchase] = matches;
+  if (!purchase) throw Object.assign(new Error("Original purchase bill was not found in this firm."), { statusCode: 404 });
+  if (supplierCode && String(purchase.supplierCode || "") !== supplierCode) {
+    throw Object.assign(new Error("Debit-note supplier does not match the original purchase bill."), { statusCode: 400 });
+  }
+  const priorNotes = await DebitNote.find({
+    distributorId, firmId, isActive: true, $or: [
+      { purchaseInvoiceId: purchase._id },
+      { purchaseInvoiceId: null, BillSeries: purchase.vouSer, BillNo: purchase.vouNo },
+    ],
+    ...(excludeNoteId ? { _id: { $ne: excludeNoteId } } : {}),
+  }).session(session).lean();
+  assertReturnQuantity({ originalItems: purchase.items || [], priorNotes, requestedItems: items, billType: "purchase" });
+  return purchase._id;
+};
+
 app.post(
   "/api/debit-note",
   ensureConnection,
@@ -25116,39 +25139,10 @@ app.post(
       })));
       const referenceBillSeries = String(req.body.BillSeries || req.body.billSeries || "").trim();
       const referenceBillNo = Number(req.body.BillNo || req.body.billNo || 0);
-      if (referenceBillNo > 0) {
-        const originalPurchase = await PurchaseHeader.findOne({
-          distributorId, firmId, vouSer: referenceBillSeries, vouNo: referenceBillNo, isActive: true,
-        }).session(session).lean();
-        if (!originalPurchase) throw Object.assign(new Error("Original purchase bill was not found in this firm."), { statusCode: 404 });
-        if (supplierCode && String(originalPurchase.supplierCode || "") !== supplierCode) {
-          throw Object.assign(new Error("Debit-note supplier does not match the original purchase bill."), { statusCode: 400 });
-        }
-        const keyFor = (item) => [
-          String(item.productCode || item.ProductCode || item.productId || "").trim().toUpperCase(),
-          String(item.batchNo || item.Batch || item.selectedBatch?.Batch || ".").trim().toUpperCase(),
-        ].join("\u0000");
-        const originalQty = new Map();
-        for (const item of originalPurchase.items || []) {
-          const key = keyFor(item);
-          originalQty.set(key, Number(originalQty.get(key) || 0) + Number(item.qty ?? item.quantity ?? item.Qty ?? 0) + Number(item.free ?? item.Free ?? 0));
-        }
-        const priorNotes = await DebitNote.find({
-          distributorId, firmId, BillSeries: referenceBillSeries, BillNo: referenceBillNo, isActive: true,
-        }).session(session).lean();
-        const returnedQty = new Map();
-        for (const note of priorNotes) for (const item of note.items || []) {
-          const key = keyFor(item);
-          returnedQty.set(key, Number(returnedQty.get(key) || 0) + Number(item.Qty ?? item.qty ?? 0) + Number(item.Free ?? item.free ?? 0));
-        }
-        for (const item of items) {
-          const key = keyFor(item);
-          const requested = Number(item.Qty ?? item.qty ?? 0) + Number(item.Free ?? item.free ?? 0);
-          if (requested + Number(returnedQty.get(key) || 0) > Number(originalQty.get(key) || 0) + 0.0001) {
-            throw Object.assign(new Error(`Return quantity exceeds the remaining quantity on the original purchase bill for product ${item.ProductCode || item.productCode}.`), { statusCode: 409 });
-          }
-        }
-      }
+      const purchaseInvoiceId = await validatePurchaseReturn({
+        distributorId, firmId, supplierCode, items, session,
+        billSeries: referenceBillSeries, billNo: referenceBillNo,
+      });
       const lastDebitNote = await DebitNote.findOne({ distributorId, firmId, DebitNoteSeries: debitNoteSeries }).sort({ DebitNoteNo: -1 }).session(session).lean();
       debitNoteNo = req.body._desktopImport === true && debitNoteNo > 0
         ? debitNoteNo
@@ -25214,6 +25208,10 @@ app.post(
 
               debitNoteSeries,
               debitNoteNo,
+
+              purchaseInvoiceId,
+              BillSeries: referenceBillSeries,
+              BillNo: referenceBillNo,
 
               GDCode:
                 gdCode,
@@ -25437,6 +25435,15 @@ app.put(
         GSTAmount: Number(item.cgst || 0) + Number(item.sgst || 0) + Number(item.igst || 0),
       })));
 
+      const referenceBillSeries = String(req.body.BillSeries ?? req.body.billSeries ?? oldDebitNote.BillSeries ?? "").trim();
+      const referenceBillNo = Number(req.body.BillNo ?? req.body.billNo ?? oldDebitNote.BillNo ?? 0);
+      const purchaseInvoiceId = await validatePurchaseReturn({
+        purchaseInvoiceId: referenceBillSeries === oldDebitNote.BillSeries && referenceBillNo === oldDebitNote.BillNo
+          ? oldDebitNote.purchaseInvoiceId : null,
+        distributorId, firmId, supplierCode, items: newItems, session,
+        billSeries: referenceBillSeries, billNo: referenceBillNo, excludeNoteId: oldDebitNote._id,
+      });
+
       /*
       * Deduct new edited quantities.
       */
@@ -25523,6 +25530,10 @@ app.put(
 
               debitNoteSeries,
               debitNoteNo,
+
+              purchaseInvoiceId,
+              BillSeries: referenceBillSeries,
+              BillNo: referenceBillNo,
 
               GDCode:
                 newGdCode,
@@ -26254,10 +26265,17 @@ const findReferencedSalesBill =
   async ({
     distributorId,
     firmId,
+    salesInvoiceId,
     billSeries,
     billNo,
     session,
   }) => {
+    if (salesInvoiceId) {
+      const invoice = await SalesHeader.findOne({ _id: salesInvoiceId, distributorId, firmId, isActive: true }).session(session);
+      if (!invoice) throw Object.assign(new Error("The linked sales invoice is unavailable in this firm."), { statusCode: 409 });
+      return invoice;
+    }
+
     if (!billNo) {
       return null;
     }
@@ -26278,9 +26296,9 @@ const findReferencedSalesBill =
         String(billSeries).trim();
     }
 
-    return SalesHeader.findOne(
-      filter
-    ).session(session);
+    const matches = await SalesHeader.find(filter).limit(2).session(session);
+    if (matches.length > 1) throw Object.assign(new Error("Original sales bill reference is ambiguous."), { statusCode: 409 });
+    return matches[0] || null;
   };
 
 app.get("/api/credit-note/sales-bill", ensureConnection, async (req, res) => {
@@ -26658,7 +26676,7 @@ app.post(
       if (companyCode && !noteCompany) throw Object.assign(new Error("Invalid or inactive company."), { statusCode: 400 });
       await applyProductMasterTaxRates({ items: normalizedItems, distributorId, firmId, session });
       const noteSetup = await loadFirmGeneralSetup({ distributorId, firmId, session });
-      const calculatedCredit = validateFinancialEnvelope(req.body, normalizedItems, { vatMode: noteSetup?.vatOn });
+      const calculatedCredit = validateFinancialEnvelope(req.body, normalizedItems.map((item) => ({ ...item, rate: item.Rate })), { vatMode: noteSetup?.vatOn });
       normalizedItems.splice(0, normalizedItems.length, ...calculatedCredit.items.map((item) => ({
         ...item,
         GrossAmount: item.grossAmt,
@@ -26706,52 +26724,20 @@ app.post(
       * Normal Credit Note entry keeps the existing validation unchanged.
       */
       if (billNo > 0 && req.body._desktopImport !== true) {
-        const salesBillFilter = {
-          distributorId,
-          firmId,
-          BillNo: billNo,
-          isActive: true,
-        };
-
-        if (billSeries) {
-          salesBillFilter.BillSeries =
-            billSeries;
-        }
-
-        salesBill =
-          await SalesHeader.findOne(
-            salesBillFilter
-          ).session(session);
+        salesBill = await findReferencedSalesBill({ distributorId, firmId, billSeries, billNo, session });
 
         if (!salesBill) throw Object.assign(new Error("Original sales bill was not found in this firm."), { statusCode: 404 });
         if (partyCode && String(salesBill.PartyCode || "") !== partyCode) {
           throw Object.assign(new Error("Credit-note customer does not match the original sales bill."), { statusCode: 400 });
         }
 
-        const keyFor = (item) => [
-          String(item.productCode || item.ProductCode || item.productId || "").trim().toUpperCase(),
-          String(item.batchNo || item.Batch || item.selectedBatch?.Batch || ".").trim().toUpperCase(),
-        ].join("\u0000");
-        const originalQty = new Map();
-        for (const item of salesBill.items || []) {
-          const key = keyFor(item);
-          originalQty.set(key, Number(originalQty.get(key) || 0) + Number(item.qty ?? item.quantity ?? item.Qty ?? 0) + Number(item.free ?? item.Free ?? 0));
-        }
         const priorNotes = await CreditNote.find({
-          distributorId, firmId, BillSeries: salesBill.BillSeries, BillNo: salesBill.BillNo, isActive: true,
+          distributorId, firmId, isActive: true, $or: [
+            { salesInvoiceId: salesBill._id },
+            { salesInvoiceId: null, BillSeries: salesBill.BillSeries, BillNo: salesBill.BillNo },
+          ],
         }).session(session).lean();
-        const returnedQty = new Map();
-        for (const note of priorNotes) for (const item of note.items || []) {
-          const key = keyFor(item);
-          returnedQty.set(key, Number(returnedQty.get(key) || 0) + Number(item.qty ?? item.quantity ?? item.Qty ?? 0) + Number(item.free ?? item.Free ?? 0));
-        }
-        for (const item of normalizedItems) {
-          const key = keyFor(item);
-          const requested = Number(item.Qty ?? item.qty ?? 0) + Number(item.Free ?? item.free ?? 0);
-          if (requested + Number(returnedQty.get(key) || 0) > Number(originalQty.get(key) || 0) + 0.0001) {
-            throw Object.assign(new Error(`Return quantity exceeds the remaining quantity on the original sales bill for product ${item.ProductCode || item.productCode}.`), { statusCode: 409 });
-          }
-        }
+        assertReturnQuantity({ originalItems: salesBill.items || [], priorNotes, requestedItems: normalizedItems, billType: "sales" });
       }
 
       const creditAmount = calculatedCredit.NetAmount;
@@ -26811,6 +26797,8 @@ app.post(
 
               CreditNoteNo:
                 creditNoteNo,
+
+              salesInvoiceId: salesBill?._id,
 
               BillSeries:
                 billSeries,
@@ -27222,6 +27210,8 @@ app.put(
           distributorId,
           firmId,
 
+          salesInvoiceId: oldCreditNote.salesInvoiceId,
+
           billSeries:
             oldBillSeries,
 
@@ -27364,7 +27354,7 @@ app.put(
       if (companyCode && !noteCompany) throw Object.assign(new Error("Invalid or inactive company."), { statusCode: 400 });
       await applyProductMasterTaxRates({ items: newItems, distributorId, firmId, session });
       const noteSetup = await loadFirmGeneralSetup({ distributorId, firmId, session });
-      const calculatedCredit = validateFinancialEnvelope(req.body, newItems, { vatMode: noteSetup?.vatOn });
+      const calculatedCredit = validateFinancialEnvelope(req.body, newItems.map((item) => ({ ...item, rate: item.Rate })), { vatMode: noteSetup?.vatOn });
       newItems.splice(0, newItems.length, ...calculatedCredit.items.map((item) => ({
         ...item, GrossAmount: item.grossAmt, TaxableValue: item.taxable,
         CGST: item.cgst, SGST: item.sgst, IGST: item.igst,
@@ -27384,6 +27374,8 @@ app.put(
           distributorId,
           firmId,
 
+          salesInvoiceId: newBillSeries === oldBillSeries && newBillNo === oldBillNo ? oldCreditNote.salesInvoiceId : null,
+
           billSeries:
             newBillSeries,
 
@@ -27398,31 +27390,14 @@ app.put(
         throw Object.assign(new Error("Credit-note customer does not match the original sales bill."), { statusCode: 400 });
       }
       if (newSalesBill) {
-        const keyFor = (item) => [
-          String(item.productCode || item.ProductCode || item.productId || "").trim().toUpperCase(),
-          String(item.batchNo || item.Batch || item.selectedBatch?.Batch || ".").trim().toUpperCase(),
-        ].join("\u0000");
-        const originalQty = new Map();
-        for (const item of newSalesBill.items || []) {
-          const key = keyFor(item);
-          originalQty.set(key, Number(originalQty.get(key) || 0) + Number(item.qty ?? item.quantity ?? item.Qty ?? 0) + Number(item.free ?? item.Free ?? 0));
-        }
         const priorNotes = await CreditNote.find({
           _id: { $ne: oldCreditNote._id }, distributorId, firmId,
-          BillSeries: newSalesBill.BillSeries, BillNo: newSalesBill.BillNo, isActive: true,
+          isActive: true, $or: [
+            { salesInvoiceId: newSalesBill._id },
+            { salesInvoiceId: null, BillSeries: newSalesBill.BillSeries, BillNo: newSalesBill.BillNo },
+          ],
         }).session(session).lean();
-        const returnedQty = new Map();
-        for (const note of priorNotes) for (const item of note.items || []) {
-          const key = keyFor(item);
-          returnedQty.set(key, Number(returnedQty.get(key) || 0) + Number(item.Qty ?? item.qty ?? 0) + Number(item.Free ?? item.free ?? 0));
-        }
-        for (const item of newItems) {
-          const key = keyFor(item);
-          const requested = Number(item.Qty ?? item.qty ?? 0) + Number(item.Free ?? item.free ?? 0);
-          if (requested + Number(returnedQty.get(key) || 0) > Number(originalQty.get(key) || 0) + 0.0001) {
-            throw Object.assign(new Error(`Return quantity exceeds the remaining quantity on the original sales bill for product ${item.ProductCode || item.productCode}.`), { statusCode: 409 });
-          }
-        }
+        assertReturnQuantity({ originalItems: newSalesBill.items || [], priorNotes, requestedItems: newItems, billType: "sales" });
       }
 
       /*
@@ -27529,6 +27504,8 @@ app.put(
 
               creditNoteSeries,
               creditNoteNo,
+
+              salesInvoiceId: newSalesBill?._id ?? null,
 
               BillSeries:
                 newBillSeries,
@@ -30257,6 +30234,14 @@ app.delete(
     const purchaseSetup = await loadFirmGeneralSetup({ distributorId, firmId, session });
     assertSalesDateAllowed({ setup: purchaseSetup, existingDate: purchase.invoiceDate, action: "cancel" });
 
+    const linkedPayment = await mongoose.connection.collection("T_Payment").findOne({
+      distributorId, firmId, status: { $ne: "REVERSED" },
+      "allocations.purchaseId": purchase._id,
+    }, { session, projection: { _id: 1 } });
+    if (Number(purchase.paymentAllocated || 0) > 0 || linkedPayment) {
+      throw Object.assign(new Error("Reverse the linked payment before cancelling this purchase bill."), { statusCode: 409 });
+    }
+
     await assertPurchaseStockOutcome({
       distributorId, firmId, session,
       legs: [{ items: purchase.items || [], gdCode: purchase.gdCode, direction: -1 }],
@@ -30437,6 +30422,7 @@ app.delete(
           distributorId,
           firmId,
 
+          salesInvoiceId: creditNote.salesInvoiceId,
           billSeries,
           billNo,
 
@@ -34123,6 +34109,7 @@ const stockStatusRows = async (tenantFilter, { godownCode = "", asOnDate = "", c
     ]);
     const movementDelta = new Map();
     laterMovements.forEach((row) => {
+      if (isDamageReturnMovement(row.sourceType)) return;
       const key = [row.godown, row.productCode, row.batch || ".", stockReportNumber(row.mrp)].join("\u0000");
       movementDelta.set(key, (movementDelta.get(key) || 0) + stockReportNumber(row.quantityIn) - stockReportNumber(row.quantityOut));
     });
@@ -34241,16 +34228,35 @@ app.get("/api/reports/damage-stock", ensureConnection, securityRouter.authorizeR
     if (req.query.godownCode) filter.GDCode = String(req.query.godownCode);
     const fromDate = String(req.query.fromDate || "").trim();
     const toDate = String(req.query.toDate || "").trim();
-    const [stocks, masters, adjustments] = await Promise.all([
+    const noteFilter = {
+      ...tenantFilter, isActive: { $ne: false }, Status: { $ne: "CANCELLED" },
+      ...(filter.GDCode ? { GDCode: filter.GDCode } : {}),
+      "items.TRN": "DGR",
+      ...(fromDate || toDate ? { VDate: { ...(fromDate ? { $gte: fromDate } : {}), ...(toDate ? { $lte: toDate } : {}) } } : {}),
+    };
+    const [stocks, masters, adjustments, credits, debits] = await Promise.all([
       DamStock.find(filter).sort({ ProdCode: 1, Batch: 1 }).lean(),
       loadStockReportMasters(tenantFilter),
       StockAdjustment.find({ ...tenantFilter, Status: "COMPLETED", AdjustmentType: { $in: ["DAMAGE_IN", "DAMAGE_OUT"] }, ...(fromDate || toDate ? { VoucherDate: { ...(fromDate ? { $gte: fromDate } : {}), ...(toDate ? { $lte: toDate } : {}) } } : {}) }).sort({ VoucherDate: -1, createdAt: -1 }).lean(),
+      CreditNote.find(noteFilter).select("GDCode VDate CreditNoteSeries CreditNoteNo items").lean(),
+      DebitNote.find(noteFilter).select("GDCode VDate DebitNoteSeries DebitNoteNo items").lean(),
     ]);
     const latestAdjustment = new Map();
-    adjustments.forEach((row) => {
+    const remember = (row) => {
       const key = [row.GDCode, row.ProdCode, row.Batch || ".", stockReportNumber(row.MRP)].join("\u0000");
-      if (!latestAdjustment.has(key)) latestAdjustment.set(key, row);
-    });
+      if (!latestAdjustment.has(key) || row.VoucherDate > latestAdjustment.get(key).VoucherDate) latestAdjustment.set(key, row);
+    };
+    adjustments.forEach(remember);
+    for (const note of [...credits, ...debits]) {
+      for (const item of note.items || []) {
+        if (item.TRN !== "DGR") continue;
+        remember({
+          GDCode: note.GDCode, ProdCode: item.ProductCode, ProductName: item.ProductName,
+          Batch: item.Batch, MRP: item.MRP, FreeQty: item.Free, VoucherDate: note.VDate,
+          VoucherNo: `${note.CreditNoteSeries || note.DebitNoteSeries}-${note.CreditNoteNo || note.DebitNoteNo}`,
+        });
+      }
+    }
     let rows = stocks.filter((stock) => stockReportNumber(stock.Qty) !== 0).map((stock) => {
       const product = masters.productsByCode.get(String(stock.ProdCode || "")) || {};
       if (!stockReportMatchesCompany(product, req.query.companyCode, masters)) return null;

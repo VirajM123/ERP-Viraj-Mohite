@@ -215,12 +215,16 @@ test("real settlement endpoints release a selected load assignment without cance
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   assert.ok(ready, logs);
-  const request = async (path, { method = "GET", body, token } = {}) => {
+  const request = async (path, { method = "GET", body, token, expectedStatus } = {}) => {
     const response = await fetch(`${root}/api${path}`, {
       method, headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
     const result = await response.json();
+    if (expectedStatus) {
+      assert.equal(response.status, expectedStatus, JSON.stringify(result));
+      return result;
+    }
     assert.equal(response.ok, true, `${path} returned ${response.status}: ${JSON.stringify(result)}\n${logs}`);
     return result;
   };
@@ -334,6 +338,246 @@ test("real settlement endpoints release a selected load assignment without cance
   assert.equal(await directOutstanding(), 20000);
   assert.equal(await partyCredit(), 0);
   assert.equal(await journals.countDocuments(journalFilter), 4);
+
+  const { insertedId: alternateInvoiceId } = await sales.insertOne({
+    ...original, BillNo: 102, BillSeries: "ALT", NetAmount: 10000, IsLoaded: false,
+  });
+  const alternateBody = {
+    billSeries: "ALT", billNo: "102", receiptAmount: 3000, bankCode: "Cash",
+    receiptDate: receiptBody.receiptDate, idempotencyKey: "synthetic-alternate-receipt-001",
+    partyId: "OTHER", receiptSource: "SETTLE_LOAD",
+  };
+  await sales.insertOne({ ...original, firmId: "OTHER", BillSeries: "ALT", BillNo: 103 });
+  await request("/receipt", { method: "POST", token, expectedStatus: 404, body: { ...alternateBody, billNo: "103" } });
+  await request("/receipt", { method: "POST", token, expectedStatus: 409, body: { ...alternateBody, receiptAmount: 10001 } });
+  assert.equal(Number((await sales.findOne({ _id: alternateInvoiceId })).receiptAllocated || 0), 0);
+  const alternateResults = await Promise.all([1, 2].map(() =>
+    request("/receipt", { method: "POST", body: alternateBody, token })));
+  const alternateReceipt = alternateResults[0].receipt;
+  assert.equal(alternateResults[1].receipt._id, alternateReceipt._id);
+  assert.equal(alternateReceipt.partyId, "P");
+  assert.equal(alternateReceipt.receiptSource, "DIRECT");
+  assert.equal(alternateReceipt.receiptBills[0].salesInvoiceId, String(alternateInvoiceId));
+  assert.equal((await sales.findOne({ _id: alternateInvoiceId })).receiptAllocated, 3000);
+  assert.deepEqual(await request("/receipt/bill-balance?billSeries=ALT&billNo=102", { token }),
+    { success: true, paidAmount: 3000, pendingAmount: 7000 });
+  const alternateJournalFilter = { ...scope, sourceType: "RECEIPT", sourceId: alternateReceipt._id };
+  const alternateJournals = await journals.find(alternateJournalFilter).toArray();
+  assert.equal(alternateJournals.length, 1);
+  assert.equal(alternateJournals[0].lines.find(({ accountCode }) => accountCode === "P").credit, 3000);
+  await request(`${receiptPath}/${alternateReceipt._id}`, { method: "DELETE", token, body: scope });
+  assert.equal((await sales.findOne({ _id: alternateInvoiceId })).receiptAllocated, 0);
+  assert.equal(await journals.countDocuments(alternateJournalFilter), 2);
+
+  await db.collection("Mas_Company").insertOne({ ...scope, companyCode: "STOCK", companyName: "Stock test" });
+  await db.collection("Mas_Godown").insertMany([
+    { ...scope, godownCode: "G1", godownName: "Stock test godown" },
+    { ...scope, godownCode: "G2", godownName: "Replacement godown" },
+  ]);
+  await db.collection("Mas_Product").insertMany(["ST1", "ST2"].map((productCode) => ({
+    ...scope, productCode, productName: productCode, companyCode: "STOCK", basicUnit: "PCS",
+    gst: 0, isActive: true,
+  })));
+  const stock = db.collection("Mas_Stock");
+  const originalKey = { ...scope, GDCode: "G1", ProdCode: "ST1", Batch: "B1", MRP: 110 };
+  const replacementKey = { ...scope, GDCode: "G2", ProdCode: "ST2", Batch: "B2", MRP: 120 };
+  await stock.insertMany([originalKey, replacementKey].map((key) => ({
+    ...key, Qty: 500, SRate: 100, PRate: 80, IsLocked: "N", BoxPack: 1, InBoxPack: 1, isActive: true,
+  })));
+  const stockMovements = db.collection("Inv_StockMovement");
+  await stockMovements.insertMany([originalKey, replacementKey].map((key) => ({
+    ...scope, sourceType: "OPENING_STOCK", sourceId: key.ProdCode, godown: key.GDCode,
+    productCode: key.ProdCode, batch: key.Batch, mrp: key.MRP, quantityIn: 500, quantityOut: 0,
+    movementDate: "2026-01-01",
+  })));
+  const assertStockReports = async (key, expectedQty) => {
+    const filter = `product=${key.ProdCode}&godownCode=${key.GDCode}`;
+    for (const report of ["batch-stock", "godown-stock", "stock-valuation"]) {
+      const { rows } = await request(`/p0/reports/catalog/${report}?${filter}`, { token });
+      assert.equal(rows[0].Quantity, expectedQty, report);
+      assert.equal(rows[0].StockValueAtPurchaseRate, expectedQty * 80, report);
+    }
+    const { rows } = await request(`/p0/reports/stock-movement?${filter}`, { token });
+    assert.equal(rows.at(-1).BalanceQty, expectedQty);
+  };
+  const salePayload = (key, qty, free = 0) => ({
+    ...scope, BillDate: new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }),
+    BillSeries: "STOCK", BillNo: 1, SalesEntryType: "COUNTER_SALES",
+    CompanyCode: "STOCK", PartyCode: "P", PartyName: "Test Customer", GDCode: key.GDCode,
+    items: [{ productCode: key.ProdCode, batchNo: key.Batch, mrp: key.MRP, units: "PCS", qty, free, rate: 100 }],
+  });
+  const stockQty = async (key) => (await stock.findOne(key)).Qty;
+  const { bill: stockSale } = await request("/sales", { method: "POST", body: salePayload(originalKey, 100), token });
+  const salePath = `/sales/${stockSale._id}`;
+  const movement = (sourceType) => stockMovements.findOne({ ...scope, sourceId: stockSale._id, sourceType });
+  const saleJournals = { ...scope, sourceType: "SALES", sourceId: stockSale._id };
+  const netPartyDebit = async () => (await journals.find(saleJournals).toArray())
+    .flatMap(({ lines }) => lines).filter(({ accountCode }) => accountCode === "P")
+    .reduce((sum, { debit, credit }) => sum + debit - credit, 0);
+  assert.equal(await stockQty(originalKey), 400);
+  assert.equal((await movement("SALES")).quantityOut, 100);
+  assert.equal(await netPartyDebit(), 10000);
+  await request(salePath, { method: "PUT", body: salePayload(originalKey, 70), token });
+  assert.equal(await stockQty(originalKey), 430);
+  assert.equal((await movement("SALES")).quantityOut, 70);
+  assert.equal(await netPartyDebit(), 7000);
+  await assertStockReports(originalKey, 430);
+  await request(salePath, { method: "PUT", body: salePayload(originalKey, 120), token });
+  assert.equal(await stockQty(originalKey), 380);
+  assert.equal(await netPartyDebit(), 12000);
+  await request(salePath, { method: "PUT", body: salePayload(replacementKey, 501), token, expectedStatus: 500 });
+  assert.equal(await stockQty(originalKey), 380);
+  assert.equal(await stockQty(replacementKey), 500);
+  assert.equal(await netPartyDebit(), 12000);
+  await request(salePath, { method: "PUT", body: salePayload(replacementKey, 117, 3), token });
+  assert.equal(await stockQty(originalKey), 500);
+  assert.equal(await stockQty(replacementKey), 380);
+  const outgoing = await movement("SALES");
+  assert.deepEqual([outgoing.productCode, outgoing.batch, outgoing.mrp, outgoing.quantityOut], ["ST2", "B2", 120, 120]);
+  await request(salePath, { method: "DELETE", body: scope, token });
+  assert.equal(await stockQty(replacementKey), 500);
+  assert.equal(await netPartyDebit(), 0);
+  assert.equal((await movement("SALES_CANCEL")).quantityIn, 120);
+  await assertStockReports(replacementKey, 500);
+  await request(salePath, { method: "DELETE", body: scope, token, expectedStatus: 404 });
+  assert.equal(await stockQty(replacementKey), 500);
+  assert.equal(await stockMovements.countDocuments({ ...scope, sourceId: stockSale._id, sourceType: "SALES_CANCEL" }), 1);
+
+  const { bill: returnSale } = await request("/sales", { method: "POST", body: salePayload(originalKey, 100), token });
+  const returnItem = (qty) => ({
+    ProductCode: "ST1", Batch: "B1", MRP: 110, Qty: qty, PRate: 80, Rate: 100, TRN: "GDR",
+  });
+  const salesReturn = (quantities) => ({
+    ...scope, CreditNoteSeries: "STCR", CreditNoteNo: 1, VDate: returnSale.BillDate,
+    BillSeries: returnSale.BillSeries, BillNo: returnSale.BillNo,
+    PartyCode: "P", PartyName: "Test Customer", GDCode: "G1", CompanyCode: "STOCK",
+    items: quantities.map(returnItem),
+  });
+  const { data: credit } = await request("/credit-note", { method: "POST", body: salesReturn([20]), token });
+  assert.equal(await stockQty(originalKey), 420);
+  const netNoteAmount = async (sourceType, sourceId, accountCode) => {
+    const entries = await journals.find({ ...scope, sourceType, sourceId }).toArray();
+    for (const entry of entries) {
+      assert.equal(entry.lines.reduce((net, line) => net + line.debit - line.credit, 0), 0);
+    }
+    return entries.flatMap(({ lines }) => lines).filter((line) => line.accountCode === accountCode)
+      .reduce((sum, line) => sum + line.debit - line.credit, 0);
+  };
+  assert.equal(await netNoteAmount("CREDIT_NOTE", credit._id, "P"), -2000);
+  const creditPath = `/credit-note/${credit._id}`;
+  await request(creditPath, { method: "PUT", body: salesReturn([30]), token });
+  assert.equal(await stockQty(originalKey), 430);
+  assert.equal(await netNoteAmount("CREDIT_NOTE", credit._id, "P"), -3000);
+  const salesOverReturn = await request("/credit-note", { method: "POST", body: salesReturn([40, 40]), token, expectedStatus: 400 });
+  assert.match(salesOverReturn.message, /exceeds the remaining quantity/);
+  assert.equal(await stockQty(originalKey), 430);
+  await request(creditPath, { method: "DELETE", body: scope, token });
+  assert.equal(await stockQty(originalKey), 400);
+  assert.equal(await netNoteAmount("CREDIT_NOTE", credit._id, "P"), 0);
+  await request(creditPath, { method: "DELETE", body: scope, token, expectedStatus: 404 });
+  assert.equal(await stockQty(originalKey), 400);
+  const { data: firstPartial } = await request("/credit-note", { method: "POST", body: salesReturn([40]), token });
+  const { data: secondPartial } = await request("/credit-note", { method: "POST", body: salesReturn([30]), token });
+  const thirdPartial = await request("/credit-note", { method: "POST", body: salesReturn([40]), token, expectedStatus: 400 });
+  assert.match(thirdPartial.message, /exceeds the remaining quantity/);
+  assert.equal(await stockQty(originalKey), 470);
+  for (const note of [firstPartial, secondPartial]) {
+    await request(`/credit-note/${note._id}`, { method: "DELETE", body: scope, token });
+  }
+  const damageReturn = salesReturn([20]);
+  damageReturn.items[0].TRN = "DGR";
+  const { data: damaged } = await request("/credit-note", { method: "POST", body: damageReturn, token });
+  const damagedStock = db.collection("Mas_DamStock");
+  const damageReportPath = `/reports/damage-stock?godownCode=G1&fromDate=${returnSale.BillDate}&toDate=${returnSale.BillDate}`;
+  const assertDamageReturn = async (qty) => {
+    assert.equal(await stockQty(originalKey), 400);
+    assert.equal((await damagedStock.findOne(originalKey)).Qty, qty);
+    const { rows } = await request(damageReportPath, { token });
+    const damageRow = rows.find((row) => row.ProductCode === "ST1");
+    assert.equal(damageRow.Qty, qty);
+    assert.equal(damageRow.Amount, qty * 80);
+    const { rows: ledger } = await request("/p0/reports/stock-movement?product=ST1&godownCode=G1", { token });
+    assert.equal(ledger.filter((row) => row.Movement === "Damaged Stock In").at(-1).BalanceQty, qty);
+    assert.equal(ledger.filter((row) => !row.Movement.startsWith("Damaged")).at(-1).BalanceQty, 400);
+    assert.equal(await netNoteAmount("CREDIT_NOTE", damaged._id, "P"), -qty * 100);
+  };
+  await assertDamageReturn(20);
+  damageReturn.CreditNoteNo = damaged.CreditNoteNo;
+  damageReturn.items[0].Qty = 30;
+  await request(`/credit-note/${damaged._id}`, { method: "PUT", body: damageReturn, token });
+  await assertDamageReturn(30);
+  const { rows: historicalStock } = await request("/reports/as-on-date-stock?godownCode=G1&asOnDate=2026-01-01", { token });
+  assert.equal(historicalStock.find((row) => row.ProdCode === "ST1").TotalQty, 500);
+  assert.equal(damaged.salesInvoiceId, returnSale._id);
+  await sales.updateOne({ ...scope, BillSeries: returnSale.BillSeries, BillNo: returnSale.BillNo }, { $set: { BillNo: 800 } });
+  await request(`/credit-note/${damaged._id}`, { method: "DELETE", body: scope, token });
+  assert.equal(await stockQty(originalKey), 400);
+  assert.equal((await damagedStock.findOne(originalKey)).Qty, 0);
+  assert.equal(await netNoteAmount("CREDIT_NOTE", damaged._id, "P"), 0);
+  assert.equal((await sales.findOne({ ...scope, BillSeries: returnSale.BillSeries, BillNo: 800 })).NetAmount, 10000);
+  assert.equal((await request(damageReportPath, { token })).rows.length, 0);
+  await request(`/sales/${returnSale._id}`, { method: "DELETE", body: scope, token });
+  assert.equal(await stockQty(originalKey), 500);
+
+  await db.collection("Mas_OtherAccount").insertOne({
+    ...scope, accountCode: "STSUP", accountName: "Stock supplier", isActive: true,
+  });
+  const purchasePayload = (quantity) => ({
+    ...scope, invoiceDate: salePayload(originalKey, 1).BillDate,
+    company: "STOCK", gdCode: originalKey.GDCode,
+    supplierCode: "STSUP", supplierName: "Stock supplier", vouSer: "STPUR", vouNo: 1,
+    items: [{ productCode: originalKey.ProdCode, batchNo: originalKey.Batch, mrp: originalKey.MRP, quantity, purRate: 80, salesRate: 100 }],
+  });
+  const { data: { header: stockPurchase } } = await request("/purchase", { method: "POST", body: purchasePayload(50), token });
+  const purchaseStockPath = `/purchase/${stockPurchase._id}`;
+  assert.equal(await stockQty(originalKey), 550);
+  await request(purchaseStockPath, { method: "PUT", body: purchasePayload(30), token });
+  assert.equal(await stockQty(originalKey), 530);
+  const purchaseReturn = (quantities) => ({
+    ...scope, DebitNoteSeries: "STDN", DebitNoteNo: 1, VDate: stockPurchase.invoiceDate,
+    BillSeries: stockPurchase.vouSer, BillNo: stockPurchase.vouNo,
+    SupplierCode: "STSUP", SupplierName: "Stock supplier", GDCode: "G1", CompanyCode: "STOCK",
+    items: quantities.map(returnItem),
+  });
+  const { data: debit } = await request("/debit-note", { method: "POST", body: purchaseReturn([20]), token });
+  assert.equal(await stockQty(originalKey), 510);
+  const debitPath = `/debit-note/${debit._id}`;
+  assert.equal(debit.purchaseInvoiceId, stockPurchase._id);
+  const purchaseDocuments = db.collection("T_Pur_Header");
+  const purchaseFilter = { ...scope, vouSer: stockPurchase.vouSer };
+  await purchaseDocuments.updateOne({ ...purchaseFilter, vouNo: stockPurchase.vouNo }, { $set: { vouNo: 800 } });
+  assert.equal(await netNoteAmount("DEBIT_NOTE", debit._id, "STSUP"), 1600);
+  const purchaseOverReturn = await request(debitPath, { method: "PUT", body: purchaseReturn([15, 16]), token, expectedStatus: 400 });
+  assert.match(purchaseOverReturn.message, /exceeds the remaining quantity/);
+  assert.equal(await stockQty(originalKey), 510);
+  await request(debitPath, { method: "PUT", body: purchaseReturn([30]), token });
+  assert.equal(await stockQty(originalKey), 500);
+  assert.equal(await netNoteAmount("DEBIT_NOTE", debit._id, "STSUP"), 2400);
+  await request(debitPath, { method: "DELETE", body: scope, token });
+  assert.equal(await netNoteAmount("DEBIT_NOTE", debit._id, "STSUP"), 0);
+  await request(debitPath, { method: "DELETE", body: scope, token, expectedStatus: 400 });
+  assert.equal(await stockQty(originalKey), 530);
+  await purchaseDocuments.updateOne({ ...purchaseFilter, vouNo: 800 }, { $set: { vouNo: stockPurchase.vouNo } });
+
+  const purchaseJournals = { ...scope, sourceType: "PURCHASE", sourceId: stockPurchase._id };
+  const netSupplierCredit = async () => (await journals.find(purchaseJournals).toArray())
+    .flatMap(({ lines }) => lines).filter(({ accountCode }) => accountCode === "STSUP")
+    .reduce((sum, { debit, credit }) => sum + credit - debit, 0);
+  assert.equal(await netSupplierCredit(), 2400);
+  const { data: purchasePayment } = await request("/transaction/payment", { method: "POST", token, body: {
+    ...scope, vDate: purchasePayload(30).invoiceDate, partyCode: "STSUP", partyName: "Stock supplier", bankCash: "Cash",
+    amount: 100, allocations: [{ voucherNo: String(stockPurchase.vouNo), trnSeries: "STPUR", allocatedAmount: 100 }],
+  } });
+  await request(purchaseStockPath, { method: "DELETE", body: scope, token, expectedStatus: 409 });
+  assert.equal(await stockQty(originalKey), 530);
+  assert.equal(await netSupplierCredit(), 2400);
+  await request(`/transaction/payment/${purchasePayment._id}`, { method: "DELETE", body: scope, token });
+  await request(purchaseStockPath, { method: "DELETE", body: scope, token });
+  assert.equal(await stockQty(originalKey), 500);
+  assert.equal(await netSupplierCredit(), 0);
+  const purchaseCancellation = await stockMovements.findOne({ ...scope, sourceId: stockPurchase._id, sourceType: "PURCHASE_CANCEL" });
+  assert.equal(purchaseCancellation.quantityOut, 30);
+  await assertStockReports(originalKey, 500);
 
   const purchases = db.collection("T_Pur_Header");
   const { insertedId: purchaseId } = await purchases.insertOne({

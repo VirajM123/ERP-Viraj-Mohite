@@ -88,6 +88,9 @@ const receiptSchema = new mongoose.Schema(
 
         billSeries: String,
         billNo: String,
+        billDate: String,
+        bankCode: String,
+        salesman: String,
 
         partyId: String,
         partyName: String,
@@ -1471,21 +1474,48 @@ router.delete(
    SAVE RECEIPT
 ========================== */
 
-router.post(
-  "/receipt",
-  securityRouter.authorizeRequest("TRANSACTIONS", "RECEIPT", "add"),
-  async (req, res) => {
+async function postReceipt(req, res, alternate = false) {
     const session = await mongoose.startSession();
-    const body = req.body || {};
-    const idempotencyKey = String(req.headers["idempotency-key"] || body.idempotencyKey || "").trim();
+    const input = req.body || {};
+    let body = input;
+    const idempotencyKey = String(req.headers["idempotency-key"] || input.idempotencyKey || "").trim();
+    const sendReceipt = (status, receipt) => res.status(status).json({
+      success: true,
+      ...(status === 200 ? { idempotent: true } : {}),
+      ...(alternate ? { message: "Receipt saved successfully", receipt } : { data: receipt }),
+    });
     try {
       if (idempotencyKey.length < 16 || idempotencyKey.length > 200) {
         return res.status(400).json({ success: false, message: "A stable Idempotency-Key is required." });
       }
 
       const existing = await Receipt.findOne(tenantFilter(req, { idempotencyKey })).lean();
-      if (existing) return res.status(200).json({ success: true, idempotent: true, data: existing });
+      if (existing) return sendReceipt(200, existing);
 
+      if (alternate) {
+        const billSeries = String(input.billSeries || "").trim();
+        const billNo = String(input.billNo || "").trim();
+        if (!billSeries || !billNo) {
+          throw reversalError("Bill Series and Bill No are required", 400);
+        }
+        body = {
+          billSeries, billNo,
+          receiptDate: input.receiptDate || businessDateIST(),
+          receiptSeries: input.receiptSeries || "RC",
+          receiptSource: "DIRECT",
+          bankCash: input.bankCash || input.bankCode,
+          bankCode: input.bankCode,
+          salesman: input.salesman,
+          narration: input.narration,
+          loadSeries: input.loadSeries, loadNo: input.loadNo, docketNo: input.docketNo,
+          receiptMode: input.receiptMode || input.paymentMode,
+          drawerBankName: input.drawerBankName || input.drawerBank,
+          upiId: input.upiId, transactionNo: input.transactionNo,
+          chequeNo: input.chequeNo, chequeDate: input.chequeDate, micr: input.micr,
+          receiptAmount: input.receiptAmount,
+          receiptBills: [{ trnSeries: billSeries, trnNo: billNo, nowAdjust: input.receiptAmount, remark: input.narration }],
+        };
+      }
       const incoming = Array.isArray(body.receiptBills) ? body.receiptBills : Array.isArray(body.items) ? body.items : [];
       const bills = incoming.map((item) => ({
         ...(item.openingTransactionId ? { openingTransactionId: String(item.openingTransactionId) } : {}),
@@ -1511,7 +1541,7 @@ router.post(
       if (!isCashReceipt && !String(body.chequeNo || "").trim()) {
         return res.status(400).json({ success: false, message: "Cheque number is required for a bank receipt." });
       }
-      if (!String(body.partyId || body.partyName || "").trim()) {
+      if (!alternate && !String(body.partyId || body.partyName || "").trim()) {
         return res.status(400).json({ success: false, message: "Party is required for a receipt." });
       }
       if (!Number.isFinite(receiptAmount) || receiptAmount <= 0 || cashAllocated > receiptAmount + 0.01) {
@@ -1520,13 +1550,22 @@ router.post(
       const unadjustedAmount = Number(Math.max(receiptAmount - cashAllocated, 0).toFixed(2));
 
       let savedReceipt;
+      let replayed = false;
       await session.withTransaction(async () => {
+        if (alternate) {
+          savedReceipt = await Receipt.findOne(tenantFilter(req, { idempotencyKey })).session(session);
+          if (savedReceipt) {
+            replayed = true;
+            return;
+          }
+        }
         const sales = mongoose.connection.collection("T_Sal_Header");
         const salesBills = bills.filter((bill) => !bill.openingTransactionId);
         const salesFilterFor = (bill) => {
           const billFilter = tenantFilter(req, {
             BillNo: Number.isFinite(Number(bill.trnNo)) ? Number(bill.trnNo) : bill.trnNo,
             ...(body._desktopImport === true ? { BillSeries: bill.trnSeries } : {}),
+            ...(alternate ? { isActive: true, IsBillCancelled: { $ne: true } } : {}),
           });
           if (body._desktopImport === true && bill.trnDate) billFilter.BillDate = bill.trnDate;
           if (body._desktopImport !== true && bill.trnSeries) billFilter.BillSeries = bill.trnSeries;
@@ -1534,7 +1573,7 @@ router.post(
         };
         const salesFilters = salesBills.map(salesFilterFor);
         const invoices = salesFilters.length
-          ? await sales.find({ $or: salesFilters }, { session, projection: { NetAmount: 1, BillAmount: 1, partyCode: 1, AccountCode: 1, receiptAllocated: 1, BillNo: 1, BillSeries: 1, BillDate: 1 } }).toArray()
+          ? await sales.find({ $or: salesFilters }, { session, projection: { NetAmount: 1, BillAmount: 1, partyCode: 1, AccountCode: 1, PartyCode: 1, PartyName: 1, SalesmanName: 1, receiptAllocated: 1, BillNo: 1, BillSeries: 1, BillDate: 1 } }).toArray()
           : [];
         const invoicesByNumber = new Map();
         for (const invoice of invoices) {
@@ -1584,6 +1623,20 @@ router.post(
           }
           if (!invoice) throw Object.assign(new Error(`Sales bill ${bill.trnSeries}-${bill.trnNo} was not found in this firm.`), { statusCode: 404 });
 
+          if (alternate) {
+            const partyId = String(invoice.partyCode || invoice.PartyCode || invoice.AccountCode || "").trim();
+            if (!partyId) throw reversalError("The sales bill does not identify a customer.");
+            if (await Receipt.exists(tenantFilter(req, {
+              billSeries: body.billSeries, billNo: body.billNo,
+            })).session(session)) {
+              throw reversalError("Receipt already saved for this bill.");
+            }
+            body.partyId = partyId;
+            body.partyName = invoice.PartyName || "";
+            body.billDate = invoice.BillDate || "";
+            body.salesman ||= invoice.SalesmanName || "";
+            bill.trnDate = body.billDate;
+          }
           bill.salesInvoiceId = String(invoice._id);
           const legacyAllocated = priorByBill.get(JSON.stringify([bill.trnSeries, bill.trnNo])) || 0;
           const allocation = bill.nowAdjust + bill.discAmt;
@@ -1660,7 +1713,7 @@ router.post(
             distributorId: req.auth.distributorId,
             firmId: req.auth.firmId,
             documentType: "RECEIPT",
-            series: String(body.billSeries || bills[0].trnSeries || ""),
+            series: String((alternate ? body.receiptSeries : body.billSeries) || bills[0]?.trnSeries || ""),
             documentDate: body.receiptDate,
             session,
           });
@@ -1693,18 +1746,25 @@ router.post(
         }, session);
         await writeAuditEvent(req, { entityType: "RECEIPT", entityId: String(savedReceipt._id), action: "CREATE", after: savedReceipt.toObject() }, session);
       });
-      return res.status(201).json({ success: true, data: savedReceipt });
+      return sendReceipt(replayed ? 200 : 201, savedReceipt);
     } catch (error) {
       if (error?.code === 11000) {
         const existing = await Receipt.findOne(tenantFilter(req, { idempotencyKey })).lean();
-        if (existing) return res.status(200).json({ success: true, idempotent: true, data: existing });
+        if (existing) return sendReceipt(200, existing);
+        if (alternate) return res.status(409).json({ success: false, message: "Receipt already exists" });
       }
       return res.status(error.statusCode || 500).json({ success: false, message: error.statusCode ? error.message : "Receipt could not be posted." });
     } finally {
       await session.endSession();
     }
-  }
+}
+
+router.post(
+  "/receipt",
+  securityRouter.authorizeRequest("TRANSACTIONS", "RECEIPT", "add"),
+  (req, res) => postReceipt(req, res)
 );
+router.postAlternateReceipt = (req, res) => postReceipt(req, res, true);
 
 /* ==========================
    GET ALL RECEIPTS
@@ -3871,10 +3931,32 @@ const resolvePdcReceipts = async (req, rows, session) => {
   return resolved;
 };
 
+const pdcHouseBankKey = (input) => {
+  const id = String(input.houseBankId || "").trim();
+  return mongoose.isObjectIdOrHexString(id) ? id : String(input.houseBankName || input.bankName || input.houseBank || id).trim();
+};
+
+const pdcBankResolver = (req, session) => {
+  const accounts = new Map();
+  return async (value) => {
+    const key = String(value || "").trim().toLowerCase();
+    if (!accounts.has(key)) accounts.set(key, await findChequeBankAccount(req.auth, key, session));
+    return accounts.get(key);
+  };
+};
+
+const pdcBanksMatch = async (resolveBank, selected, receipt, instrument) => {
+  if (!selected) return false;
+  const receiptBank = await resolveBank(receipt.bankCash);
+  const instrumentBank = await resolveBank(instrument.houseBankAccountId);
+  return Boolean(receiptBank && instrumentBank &&
+    String(receiptBank._id) === String(selected._id) && String(instrumentBank._id) === String(selected._id));
+};
+
 const reservePdcReceipts = async (req, rows, docketId, session, input) => {
   const fromDate = normalizePdcChequeDate(input.fromDate);
   const toDate = normalizePdcChequeDate(input.toDate);
-  const bank = String(input.houseBankName || input.bankName || input.houseBank || "").trim();
+  const bank = pdcHouseBankKey(input);
   if (!bank || !fromDate || !toDate || fromDate > toDate) throw pdcError("Select a house bank and a valid cheque date range.", 400);
   try {
     validateBusinessDate(fromDate);
@@ -3884,7 +3966,7 @@ const reservePdcReceipts = async (req, rows, docketId, session, input) => {
   }
   const bankAccount = await findChequeBankAccount(req.auth, bank, session);
   if (!bankAccount) throw pdcError("Select an active house bank for this firm.", 400);
-  const bankKeys = new Set([bankAccount.accountCode, bankAccount.accountName].map(value => String(value || "").trim().toLowerCase()).filter(Boolean));
+  const resolveBank = pdcBankResolver(req, session);
   const receipts = await resolvePdcReceipts(req, rows, session);
   if (!receipts.length) throw pdcError("Select at least one held cheque for the PDC docket.", 400);
   const docketIdText = String(docketId);
@@ -3910,8 +3992,7 @@ const reservePdcReceipts = async (req, rows, docketId, session, input) => {
     if (rows[index].amount != null && toPaise(rows[index].amount) !== toPaise(receipt.receiptAmount)) {
       throw pdcError(`${label}: the amount has changed. Reload the cheque list.`);
     }
-    if (!bankKeys.has(String(receipt.bankCash || "").trim().toLowerCase()) ||
-        String(receipt.bankCash || "").trim() !== instrument.houseBankAccountId) {
+    if (!await pdcBanksMatch(resolveBank, bankAccount, receipt, instrument)) {
       throw pdcError(`${label}: the receipt and instrument must match the selected house bank.`);
     }
     const alreadyInThisDraft = instrument.status === "DRAFT_DOCKET" && String(instrument.currentDocketId) === docketIdText;
@@ -3950,7 +4031,7 @@ router.get(
   securityRouter.authorizeRequest("TRANSACTIONS", "PDC_DOCKET", "view"),
   async (req, res) => {
     try {
-      const houseBank = String(req.query.houseBank || "").trim();
+      const houseBank = pdcHouseBankKey(req.query);
       const fromDate = normalizePdcChequeDate(req.query.fromDate);
       const toDate = normalizePdcChequeDate(req.query.toDate);
       const clearingType = String(req.query.clearingType || "").trim();
@@ -3970,12 +4051,10 @@ router.get(
       const editDocketId = String(req.query.docketId || "").trim();
       if (editDocketId && !mongoose.isValidObjectId(editDocketId)) return res.status(400).json({ success: false, message: "Invalid PDC docket." });
       if (editDocketId && !(await PDCDocket.exists(tenantFilter(req, { _id: editDocketId, status: { $ne: "REVERSED" }, documentStatus: "DRAFT" })))) return res.status(409).json({ success: false, message: "Only a draft PDC docket can be edited." });
-      const escapedBank = houseBank.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const account = await mongoose.model("Mas_OtherAccount").findOne(tenantFilter(req, {
-        accountName: new RegExp(`^\\s*${escapedBank}\\s*$`, "i"),
-        accountGroup: /^\s*bank\s+accounts?\s*$/i,
-      })).select("accountName accountCode").lean();
-      const bankAliases = [houseBank, account?.accountCode].filter(Boolean);
+      const resolveBank = pdcBankResolver(req);
+      const account = await resolveBank(houseBank);
+      if (!account) throw pdcError("Select an active house bank for this firm.", 400);
+      const bankAliases = [account.accountName, account.accountCode, String(account._id)].filter(Boolean);
       const bankPatterns = bankAliases.map(value => new RegExp(`^\\s*${String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "i"));
       const receipts = await Receipt.find(tenantFilter(req, {
         status: { $nin: ["REVERSED", "CANCELLED", "VOIDED"] },
@@ -3986,10 +4065,10 @@ router.get(
         .sort({ chequeDate: 1, rno: 1, _id: 1 })
         .lean();
 
-      const matchingReceipts = buildEligiblePdcChequeRows(receipts, { houseBank, bankAliases, fromDate, toDate, clearingType, clearingDate });
+      const matchingReceipts = buildEligiblePdcChequeRows(receipts, { houseBank: account.accountName || houseBank, bankAliases, fromDate, toDate, clearingType, clearingDate });
       const instruments = matchingReceipts.length ? await ChequeInstrument.find(tenantFilter(req, {
         sourceReceiptId: { $in: matchingReceipts.map(row => row.receiptId) },
-      })).select("_id sourceReceiptId status currentDocketId").lean() : [];
+      })).select("_id sourceReceiptId status currentDocketId houseBankAccountId").lean() : [];
       const instrumentsByReceipt = new Map(instruments.map(item => [String(item.sourceReceiptId), item]));
       const receiptsById = new Map(receipts.map(item => [String(item._id), item]));
 
@@ -3998,24 +4077,29 @@ router.get(
       // raw formats lexicographically and silently omit valid cheques.  The
       // shared eligibility helper normalizes both the receipt and requested
       // dates before applying the inclusive bank/date filters.
-      const data = matchingReceipts.flatMap(row => {
+      const data = [];
+      for (const row of matchingReceipts) {
         const instrument = instrumentsByReceipt.get(row.receiptId);
         const receipt = receiptsById.get(row.receiptId);
+        const receiptBank = await resolveBank(receipt.bankCash);
+        if (!receiptBank || String(receiptBank._id) !== String(account._id)) continue;
         const available = instrument?.status === "HELD" && !instrument.currentDocketId && !receipt.pdcDocketId;
         const inDraft = editDocketId && instrument?.status === "DRAFT_DOCKET" && String(instrument.currentDocketId) === editDocketId;
         const unverified = (!instrument || instrument.status === "LEGACY_UNVERIFIED") && !receipt.pdcDocketId;
-        if (!available && !inDraft && !unverified) return [];
-        return [{ ...row, chequeInstrumentId: instrument ? String(instrument._id) : "", selectable: Boolean(available || inDraft), unverified: Boolean(unverified) }];
-      }).sort((a, b) => normalizePdcChequeDate(a.chequeDate).localeCompare(normalizePdcChequeDate(b.chequeDate)) || Number(a.receiptNo) - Number(b.receiptNo))
-        .map((row, index) => ({ ...row, srNo: index + 1 }));
+        if (!available && !inDraft && !unverified) continue;
+        if ((available || inDraft) && !await pdcBanksMatch(resolveBank, account, receipt, instrument)) continue;
+        data.push({ ...row, chequeInstrumentId: instrument ? String(instrument._id) : "", selectable: Boolean(available || inDraft), unverified: Boolean(unverified) });
+      }
+      data.sort((a, b) => normalizePdcChequeDate(a.chequeDate).localeCompare(normalizePdcChequeDate(b.chequeDate)) || Number(a.receiptNo) - Number(b.receiptNo));
+      data.forEach((row, index) => { row.srNo = index + 1; });
 
       res.set("Cache-Control", "no-store");
       return res.json({ success: true, data, count: data.length });
     } catch (error) {
       console.error("PDC eligible-cheque lookup error:", error);
-      return res.status(500).json({
+      return res.status(error.statusCode || 500).json({
         success: false,
-        message: "Unable to load PDC cheques.",
+        message: error.statusCode ? error.message : "Unable to load PDC cheques.",
       });
     }
   }
@@ -4817,11 +4901,13 @@ router.post("/pdc-docket/:id/present",
         if (instruments.length !== docket.cheques.length || receipts.length !== instruments.length) {
           throw pdcError("The docket, receipts or cheque instruments no longer match.");
         }
+        const resolveBank = pdcBankResolver(req, session);
+        const selectedBank = await resolveBank(pdcHouseBankKey(docket));
         for (const row of docket.cheques) {
           const instrument = byInstrument.get(String(row.chequeInstrumentId));
           const receipt = byReceipt.get(String(instrument?.sourceReceiptId));
           if (!receipt || !receiptHasCheque(receipt) || String(receipt._id) !== row.receiptId) throw pdcError("The docket and receipt no longer match.");
-          if (String(receipt.bankCash || "").trim() !== instrument.houseBankAccountId) {
+          if (!await pdcBanksMatch(resolveBank, selectedBank, receipt, instrument)) {
             throw pdcError(`${receiptChequeLabel(receipt)}: review the receipt and instrument bank mapping before presentation.`);
           }
           validateChequePresentationDate(receipt, date);

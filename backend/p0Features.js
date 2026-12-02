@@ -82,9 +82,13 @@ const itemBatch = (item) => String(item.batchNo || item.Batch || item.batch || i
 const itemMrp = (item) => number(item.mrp ?? item.MRP ?? item.selectedBatch?.MRP);
 const itemQty = (item) => number(item.quantity ?? item.qty ?? item.Qty) + number(item.free ?? item.Free);
 
+const returnMovementTypes = new Set(["CREDIT_NOTE", "DEBIT_NOTE", "CREDIT_NOTE_CANCEL", "DEBIT_NOTE_CANCEL"]);
+export const isDamageReturnMovement = (sourceType) => String(sourceType || "").endsWith("_DAMAGE_RETURN");
+
 export const consolidateStockMovementRows = (rows = []) => [
   ...rows.reduce((movementMap, row) => {
     const movementKey = [
+      isDamageReturnMovement(row.sourceType),
       String(row.productCode).trim().toUpperCase(),
       String(row.batch || ".").trim().toUpperCase(),
     ].join("\u0000");
@@ -122,7 +126,8 @@ export const buildStockMovementReportRows = (movements = [], { fromDate = "", to
     const productCode = String(movement.productCode || "");
     const batch = String(movement.batch || ".") || ".";
     const godown = String(movement.godown || "");
-    const key = [godown, productCode, batch].join("\u0000");
+    const damaged = isDamageReturnMovement(movement.sourceType);
+    const key = [damaged, godown, productCode, batch].join("\u0000");
     const balance = (balances.get(key) || 0) + quantityIn - quantityOut;
     balances.set(key, balance);
 
@@ -134,9 +139,9 @@ export const buildStockMovementReportRows = (movements = [], { fromDate = "", to
     rows.push({
       SrNo: rows.length + 1,
       Date: date,
-      TrnSeries: String(movement.sourceType || ""),
+      TrnSeries: damaged ? movement.sourceType.replace(/_DAMAGE_RETURN$/, "") : String(movement.sourceType || ""),
       TrnNo: String(movement.documentNo || movement.sourceId || ""),
-      Movement: quantityIn > 0 ? "Stock In" : "Stock Out",
+      Movement: damaged ? (quantityIn > 0 ? "Damaged Stock In" : "Damaged Stock Out") : (quantityIn > 0 ? "Stock In" : "Stock Out"),
       Godown: godown,
       ProductCode: productCode,
       ProductName: String(movement.productName || ""),
@@ -154,11 +159,13 @@ export const buildStockMovementReportRows = (movements = [], { fromDate = "", to
 };
 
 export const recordStockMovements = async ({ distributorId, firmId, godown, items, movementDate, sourceType, sourceId, documentNo, direction, userId, session, replaceExisting = false }) => {
+  const damageSourceType = sourceType + "_DAMAGE_RETURN";
+  const isReturn = returnMovementTypes.has(sourceType);
   if (replaceExisting) {
     await StockMovement.deleteMany({
       distributorId,
       firmId,
-      sourceType,
+      sourceType: isReturn ? { $in: [sourceType, damageSourceType] } : sourceType,
       sourceId: String(sourceId),
     }).session(session);
   }
@@ -169,9 +176,10 @@ export const recordStockMovements = async ({ distributorId, firmId, godown, item
     const qty = salesMovement
       ? number(item.qty ?? item.quantity ?? item.Qty) + number(item.free ?? item.Free ?? item.freeQty)
       : itemQty(item);
+    const damaged = isReturn && String(item.TRN || item.trn || "").trim().toUpperCase() === "DGR";
     return {
       distributorId, firmId, godown: String(godown || ""), productCode: itemCode(item), productName: itemName(item),
-      batch: stockKey?.batchNo ?? itemBatch(item), mrp: stockKey?.mrp ?? itemMrp(item), movementDate: String(movementDate || ""), sourceType, sourceId: String(sourceId),
+      batch: stockKey?.batchNo ?? itemBatch(item), mrp: stockKey?.mrp ?? itemMrp(item), movementDate: String(movementDate || ""), sourceType: damaged ? damageSourceType : sourceType, sourceId: String(sourceId),
       documentNo: String(documentNo || ""), quantityIn: direction > 0 ? qty : 0, quantityOut: direction < 0 ? qty : 0, userId: String(userId || "system"),
     };
   }).filter((row) => row.productCode && (row.quantityIn > 0 || row.quantityOut > 0));

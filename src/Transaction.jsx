@@ -5750,10 +5750,7 @@ const response = await secureFetch(url, {
           error
         );
 
-        alert(
-          error.message ||
-          "PDC Docket Save Failed"
-        );
+        window.setTimeout(() => alert(error.message || "PDC Docket Save Failed"), 0);
       } finally {
         pdcSaveInFlight.current = false;
         setPdcSaving(false);
@@ -10278,6 +10275,7 @@ setTransactionFormMode((prev) => ({
 
       try {
         const query = new URLSearchParams({ houseBank, fromDate, toDate });
+        if (formData.houseBankId) query.set("houseBankId", formData.houseBankId);
         if (editPDCDocketId) query.set("docketId", editPDCDocketId);
         if (formData.clearingType) query.set("clearingType", formData.clearingType);
         if (formData.clearingDate) query.set("clearingDate", formData.clearingDate);

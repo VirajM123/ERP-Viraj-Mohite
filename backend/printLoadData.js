@@ -36,6 +36,7 @@ export function buildPrintLoadProductRows(bills, products = [], includeFree = tr
   for (const bill of bills) for (const item of bill.items || []) {
     const code = String(pick(item, ["productCode", "ProdCode", "code"])).trim();
     const master = masterByCode.get(code) || {};
+    const weightBasis = item.loadWeightBasis ?? master;
     const name = pick(item, ["productName", "ProdName", "name", "product"], master.productName || "");
     const mrp = number(pick(item, ["mrp", "MRP"], 0));
     const hsn = pick(item, ["hsnCode", "HSNCode", "hsn"], master.hsn || "");
@@ -45,13 +46,13 @@ export function buildPrintLoadProductRows(bills, products = [], includeFree = tr
     if (!rows.has(key)) rows.set(key, {
       productCode: code, prodName: name, mrp, hsnCode: hsn, unitQty: pack, boxPack: pack,
       shortCode: pick(item, ["shortCode", "ShortCode"], master.shortCode || ""),
-      unitWeight: number(pick(master, ["weight", "Weight"], 0)), qty: 0, freeQty: 0, totalQty: 0, cases: 0, netAmt: 0, discount: 0, physicalWeight: 0,
+      unitWeight: number(pick(weightBasis, ["weight", "Weight"], 0)), qty: 0, freeQty: 0, totalQty: 0, cases: 0, netAmt: 0, discount: 0, physicalWeight: 0,
     });
     const row = rows.get(key);
     const billed = number(pick(item, ["qty", "Qty", "quantity"], 0));
     const free = number(pick(item, ["free", "Free", "freeQty", "FreeQty"], 0));
     const unit = String(pick(item, ["units", "unit", "Unit"], "")).trim().toUpperCase();
-    const itemWeight = itemLoadWeight(item, master, pack, includeFree);
+    const itemWeight = itemLoadWeight(item, weightBasis, pack, includeFree);
     if (itemWeight === null) row.unknownWeight = true;
     else row.physicalWeight += itemWeight;
     const pieces = isBoxLikeSalesUnit(unit) ? (pack > 0 ? billed * pack : null) : billed;

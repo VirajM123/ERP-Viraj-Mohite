@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import mongoose from "mongoose";
+import express from "express";
 import { AuditEvent } from "../audit.js";
 import createTransactionRouter from "../transaction.js";
 import { PeriodControl } from "../financialPeriods.js";
@@ -81,7 +82,7 @@ test("disposable replica set rolls back cheque writes and applies legacy migrati
     await receipts.insertOne(historical);
     await Journal.collection.insertOne({
       ...tenant, sourceType: "RECEIPT", sourceId: String(historical._id), status: "POSTED", reversalOf: null,
-      lines: [{ accountCode: "BANK", debit: 4450 }, { accountCode: "PARTY", credit: 4450 }],
+      lines: [{ accountCode: "Test Bank", debit: 4450 }, { accountCode: "PARTY", credit: 4450 }],
     });
     const migrate = async (...args) => {
       const { stdout } = await exec(process.execPath, [script, "--distributor", tenant.distributorId, "--firm", tenant.firmId, ...args], {
@@ -111,6 +112,61 @@ test("disposable replica set rolls back cheque writes and applies legacy migrati
       await route.stack.at(-1).handle({ auth, body, params, headers: {} }, response);
       return response;
     };
+    const houseBankId = new mongoose.Types.ObjectId("6b0a5f6095890a85aaaf37c6");
+    await bank.insertOne({ ...tenant, _id: houseBankId, accountCode: "SARS", accountName: "SARASWAT BANK", accountGroup: "BANK ACCOUNTS" });
+    const blockedReceipt = {
+      ...newReceipt(123, "644597"), _id: new mongoose.Types.ObjectId("6b0c3365dd05ea990fcfb009"),
+      bankCash: "SARS", drawerBankName: "YES BANK",
+    };
+    await receipts.insertOne(blockedReceipt);
+    const blockedInstrument = await ChequeInstrument.create({
+      ...tenant, _id: "6b0e667b44dffbb6cc248b63", sourceReceiptId: blockedReceipt._id,
+      houseBankAccountId: String(houseBankId), status: "HELD", accountingMode: "LEGACY_BANK_POSTED",
+    });
+    const app = express();
+    app.use(express.json(), (request, _response, next) => { request.auth = req.auth; next(); }, router);
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise(resolve => server.once("listening", resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const pdcPayload = {
+      docSeries: "SR", docVNo: 1, _desktopImport: true,
+      houseBank: "SARASWAT BANK", houseBankName: "SARASWAT BANK", houseBankId: String(houseBankId),
+      fromDate: "2025-01-01", toDate: "2025-01-31", depositDate: "2025-01-01",
+      cheques: [{ receiptId: String(blockedReceipt._id), amount: 4450 }],
+    };
+    try {
+      const fetchPdc = (path, method, payload) => fetch(base + path, {
+        method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+      });
+      const eligible = await fetch(base + "/pdc-docket/eligible-cheques?" + new URLSearchParams({
+        houseBankId: String(houseBankId), fromDate: pdcPayload.fromDate, toDate: pdcPayload.toDate,
+      }));
+      assert.equal(eligible.status, 200);
+      assert.equal((await eligible.json()).data.find(row => row.receiptId === String(blockedReceipt._id)).selectable, true);
+      const rejected = await fetchPdc("/pdc-docket", "POST", {
+        ...pdcPayload, houseBankId: "", houseBank: "Test Bank", houseBankName: "Test Bank",
+      });
+      assert.equal(rejected.status, 409);
+      assert.match((await rejected.json()).message, /Receipt RC-123, cheque 644597: the receipt and instrument must match the selected house bank/);
+      assert.equal((await ChequeInstrument.findById(blockedInstrument._id).lean()).status, "HELD");
+      const saved = await fetchPdc("/pdc-docket", "POST", pdcPayload);
+      const result = await saved.json();
+      assert.equal(saved.status, 201, result.message);
+      const docketPath = "/pdc-docket/" + result.data._id;
+      const edited = await fetchPdc(docketPath, "PUT", pdcPayload);
+      assert.equal(edited.status, 200, (await edited.json()).message);
+      const persisted = await ChequeInstrument.findById(blockedInstrument._id).lean();
+      assert.equal(persisted.status, "DRAFT_DOCKET");
+      assert.equal(persisted.houseBankAccountId, String(houseBankId));
+      assert.equal(persisted.accountingMode, "LEGACY_BANK_POSTED");
+      const presented = await fetchPdc(docketPath + "/present", "POST", { presentedDate: "2025-01-01" });
+      assert.equal(presented.status, 200, (await presented.json()).message);
+      assert.equal(await ChequeInstrument.countDocuments({ ...tenant, sourceReceiptId: blockedReceipt._id }), 1);
+      assert.equal(await Journal.countDocuments(tenant), 1);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+
     const verify = { receiptIds: [String(historical._id)], confirmedHeld: true, reason: "Physical cheque and history reviewed" };
     for (const unrelated of [{ firmId: "OTHER" }, { distributorId: "OTHER" }]) {
       assert.equal((await request("post", "/pdc-docket/legacy-cheques/verify", verify, {}, { ...req.auth, ...unrelated })).code, 404);

@@ -100,3 +100,11 @@ test("party load preserves zero bill values and falls back to settlement or unpa
   const rows = buildPrintLoadPartyRows(bills, [{ BillSeries: "S", BillNo: 2, NetAmount: 90 }], [], [{ billSeries: "S", billNo: "1", receiptAmount: 30, receiptMode: "UPI" }]);
   assert.deepEqual([rows[0].upi, rows[0].pending, rows[1].amount, rows[1].pending], [30, 70, 0, 0]);
 });
+
+test("historical load weight uses the saved basis and pack after the master changes", () => {
+  const master = [{ productCode: "P", basicUnit: "BAG", boxPack: 25, weight: 25 }];
+  const bill = { items: [
+    { productCode: "P", units: "BAG", qty: 1, boxPack: 30, loadWeightBasis: { basicUnit: "PCS", weight: 1 } },
+  ] };
+  assert.equal(calculateLoadWeight([bill], master), 30);
+});

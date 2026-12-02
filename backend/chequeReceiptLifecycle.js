@@ -40,7 +40,10 @@ export const findChequeBankAccount = async (auth, bankKey, session) => {
     ...scope,
     accountGroup: /^\s*bank\s+accounts?\s*$/i,
     isActive: { $ne: false },
-    $or: [{ accountCode: bank }, { accountName: pattern }],
+    $or: [
+      { accountCode: pattern }, { accountName: pattern },
+      ...(mongoose.isObjectIdOrHexString(bank) ? [{ _id: new mongoose.Types.ObjectId(bank) }] : []),
+    ],
   }, { session, projection: { accountName: 1, accountCode: 1 } }).limit(2).toArray() : [];
   return accounts.length === 1 ? accounts[0] : null;
 };

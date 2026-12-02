@@ -384,6 +384,116 @@ Direct receipt allocation and reversal
   Changed source: backend/transaction.js, backend/receiptInvoiceReference.js,
   backend/chequeBounceAllocation.js and the receipt schemas in backend/server.js.
 
+Alternate receipt posting and physical inventory verification
+  The alternate POST /api/receipt previously wrote a receipt without reserving
+  the invoice balance or posting a journal. It now uses the primary receipt
+  transaction, requires the same stable Idempotency-Key, and retains its
+  receipt response envelope. It derives the customer from the scoped invoice.
+  A disposable MongoDB replica-set fixture posted INR 3,000 once under two
+  concurrent submissions, rejected an out-of-firm bill and an excessive
+  allocation, returned INR 7,000 pending on the INR 10,000 invoice and
+  released the allocation and journal through the normal reversal endpoint.
+
+  Sales cancellation now finds linked receipts by immutable invoice ID with
+  a legacy fallback. The authenticated sales fixture reconciled physical
+  stock from 500 to 400, 430 and 380 PCS through create and two edits, and
+  reconciled the net party journal from INR 10,000 to INR 7,000 after the
+  first edit. A rejected stock edit rolled back the original stock release.
+  A product, batch, MRP and godown change moved 117 paid and 3 free PCS.
+  Repeated cancellation left the replacement balance at 500 PCS and posted
+  one reversal movement. The party journal effect returned to zero.
+
+  Purchase cancellation now detects a linked payment by purchase ID or the
+  allocated balance. The fixture moved 500 PCS to 550 and 530, preserved
+  quantity and the INR 2,400 supplier journal balance when cancellation was
+  blocked, then restored 500 PCS and a zero purchase journal effect after
+  reversing the payment and cancelling the purchase. Batch, godown,
+  valuation and movement report quantities matched the tested balances.
+
+  Changed source: backend/server.js and backend/transaction.js.
+  Persisted verification: backend/integration/outstanding-integrity.test.js.
+  Verification: 356 backend tests, two disposable replica-set checks and
+  the frontend build passed. Sales and purchase return lifecycles, historical
+  packing, full report synchronization, browser mutations, comparative
+  benchmarks and historical reconciliation remain pending.
+
+Cloud ERP return limits and receipt caller compatibility
+  Cloud ERP uses Credit Note for sales returns and Debit Note for purchase
+  returns. Serial Number and IMEI belong to Desktop ERP only. Sales Service
+  is an active Cloud ERP voucher, with approved accounting mappings still
+  required before journal integration.
+
+  The Receipt form retains its key for retries and regenerates it after a
+  reset. Direct workbook import uses document identity, and managed import
+  retries use the same job and row key. Settle Load writes its receipts in
+  its own transaction. Repository search found no writer that calls the
+  alternate endpoint. Concurrent API retry coverage passed. Browser
+  submission of the Receipt form remains unverified.
+
+  In backend/server.js, the Credit Note and Debit Note endpoints previously
+  compared each submitted line separately against the remaining quantity.
+  Debit Note edit skipped that check altogether. Both note types now validate
+  the combined requested quantity per product and batch and account for
+  earlier active returns. Debit Note edit excludes the note being replaced
+  and an invalid edit rolls back stock changes through the existing session.
+  Credit Note create and edit now pass the normalized Rate to the financial
+  calculation. Previously the uppercase form value could produce a zero
+  posting that the journal validator rejected.
+
+  The disposable replica-set fixture verified 400 to 420 to 430 to 400 PCS
+  through sales return, edit and cancellation, with a zero net journal
+  effect after cancellation. It accepted 40 and 30 PCS against a 100 PCS
+  sale and rejected a further 40 PCS. On purchase returns, 530 PCS became
+  510 after returning 20, rejected an edit to 31 against a 30 PCS purchase,
+  fell to 500 after an eligible edit to 30 and returned to 530 on cancellation.
+  The supplier journal moved from INR 1,600 to INR 2,400 and back to zero.
+  A 10 PCS damaged sales return changed only damaged stock and cancellation
+  restored it. Subsequent stock reports agreed with persisted closing stock.
+
+  Collections exercised: T_CreditNote_Header, T_DebitNote_Header,
+  T_Sal_Header, T_Pur_Header, Mas_Stock, Mas_DamStock, Inv_StockMovement
+  and Acc_Journal. Source change: backend/server.js. Regression:
+  backend/integration/outstanding-integrity.test.js. All 356 backend tests
+  and both disposable replica-set checks passed. Historical packing,
+  return reference migration, damage movement report classification,
+  full GST/report coverage and browser mutations remain open.
+
+Damage reporting, historical load weight and return references
+  Credit Note and Debit Note stock events previously combined damage and
+  saleable movements in the same ledger bucket. New damage-return movements
+  use a distinct source type in Inv_StockMovement. The same existing Stock
+  Movement Ledger displays their direction and balance separately. As On
+  Date Stock excludes these movements from saleable stock reconstruction.
+  Damage Stock Report now looks up active note items alongside stock
+  adjustments so date-filtered results include balances from returns.
+
+  The disposable fixture saved a 20 PCS customer damage return, edited it
+  to 30 and cancelled it. Mas_Stock stayed at 400 PCS, Mas_DamStock moved
+  from 20 to 30 to zero and the date-filtered report valued 20 then 30 PCS
+  at the recorded purchase rate. The customer journal effect followed the
+  return at INR 2,000 and INR 3,000, then returned to zero. As On Date Stock
+  reconstructed the original 500 PCS before the sale and return.
+
+  Sales billing now snapshots basic unit and weight in the saved items in
+  T_Sal_Header. The existing Create Load and Print Load weight calculation
+  prefers this snapshot and the saved line pack. The regression kept an
+  original 30 PCS bag at 30 kg even after the master changed. The calculation
+  does not change invoice values or physical stock balances.
+
+  Credit Note and Debit Note now persist the scoped invoice ID in their
+  existing header collections. The saved ID is used for remaining quantity
+  and when editing existing references; Credit Note cancellation also uses
+  it to find the invoice to restore. The legacy lookup rejects multiple
+  invoice matches. Synthetic renumbering verified reversal of the linked
+  Credit Note and editing of the linked Debit Note without relinking them.
+
+  Modified backend/server.js, backend/p0Features.js and
+  backend/printLoadData.js. Tests: backend/integration/outstanding-integrity.test.js
+  and backend/test/print-load-data.test.js. 357 backend tests and both
+  disposable replica-set checks passed. Browser mutations, legacy movement
+  classification, historical packing reversals, MRP/period validation,
+  concurrent return allocation, and report synchronization remain open.
+
 Payment and opening-balance reversal
   Payment cancellation previously skipped missing purchases or clamped an
   insufficient allocation to zero. It now requires a sufficient balance on the
