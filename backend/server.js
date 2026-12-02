@@ -21048,6 +21048,19 @@ const SettleLoad =
   mongoose.models.T_SettleLoad ||
   mongoose.model("T_SettleLoad", settleLoadSchema);
 
+// The operation and its financial effects commit in the same transaction.
+const SettleLoadSaveOperation = mongoose.model("SettleLoadSaveOperation", new mongoose.Schema({
+  _id: String,
+  payloadHash: { type: String, required: true },
+  settlementId: { type: mongoose.Schema.Types.ObjectId, required: true },
+}, { timestamps: true }));
+
+const settlementOperationKey = (auth, operationId) => JSON.stringify([
+  auth.distributorId, auth.firmId, operationId,
+]);
+const validSettlementOperationId = (value) =>
+  typeof value === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value);
+
 const receiptSchema = new mongoose.Schema(
   {
     distributorId: String,
@@ -21225,10 +21238,28 @@ app.get("/api/reports/load-wise/:type", ensureConnection,
   });
 
 const saveLoadSettlement = (mode) => async (req, res) => {
-    const session =
-      await mongoose.startSession();
+    const startedAt = Date.now();
+    const operationId = mode === "save" ? req.get("Idempotency-Key") : undefined;
+    if (operationId !== undefined && !validSettlementOperationId(operationId)) {
+      return res.status(400).json({ success: false, message: "Invalid settlement operation ID." });
+    }
+    const operationKey = operationId && settlementOperationKey(req.auth, operationId);
+    const payloadHash = operationKey && crypto.createHash("sha256").update(JSON.stringify(req.body ?? null)).digest("hex");
+    let session;
+    let attempts = 0;
+    let transactionStartedAt;
 
     const saveSettlement = async () => {
+      attempts += 1;
+      if (operationKey) {
+        const operation = await SettleLoadSaveOperation.findById(operationKey).session(session).lean();
+        if (operation) {
+          if (operation.payloadHash !== payloadHash) {
+            throw Object.assign(new Error("This settlement operation was already used for different details."), { statusCode: 409 });
+          }
+          return { _id: operation.settlementId };
+        }
+      }
       const { distributorId, firmId } = req.auth;
 
       const scope = { distributorId, firmId };
@@ -21682,6 +21713,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
             0
         );
 
+      let receiptNumberFloor;
       for (const item of receiptItems) {
         const reference = `${item.billSeries}|${item.billNo}`;
         const previous = previousSnapshotByBill.get(reference);
@@ -21704,24 +21736,14 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         item.pendingAmount = pending;
         item.status = pending > 0 ? "Partial" : "Received";
         item.adjust = pending > 0 ? "N" : "Y";
-        let receiptNumber;
-        {
-          const lastReceipt =
-            await Receipt.findOne({
-              distributorId,
-              firmId,
-            })
-              .sort({
-                rno: -1,
-              })
-              .session(session)
-              .lean();
-
-          // Receipt numbers are unique within their receipt series, not the
-          // sales-bill series.  Using the bill series here could generate the
-          // same RC number for two different bill series in one settlement.
-          receiptNumber = await nextDocumentNumber({ distributorId, firmId, documentType: "RECEIPT", series: item.receiptSeries || "RC", documentDate: item.receiptDate || settlementDate, session, minimumValue: Number(lastReceipt?.rno || 0) });
+        if (receiptNumberFloor === undefined) {
+          const lastReceipt = await Receipt.findOne({ distributorId, firmId })
+            .sort({ rno: -1 }).select("rno").session(session).lean();
+          receiptNumberFloor = Number(lastReceipt?.rno || 0);
         }
+        // Each insert becomes visible to later reads inside this transaction.
+        const receiptNumber = await nextDocumentNumber({ distributorId, firmId, documentType: "RECEIPT", series: item.receiptSeries || "RC", documentDate: item.receiptDate || settlementDate, session, minimumValue: receiptNumberFloor });
+        receiptNumberFloor = Math.max(receiptNumberFloor, receiptNumber);
         item.receiptNo = String(receiptNumber);
 
         const savedReceipt = await Receipt.findOneAndUpdate(
@@ -22087,11 +22109,30 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         session,
       });
 
+      if (operationKey) {
+        await SettleLoadSaveOperation.create([{
+          _id: operationKey, payloadHash, settlementId: settleLoad._id,
+        }], { session });
+      }
       return settleLoad;
     };
 
+    const logOutcome = (status, outcome, category) => {
+      if (!operationId) return;
+      console.info(JSON.stringify({
+        event: "settlement.save", requestId: res.getHeader("X-Request-Id"), operationId,
+        distributorId: req.auth.distributorId, firmId: req.auth.firmId,
+        loadNo: /^\d{1,18}$/.test(String(req.body?.loadNo)) ? String(req.body.loadNo) : undefined,
+        durationMs: Date.now() - startedAt,
+        transactionMs: transactionStartedAt === undefined ? undefined : Date.now() - transactionStartedAt,
+        status, outcome, category, attempts,
+      }));
+    };
     try {
-      const settleLoad = await session.withTransaction(saveSettlement);
+      session = await mongoose.startSession();
+      transactionStartedAt = Date.now();
+      const settleLoad = await session.withTransaction(saveSettlement, operationId ? { writeConcern: { w: "majority" } } : undefined);
+      logOutcome(200, "committed");
       return res.json({
         success: true,
         message:
@@ -22099,21 +22140,40 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         data: settleLoad,
       });
     } catch (error) {
-      console.error(
-        "Settle Load transaction error:",
-        error
-      );
-
-      return res.status(error.statusCode || (error.code === 11000 ? 409 : 500)).json({
+      const status = error.statusCode || (error.code === 11000 ? 409 : 500);
+      const outcome = error.statusCode ? "rejected" : "unconfirmed";
+      logOutcome(status, outcome, error.code || error.name);
+      if (!operationId) console.error("Settle Load transaction error:", error);
+      return res.status(status).json({
         success: false,
+        ...(operationId && { outcome }),
         message:
-          error.message ||
+          (operationId && !error.statusCode ? "The settlement save could not be confirmed." : error.message) ||
           "Settle Load save failed",
       });
     } finally {
-      await session.endSession();
+      await session?.endSession();
     }
 };
+
+app.get(
+  "/api/settle-load/save-status/:operationId",
+  ensureConnection,
+  securityRouter.authorizeRequest("SALES", "SETTLE_LOAD", "add"),
+  async (req, res) => {
+    const { operationId } = req.params;
+    if (!validSettlementOperationId(operationId)) {
+      return res.status(400).json({ success: false, message: "Invalid settlement operation ID." });
+    }
+    const operation = await SettleLoadSaveOperation.findById(settlementOperationKey(req.auth, operationId))
+      .read("primary").readConcern("majority").lean();
+    res.set("Cache-Control", "no-store").json({
+      success: true,
+      committed: Boolean(operation),
+      ...(operation && { data: { _id: operation.settlementId } }),
+    });
+  },
+);
 
 app.post(
   "/api/settle-load/save",

@@ -20,6 +20,7 @@ import { showSuccessNotice } from "./components/SuccessNotice";
 import { businessDateIST } from "./utils/businessDate";
 import { entryDaysDateRange } from "./utils/entryDaysDateRange";
 import { escapeHtml } from "./utils/escapeHtml";
+import { submitSettleLoad } from "./utils/settleLoadSave";
 import { resolveInvoiceItemHsn } from "./utils/invoiceHsn";
 import {
   createSettleAdjustHeader,
@@ -12781,14 +12782,12 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       settleLoadSaveInFlight.current = true;
       setIsSavingSettleLoad(true);
 
-      const response = await secureFetch(
-        `${API_URL}/settle-load/save`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
+      const result = await submitSettleLoad({
+        fetch: secureFetch,
+        apiUrl: API_URL,
+        storage: localStorage,
+        scope: [distributorId, firmId, loadSeries, loadNo],
+        body: {
             distributorId,
             firmId,
             firmName,
@@ -12835,13 +12834,10 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
                 (item) => item.cancel === "Y"
               ).length,
             },
-          }),
-        }
-      );
+        },
+      });
 
-      const result = await response.json();
-
-      if (!response.ok || !result.success) {
+      if (!result.success) {
         setIsSavingSettleLoad(false);
         setTimeout(() => alert(result.message || "Failed to save Settle Load."), 0);
         return;
@@ -12894,7 +12890,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       );
 
       alert(
-        "Server not connected. No changes were saved."
+        "The settlement save could not be confirmed. Your entries are still here. Use Save again to check its status."
       );
     } finally {
       settleLoadSaveInFlight.current = false;
