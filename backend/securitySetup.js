@@ -630,16 +630,16 @@ export default function createSecuritySetupRouter(User) {
       operationPermissions[String(action).toLowerCase()] === true;
   };
 
-  const authorize = async (
+  const authorizeOneOf = async (
     distributorId,
     firmId,
     userId,
     role,
-    moduleCode,
-    operationCode,
-    action
+    alternatives
   ) => {
-    if (!distributorId || !firmId || !userId || !knownPermission(moduleCode, operationCode, action)) return false;
+    if (!distributorId || !firmId || !userId) return false;
+    const known = alternatives.filter(permission => knownPermission(...permission));
+    if (!known.length) return false;
 
     /*
      * Distributor Admin
@@ -659,20 +659,11 @@ export default function createSecuritySetupRouter(User) {
         isActive: true,
       }).lean();
 
-    if (!security) {
-      return checkPermission(createDefaultPermissions("USER"), moduleCode, operationCode, action);
-    }
-
-    return checkPermission(
-      {
-        ...security.permissions,
-        role,
-      },
-      moduleCode,
-      operationCode,
-      action
-    );
+    const effective = security ? { ...security.permissions, role } : createDefaultPermissions("USER");
+    return known.some(permission => checkPermission(effective, ...permission));
   };
+  const authorize = (distributorId, firmId, userId, role, moduleCode, operationCode, action) =>
+    authorizeOneOf(distributorId, firmId, userId, role, [[moduleCode, operationCode, action]]);
   /* =========================================================
      AUTHORIZATION MIDDLEWARE
   ========================================================= */
@@ -984,6 +975,7 @@ export default function createSecuritySetupRouter(User) {
 
   router.authorize =
     authorize;
+  router.authorizeOneOf = authorizeOneOf;
 
   router.checkPermission =
     checkPermission;

@@ -1,0 +1,26 @@
+workload,bills,receipts,metric,before,after,evidence
+Isolated prior bill-type phase,100,0,median_ms,149.5,88.8,Prior patch only
+Isolated prior bill-type phase,100,0,p95_ms,393.4,149.8,Prior patch only
+Isolated prior bill-type phase,100,0,update_commands,100,1,Prior patch only
+Current receipt loop per new receipt,,,redundant_invoice_reads,1,0,Source and focused allocation regression
+Disposable loopback partial cash,100,97,save_api_ms,2299.34,2970.12,One reconciled sample per variant
+Disposable loopback partial cash,100,97,save_and_status_ms,2305.48,2975.81,One reconciled sample per variant
+Disposable loopback partial cash,150,147,save_api_ms,,3048.40,One reconciled post-change sample
+Disposable loopback partial cash,150,147,save_and_status_ms,,3055.02,One reconciled post-change sample
+Disposable loopback partial cash,200,197,save_api_ms,,3007.79,One reconciled post-change sample
+Disposable loopback partial cash,200,197,save_and_status_ms,,3020.48,One reconciled post-change sample
+Full representative settlement,100,,p95_ms,,,Unmeasured
+Full representative settlement,150,,p95_ms,,,Unmeasured
+Full representative settlement,200,,p95_ms,,,Unmeasured
+Phase 2 stabilized local cash,100,97,save_and_status_median_ms,1800.11,775.29,Two reconciled samples per variant
+Phase 2 stabilized local cash,100,97,save_and_status_max_ms,2057.36,835.43,Two reconciled samples per variant
+Phase 2 stabilized local cash,100,97,transaction_median_ms,1786.5,751.5,Includes commit
+Phase 2 stabilized local cash,100,97,transaction_commands,986,218,Driver events including commit
+Phase 2 stabilized local cash,50,47,save_and_status_ms,,1041.81,One reconciled sample
+Phase 2 stabilized local cash,50,47,transaction_commands,,118,Driver events including commit
+Phase 2 stabilized local cash,150,147,save_and_status_ms,,1785.70,One reconciled sample
+Phase 2 stabilized local cash,150,147,transaction_commands,,321,Driver events including commit
+Phase 2 stabilized local cash,200,197,save_and_status_ms,,1184.55,One reconciled sample
+Phase 2 stabilized local cash,200,197,transaction_commands,,421,Driver events including commit
+Phase 2 relay configured at 10 ms,100,97,save_and_status_ms,,7214.56,One sample with 28.84 ms mean dominant command duration
+Phase 2 relay configured at 30 ms,100,97,save_and_status_ms,,13710.52,One sample with 58.01 ms mean dominant command duration

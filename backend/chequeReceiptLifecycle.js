@@ -48,12 +48,14 @@ export const findChequeBankAccount = async (auth, bankKey, session) => {
   return accounts.length === 1 ? accounts[0] : null;
 };
 
-export const resolveChequeHouseBank = async (auth, receipt, session) => {
+export const resolveChequeHouseBank = async (auth, receipt, session, validatedHouseBanks) => {
   const bank = clean(receipt.bankCash);
+  if (validatedHouseBanks?.has(bank)) return bank;
   if (!await findChequeBankAccount(auth, bank, session)) {
     throw Object.assign(new Error(`${receiptChequeLabel(receipt)}: map the receipt to one active house bank in this firm.`), { statusCode: 422 });
   }
   // Reconciliation and the existing receipt journal both use the recorded bank key.
+  validatedHouseBanks?.add(bank);
   return bank;
 };
 
@@ -63,8 +65,18 @@ export const appendChequeEvent = (req, values, session) => ChequeLifecycleEvent.
   userId: req.auth.userId,
 }], { session });
 
+export async function flushNewReceiptCheques(pendingCheques, session) {
+  if (!pendingCheques.length) return;
+  const instruments = await ChequeInstrument.insertMany(pendingCheques.map(({ instrument }) => instrument), { ordered: true, session });
+  const events = await ChequeLifecycleEvent.insertMany(pendingCheques.map(({ event }) => event), { ordered: true, session });
+  if (instruments.length !== pendingCheques.length || events.length !== pendingCheques.length) {
+    throw new Error("Incomplete settlement cheque posting.");
+  }
+  pendingCheques.length = 0;
+}
+
 export const createHeldChequeInstrument = async (req, receipt, session, {
-  status = "HELD", eventType = "RECEIVED", reason = "",
+  status = "HELD", eventType = "RECEIVED", reason = "", validatedHouseBanks, newlyInsertedReceipt = false, pendingCheques,
 } = {}) => {
   if (!receiptHasCheque(receipt)) {
     if (clean(receipt.chequeNo) && !isNonChequePayment(receipt)) {
@@ -80,16 +92,28 @@ export const createHeldChequeInstrument = async (req, receipt, session, {
     throw new Error("Cheque instrument creation requires the receipt tenant transaction.");
   }
   const filter = { ...scope, sourceReceiptId: receipt._id };
-  const existing = await ChequeInstrument.findOne(filter).session(session);
-  if (existing) return existing;
-  const bank = await resolveChequeHouseBank(req.auth, receipt, session);
-  const [instrument] = await ChequeInstrument.create([{
+  if (!newlyInsertedReceipt) {
+    const existing = await ChequeInstrument.findOne(filter).session(session);
+    if (existing) return existing;
+  }
+  const bank = await resolveChequeHouseBank(req.auth, receipt, session, validatedHouseBanks);
+  const instrumentData = {
     ...filter, houseBankAccountId: bank, status, accountingMode: "LEGACY_BANK_POSTED",
-  }], { session });
-  await appendChequeEvent(req, {
-    chequeInstrumentId: instrument._id, eventType, toStatus: status,
+  };
+  const eventData = () => ({
+    eventType, toStatus: status,
     effectiveDate: eventType === "RECEIVED" ? String(receipt.receiptDate || businessDateIST()) : businessDateIST(),
     reason,
-  }, session);
+  });
+  if (newlyInsertedReceipt && pendingCheques) {
+    const createdAt = new Date();
+    const instrument = new ChequeInstrument({ ...instrumentData, createdAt, updatedAt: createdAt });
+    pendingCheques.push({ instrument, event: {
+      ...eventData(), ...scope, userId: req.auth.userId, chequeInstrumentId: instrument._id, createdAt,
+    } });
+    return instrument;
+  }
+  const [instrument] = await ChequeInstrument.create([instrumentData], { session });
+  await appendChequeEvent(req, { ...eventData(), chequeInstrumentId: instrument._id }, session);
   return instrument;
 };

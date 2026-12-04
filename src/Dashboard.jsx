@@ -1,6 +1,8 @@
-﻿// Dashboard.jsx
+// Dashboard.jsx
 import React, { lazy, Suspense, useState, useRef, useEffect, useCallback } from 'react';
-import { isBoxLikeSalesUnit, salesBillingHeaderError } from "../shared/salesBillingRules.js";
+import { isBoxLikeSalesUnit, salesBillingHeaderError, salesLineQuantities } from "../shared/salesBillingRules.js";
+import { purchaseUnitFactor } from "../shared/purchaseUnits.js";
+import { calculatePurchaseFinancials } from "../backend/financialValidation.js";
 import { salesLoadStatus } from "../shared/salesLoadStatus.js";
 import { createPortal } from "react-dom";
 import './Dashboard.css';
@@ -407,6 +409,30 @@ const getReportCatalogCategory = (report) => {
   if (report.category === "Financial") return report.name === "Find Cheque Details" ? "banking" : "financial";
 
   return "other";
+};
+
+const purchaseUsesUnitBasis = (unit, basicUnit) => {
+  const selected = String(unit || "").trim().toUpperCase();
+  const basic = String(basicUnit || "").trim().toUpperCase();
+  return Boolean(basic && (selected === basic || ["BOX", "INBOX", "INNER"].includes(selected)));
+};
+
+const purchaseFormUnitBasis = (item, basicUnit) => ({
+  basicUnit,
+  enteredQuantity: Number(item.quantity || item.qty || 0),
+  enteredRate: Number(item.purRate || item.purchaseRate || item.rate || 0),
+  rateBasis: item.purchaseUnitBasis?.rateBasis || "BASIC",
+});
+
+const purchaseBillingQuantity = (item) => {
+  const quantity = Number(item.quantity ?? item.qty ?? 0) || 0;
+  if (!purchaseUsesUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit) ||
+    item.purchaseUnitBasis?.rateBasis === "SELECTED") return quantity;
+  try {
+    return quantity * purchaseUnitFactor(item.unitId ?? item.unit, item.purchaseBasicUnit, item);
+  } catch {
+    return 0;
+  }
 };
 
 const Dashboard = ({ onLogout }) => {
@@ -3544,7 +3570,8 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       ) || 1;
 
       // Rates are saved per basic piece; box and bag quantities use the pack size.
-      const rateQuantity = boxLikeUnit ? qty * pack : qty;
+      const rateQuantity = item.salesUnitBasis?.rateBasis === "SELECTED" ? qty
+        : item.salesUnitBasis?.basicQuantity ?? (boxLikeUnit ? qty * pack : qty);
 
       const rate = Number(
         getInvoiceValue(item, ["rate", "Rate", "salesRate"], 0)
@@ -3569,24 +3596,24 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       const storedGrossAmount = Number(
         getInvoiceValue(
           item,
-          ["grossAmount", "GrossAmount", "gross"],
+          item.salesUnitBasis ? ["grossAmt", "grossAmount", "GrossAmount", "gross"] : ["grossAmount", "GrossAmount", "gross"],
           rateQuantity * rate
         )
       );
 
-      const grossAmount = boxLikeUnit
+      const grossAmount = boxLikeUnit && !item.salesUnitBasis
         ? rateQuantity * rate
         : storedGrossAmount;
 
       const storedTaxableAmount = Number(
         getInvoiceValue(
           item,
-          ["taxableAmount", "taxable", "TaxableAmount"],
+          item.salesUnitBasis ? ["taxable", "taxableAmount", "TaxableAmount"] : ["taxableAmount", "taxable", "TaxableAmount"],
           grossAmount - schemeAmount - cashDiscountAmount
         )
       );
 
-      const taxableAmount = boxLikeUnit
+      const taxableAmount = boxLikeUnit && !item.salesUnitBasis
         ? grossAmount - schemeAmount - cashDiscountAmount
         : storedTaxableAmount;
 
@@ -3641,7 +3668,11 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         )
       );
 
-      if (boxLikeUnit) {
+      if (item.salesUnitBasis) {
+        cgstAmount = Number(item.cgst ?? cgstAmount);
+        sgstAmount = Number(item.sgst ?? sgstAmount);
+        igstAmount = Number(item.igst ?? igstAmount);
+      } else if (boxLikeUnit) {
         const gstPercent = Number(
           getInvoiceValue(
             item,
@@ -3791,12 +3822,13 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
         igstAmount,
 
-        netAmount: boxLikeUnit
+        netAmount: boxLikeUnit && !item.salesUnitBasis
           ? taxableAmount + cgstAmount + sgstAmount + igstAmount
           : Number(
             getInvoiceValue(
               item,
-              ["netAmount", "NetAmount", "netAmt", "NetAmt", "lineNetAmount", "LineNetAmount", "amount", "Amount"],
+              item.salesUnitBasis ? ["amount", "netAmount", "NetAmount"] :
+                ["netAmount", "NetAmount", "netAmt", "NetAmt", "lineNetAmount", "LineNetAmount", "amount", "Amount"],
               taxableAmount + cgstAmount + sgstAmount + igstAmount
             )
           ),
@@ -8412,6 +8444,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
   const [createLoadDateRangeChanged, setCreateLoadDateRangeChanged] = useState(false);
   const [settleLoadSaved, setSettleLoadSaved] = useState(false);
   const [isSavingSettleLoad, setIsSavingSettleLoad] = useState(false);
+  const [isConfirmingSettleLoad, setIsConfirmingSettleLoad] = useState(false);
   const settleLoadSaveInFlight = useRef(false);
   const unfinishedSettleLoad = useRef(false);
   const [settleLoadListData, setSettleLoadListData] = useState([]);
@@ -8510,12 +8543,25 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
   // Add this state with other state declarations (around line 50-60)
   const [showReceiptModal, setShowReceiptModal] = useState(false);
   const [currentReceiptItem, setCurrentReceiptItem] = useState(null);
+  const [receiptDetailsLoading, setReceiptDetailsLoading] = useState(false);
+  const receiptRequest = useRef(null);
+  const settleAdjustRequest = useRef(null);
+  const [settleAdjustLoading, setSettleAdjustLoading] = useState(false);
+  const closeSettlementReceipt = () => {
+    receiptRequest.current?.abort();
+    receiptRequest.current = null;
+    setShowReceiptModal(false);
+  };
   const [receiptLookups, setReceiptLookups] = useState({ customerBanks: [], otherAccounts: [], salesmen: [] });
-  const loadReceiptLookups = async () => {
-    const response = await secureFetch(`${API_URL}/receipt/lookups`, { cache: "no-store" });
+  const loadReceiptLookups = async (signal) => {
+    const { distributorId, firmId } = getFirmSession();
+    const response = await secureFetch(`${API_URL}/receipt/lookups`, { cache: "no-store", signal });
     const result = await response.json();
     if (!response.ok || !result.success) throw new Error(result.message || "Unable to load receipt details.");
-    setReceiptLookups({ customerBanks: result.customerBanks || [], otherAccounts: result.otherAccounts || [], salesmen: result.salesmen || [] });
+    const currentScope = getFirmSession();
+    if (!signal?.aborted && currentScope.distributorId === distributorId && currentScope.firmId === firmId) {
+      setReceiptLookups({ customerBanks: result.customerBanks || [], otherAccounts: result.otherAccounts || [], salesmen: result.salesmen || [] });
+    }
   };
   const [receiptFormData, setReceiptFormData] = useState({
     // Receipt Header
@@ -10713,6 +10759,78 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     narration: ''
   });
   const [settleLoadItems, setSettleLoadItems] = useState([]);
+  const currentSettlementDraft = useRef(null);
+  useEffect(() => {
+    currentSettlementDraft.current = {
+      form: settleLoadFormData, items: settleLoadItems,
+      visible: showSettleLoad && activeSubMenu === "Settle Load",
+    };
+  }, [settleLoadFormData, settleLoadItems, showSettleLoad, activeSubMenu]);
+  const [settlePostedReceipts, setSettlePostedReceipts] = useState(null);
+  const { loadSeries: receiptLoadSeries, loadNo: receiptLoadNo } = settleLoadFormData;
+  useEffect(() => {
+    return () => {
+      receiptRequest.current?.abort();
+      settleAdjustRequest.current?.abort();
+    };
+  }, [showSettleLoad, receiptLoadSeries, receiptLoadNo, activeSubMenu]);
+
+  useEffect(() => {
+    if (!showSettleLoad || !receiptLoadNo) return;
+    const controller = new AbortController();
+    let inFlight = false;
+    let refreshQueued = false;
+    const refresh = async () => {
+      if (document.hidden || controller.signal.aborted) return;
+      if (inFlight) {
+        refreshQueued = true;
+        return;
+      }
+      inFlight = true;
+      const params = new URLSearchParams({ loadSeries: receiptLoadSeries, loadNo: receiptLoadNo });
+      try {
+        const response = await secureFetch(`${API_URL}/settle-load/posted-receipts?${params}`, {
+          signal: controller.signal,
+        });
+        const result = await response.json();
+        if (response.ok && result.success && !controller.signal.aborted) {
+          setSettlePostedReceipts({ series: receiptLoadSeries, no: receiptLoadNo, posted: result.posted });
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) console.error("Failed to refresh settlement receipts:", error);
+      } finally {
+        inFlight = false;
+        if (refreshQueued) {
+          refreshQueued = false;
+          void refresh();
+        }
+      }
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 5000);
+    const receiptChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel("erp:receipt-committed") : null;
+    if (receiptChannel) receiptChannel.onmessage = refresh;
+    window.addEventListener("erp:receipt-committed", refresh);
+    window.addEventListener("erp:settlement-committed", refresh);
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      controller.abort();
+      receiptChannel?.close();
+      window.clearInterval(timer);
+      window.removeEventListener("erp:receipt-committed", refresh);
+      window.removeEventListener("erp:settlement-committed", refresh);
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [showSettleLoad, receiptLoadSeries, receiptLoadNo]);
+
+  const getSettlePostedReceipt = (item) => {
+    if (settlePostedReceipts?.series !== receiptLoadSeries || settlePostedReceipts?.no !== receiptLoadNo) return undefined;
+    const series = String(item.billSeries || item.BillSeries || "").trim();
+    const number = Number(item.billNo || item.BillNo);
+    return settlePostedReceipts.posted[`${series}|${number}`];
+  };
   const [settleLoadSummary, setSettleLoadSummary] = useState({
     // Left Summary Fields
     totalBills: 0,
@@ -11424,7 +11542,9 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
           0
         ),
 
-        salesman: item.salesman || item.Salesman || item.salesmanName || item.SalesmanName || "",
+        salesman: item.salesmanName || item.SalesmanName || item.salesman || item.Salesman || "",
+        salesmanCode: item.salesmanCode || item.SalesmanCode || "",
+        salesmanName: item.salesmanName || item.SalesmanName || "",
         transferToNextLoad: item.transferToNextLoad || false,
       }));
 
@@ -11692,22 +11812,14 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     setSettleLoadItems(updatedItems);
     calculateSettleLoadSummary(updatedItems);
   };
-  const bankCashAccounts = receiptLookups.otherAccounts.filter((acc) => {
+  const receiptModalLookups = receiptDetailsLoading
+    ? { customerBanks: [], otherAccounts: [], salesmen: [] }
+    : receiptLookups;
+  const bankCashAccounts = receiptModalLookups.otherAccounts.filter((acc) => {
     const group = String(acc.accountGroup || "").trim().toUpperCase();
     return group === "BANK ACCOUNTS";
   });
-  const getNextReceiptNo = async () => {
-    const { distributorId, firmId } = getFirmSession();
-
-    const res = await secureFetch(
-      `${API_URL}/receipt/next-no?distributorId=${distributorId}&firmId=${firmId}`
-    );
-
-    const result = await res.json();
-    return result.success ? String(result.nextReceiptNo) : "";
-  };
-
-  const getBillPendingAmount = async (item) => {
+  const getBillPendingAmount = async (item, signal) => {
     const { distributorId, firmId } = getFirmSession();
 
     const params = new URLSearchParams({
@@ -11718,7 +11830,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       billAmount: String(item.billAmount || 0),
     });
 
-    const res = await secureFetch(`${API_URL}/receipt/bill-balance?${params.toString()}`);
+    const res = await secureFetch(`${API_URL}/receipt/bill-balance?${params.toString()}`, { signal });
     const result = await res.json();
 
     if (!res.ok || !result.success) {
@@ -11734,9 +11846,12 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       event.stopPropagation();
     }
 
-    if (isFormReadOnly || !currentReceiptItem) return;
+    if (isFormReadOnly || !currentReceiptItem || receiptDetailsLoading) return;
 
     const { index, item } = currentReceiptItem;
+    const request = receiptRequest.current;
+    if (!request || request.signal.aborted) return;
+    const { distributorId, firmId } = getFirmSession();
 
     if (isSettleLoadItemFinalized(item, { allowBillEdit: true })) {
       alert(
@@ -11780,11 +11895,15 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
     let availablePendingAmount;
     try {
-      availablePendingAmount = Math.max(await getBillPendingAmount(item) - alreadyReceived, 0);
+      availablePendingAmount = Math.max(await getBillPendingAmount(item, request.signal) - alreadyReceived, 0);
     } catch (error) {
+      if (request.signal.aborted) return;
       alert(error.message || "Unable to check the bill balance. Please try again.");
       return;
     }
+    const currentScope = getFirmSession();
+    if (request.signal.aborted || receiptRequest.current !== request ||
+        currentScope.distributorId !== distributorId || currentScope.firmId !== firmId) return;
 
     if (finalReceiptAmount <= 0) {
       alert("Receipt amount must be greater than 0.");
@@ -11814,6 +11933,33 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         : receiptFormData.ourBankAccount ||
         receiptFormData.bankName ||
         "";
+    const selectedSalesman = receiptLookups.salesmen.find((salesman) =>
+      [
+        salesman.salesmanCode,
+        salesman.code,
+        salesman.salesmanName,
+        salesman.name,
+      ].some((candidate) =>
+        String(candidate || "").trim().toLowerCase() ===
+        String(receiptFormData.salesman || "").trim().toLowerCase()
+      )
+    );
+    const enteredSalesman = String(receiptFormData.salesman || "").trim();
+    const currentSalesmanCode = String(
+      currentReceiptItem.item.salesmanCode ||
+      currentReceiptItem.item.SalesmanCode ||
+      ""
+    ).trim();
+    const selectedSalesmanName =
+      selectedSalesman?.salesmanName ||
+      selectedSalesman?.name ||
+      receiptFormData.salesmanName ||
+      currentReceiptItem.item.salesmanName ||
+      currentReceiptItem.item.SalesmanName ||
+      (enteredSalesman &&
+      enteredSalesman.toLowerCase() !== currentSalesmanCode.toLowerCase()
+        ? enteredSalesman
+        : "");
 
     const updatedItems = settleLoadItems.map(
       (currentBill, billIndex) => {
@@ -11872,14 +12018,20 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
           micr: receiptFormData.micr || "",
 
           salesman:
-            receiptLookups.salesmen.find((s) =>
-              [s.salesmanCode, s.code, s.salesmanName, s.name].some((candidate) =>
-                String(candidate || "").trim().toLowerCase() === String(receiptFormData.salesman || "").trim().toLowerCase()
-              )
-            )?.salesmanName ||
-            receiptFormData.salesman ||
+            selectedSalesmanName ||
+            enteredSalesman ||
             currentBill.salesman ||
+            currentSalesmanCode,
+
+          salesmanCode:
+            selectedSalesman?.salesmanCode ||
+            selectedSalesman?.code ||
+            receiptFormData.salesmanCode ||
+            currentBill.salesmanCode ||
             "",
+
+          salesmanName:
+            selectedSalesmanName,
 
           receiptNarration:
             receiptFormData.narration || "",
@@ -11904,11 +12056,16 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     setSettleLoadItems(updatedItems);
     calculateSettleLoadSummary(updatedItems);
 
-    setShowReceiptModal(false);
+    closeSettlementReceipt();
     setCurrentReceiptItem(null);
   };
   const handleSettleAdjustEdit = async (item) => {
     if (isFormReadOnly) return;
+    settleAdjustRequest.current?.abort();
+    const request = new AbortController();
+    const { signal } = request;
+    settleAdjustRequest.current = request;
+    setSettleAdjustLoading(true);
     try {
       const { distributorId, firmId } = getFirmSession();
 
@@ -11919,34 +12076,31 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         billNo: item.billNo || "",
       });
 
-      const res = await secureFetch(`${API_URL}/sales/bill?${params.toString()}`);
+      const res = await secureFetch(`${API_URL}/sales/bill?${params.toString()}`, { signal });
       const result = await res.json();
+      if (signal.aborted) return;
 
       if (!res.ok || !result.success) {
         return alert(result.message || "Sales bill not found");
       }
 
       const bill = result.bill;
-      setEditingInvoiceId(bill._id);
-      setEditingLoadedSalesBill(isSalesBillAssignedToLoad(bill));
-      setOriginalEditingPartyCode(
-        String(
-          bill.PartyCode ||
-          bill.partyCode ||
-          ""
-        ).trim()
-      );
-
       const companyCode = bill.CompanyCode || "";
       const companyName = bill.CompanyName || "";
 
       const [partyMapRes, salesmanMapRes] = await Promise.all([
-        secureFetch(`${API_URL}/area-to-party-mappings?distributorId=${encodeURIComponent(distributorId)}&firmId=${encodeURIComponent(firmId)}&companyCode=${encodeURIComponent(companyCode)}`),
-        secureFetch(`${API_URL}/salesman-area-mappings?distributorId=${encodeURIComponent(distributorId)}&firmId=${encodeURIComponent(firmId)}&companyCode=${encodeURIComponent(companyCode)}`),
+        secureFetch(`${API_URL}/area-to-party-mappings?distributorId=${encodeURIComponent(distributorId)}&firmId=${encodeURIComponent(firmId)}&companyCode=${encodeURIComponent(companyCode)}`, { signal }),
+        secureFetch(`${API_URL}/salesman-area-mappings?distributorId=${encodeURIComponent(distributorId)}&firmId=${encodeURIComponent(firmId)}&companyCode=${encodeURIComponent(companyCode)}`, { signal }),
       ]);
 
       const partyMapResult = await partyMapRes.json();
       const salesmanMapResult = await salesmanMapRes.json();
+      const currentScope = getFirmSession();
+      if (signal.aborted || currentScope.distributorId !== distributorId || currentScope.firmId !== firmId) return;
+      if (!partyMapRes.ok || !salesmanMapRes.ok) throw new Error("Unable to load adjustment mappings.");
+      setEditingInvoiceId(bill._id);
+      setEditingLoadedSalesBill(isSalesBillAssignedToLoad(bill));
+      setOriginalEditingPartyCode(String(bill.PartyCode || bill.partyCode || "").trim());
 
       let partyMappings = partyMapResult.mappings || [];
       const salesmanMappings = salesmanMapResult.mappings || [];
@@ -12285,8 +12439,11 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       setOpenFormFor("Billing");
       setActiveSubMenu("Billing");
     } catch (err) {
+      if (signal.aborted) return;
       console.error(err);
       alert("Server not connected. Bill edit failed.");
+    } finally {
+      if (settleAdjustRequest.current === request) setSettleAdjustLoading(false);
     }
   };
   const calculateSettleLoadSummary = (items) => {
@@ -12412,7 +12569,9 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         billNo: b.BillNo || b.billNo || "",
         partyCode: b.PartyCode || b.partyCode || "",
         partyName: b.PartyName || b.partyName || "",
-        salesman: b.SalesmanName || b.SalesmanCode || b.salesman || "",
+        salesman: b.SalesmanName || b.salesmanName || b.salesman || b.SalesmanCode || b.salesmanCode || "",
+        salesmanCode: b.SalesmanCode || b.salesmanCode || "",
+        salesmanName: b.SalesmanName || b.salesmanName || "",
         area: b.AreaName || b.area || "",
         billAmount: Number(b.Amount || b.billAmount || b.NetAmount || b.netAmount || 0),
       }));
@@ -12573,6 +12732,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     const status = String(item.status || "").trim().toLowerCase();
 
     return (
+      getSettlePostedReceipt(item)?.external === true ||
       (item.billAmountUpdated === true && !allowBillEdit) ||
       item.cancel === "Y" ||
       item.pending === "Y" ||
@@ -12679,7 +12839,18 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
               "",
 
             salesman:
+              item.salesmanName ||
+              item.SalesmanName ||
               item.salesman ||
+              item.Salesman ||
+              "",
+
+            salesmanCode:
+              item.salesmanCode ||
+              item.SalesmanCode ||
+              "",
+
+            salesmanName:
               item.salesmanName ||
               item.SalesmanName ||
               "",
@@ -12787,6 +12958,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         apiUrl: API_URL,
         storage: localStorage,
         scope: [distributorId, firmId, loadSeries, loadNo],
+        onConfirming: () => setIsConfirmingSettleLoad(true),
         body: {
             distributorId,
             firmId,
@@ -12836,6 +13008,15 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
             },
         },
       });
+
+      const currentScope = getFirmSession();
+      const draft = currentSettlementDraft.current;
+      if (!draft?.visible || currentScope.distributorId !== distributorId || currentScope.firmId !== firmId) return;
+      if (result.success && (draft.form !== settleLoadFormData || draft.items !== settleLoadItems)) {
+        window.dispatchEvent(new Event("erp:settlement-committed"));
+        alert("The submitted settlement was saved. Your newer edits are still open.");
+        return;
+      }
 
       if (!result.success) {
         setIsSavingSettleLoad(false);
@@ -12895,6 +13076,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     } finally {
       settleLoadSaveInFlight.current = false;
       setIsSavingSettleLoad(false);
+      setIsConfirmingSettleLoad(false);
     }
   };
 
@@ -13381,6 +13563,8 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         partyCode: b.partyCode || "",
         partyName: b.partyName || "",
         salesman: b.salesman || "",
+        salesmanCode: b.salesmanCode || "",
+        salesmanName: b.salesmanName || "",
 
         billType: b.billType || "Credit",
         originalBillAmount: Number(b.originalBillAmount ?? b.billAmount ?? 0),
@@ -21013,7 +21197,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     const recalculatedItems =
       invoiceItems.map((item) => {
         const totalQty =
-          getSalesItemTotalQty(item);
+          getSalesItemBillableQty(item);
 
         const rate =
           Number(item.rate || 0);
@@ -21467,6 +21651,8 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
   }, [invoiceItems]);
 
   const getSalesItemTotalQty = (item) => {
+    const quantities = getSalesFormQuantities(item);
+    if (quantities) return quantities.stock;
     const qty = Number(item.qty || 0);
     const free = Number(item.free || 0);
     const boxPack = Number(item.boxPack || 1);
@@ -21479,6 +21665,27 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
     return qty + free;
   };
+
+  const editingConvertedSale = editingInvoiceId && invoiceItems.some((row) => row.salesUnitBasis);
+  const getSalesFormBasis = (item) => {
+    if (item.salesUnitBasis) return item.salesUnitBasis;
+    if (activeSubMenu === "Quotation" || !item.salesProductBasicUnit) return undefined;
+    if (editingInvoiceId && !editingConvertedSale) return undefined;
+    return { basicUnit: item.salesProductBasicUnit, rateBasis: "BASIC" };
+  };
+
+  const getSalesFormQuantities = (item) => {
+    const basis = getSalesFormBasis(item);
+    if (!basis) return undefined;
+    try {
+      return salesLineQuantities(item, basis);
+    } catch {
+      return { stock: 0, billed: 0 };
+    }
+  };
+
+  const getSalesItemBillableQty = (item) =>
+    getSalesFormQuantities(item)?.billed ?? getSalesItemTotalQty(item);
 
   /* =========================================================
   SALES VAT / GST CALCULATION HELPERS
@@ -21702,7 +21909,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     };
 
     const totalQty =
-      getSalesItemTotalQty(row);
+      getSalesItemBillableQty(row);
 
     const rate =
       Number(row.rate || 0);
@@ -21867,7 +22074,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         };
 
         const totalQty =
-          getSalesItemTotalQty(row);
+          getSalesItemBillableQty(row);
 
         const gross =
           invoiceRound(
@@ -22362,7 +22569,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     };
 
     const totalQty =
-      getSalesItemTotalQty(row);
+      getSalesItemBillableQty(row);
 
     const rate =
       Number(row.rate || 0);
@@ -22593,7 +22800,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
               invType.includes("IGST");
 
             const qty =
-              getSalesItemTotalQty(
+              getSalesItemBillableQty(
                 updatedItem
               );
 
@@ -22965,7 +23172,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
     safeItems.forEach((item) => {
       const totalQty =
-        getSalesItemTotalQty(item);
+        getSalesItemBillableQty(item);
 
       const rate =
         Number(item.rate || 0);
@@ -24710,6 +24917,8 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         product.basicUnit ||
         product.BasicUnit ||
         "PCS",
+      salesProductBasicUnit: product.basicUnit || product.BasicUnit || "",
+      salesUnitBasis: undefined,
 
       boxPack: Number(
         product.boxPack ||
@@ -25298,9 +25507,16 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
           const finalQty = Number(item.qty ?? item.quantity ?? item.Qty ?? 0);
           const finalFree = Number(item.free ?? item.Free ?? 0);
           const finalHsn = getInvoiceItemHsnCode(item);
+          const salesUnitBasis = getSalesFormBasis(item);
+          if (!editingInvoiceId && !salesUnitBasis) {
+            throw new Error("Select each product from Product Master before saving its sales unit.");
+          }
+          if (salesUnitBasis) salesLineQuantities(item, salesUnitBasis);
 
           return {
             ...item,
+            salesProductBasicUnit: undefined,
+            salesUnitBasis: salesUnitBasis ? { basicUnit: salesUnitBasis.basicUnit, rateBasis: salesUnitBasis.rateBasis } : undefined,
             unit: item.units || item.unit || "PCS",
             productCode:
               item.productCode ||
@@ -25441,7 +25657,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
 
             const grossAmount =
               invoiceRound(
-                getSalesItemTotalQty(item) *
+                getSalesItemBillableQty(item) *
                 Number(item.rate || 0)
               );
 
@@ -25709,6 +25925,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
 
 
       const salesData = {
+        ...(!editingInvoiceId ? { salesUnitVersion: 1 } : {}),
         distributorId,
         firmId,
         firmName,
@@ -25881,7 +26098,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         {
           method: isEditMode ? "PUT" : "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(salesData),
+          body: JSON.stringify(isSettleAdjustMode ? { ...salesData, settleLoadAdjustment: true } : salesData),
         }
       );
 
@@ -26087,6 +26304,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         return;
       }
 
+      window.dispatchEvent(new Event("erp:stock-committed"));
       showSuccessNotice(
         isEditMode
           ? "Sales bill updated successfully!"
@@ -28222,8 +28440,6 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
 
     const invType = (supplierAccount?.invType || 'TAXABLE').toUpperCase();
     const taxOn = (supplierAccount?.taxOn || 'SRATE').toUpperCase();
-    const unit = String(newItems[index].unitId || "PCS").toLowerCase();
-
     const recalculateItem = (item) => {
       // Get quantity and unit
       let qty = parseFloat(item.quantity) || 0;
@@ -28233,9 +28449,12 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       const inboxPack = parseFloat(item.inboxPack) || 1;
 
       // If unit is BOX, calculate based on box pack
-      if (unit === "box") {
+      const unit = String(item.unitId || "PCS").toLowerCase();
+      if (item.purchaseBasicUnit) {
+        qty = purchaseBillingQuantity(item);
+      } else if (!editingPurchaseId && unit === "box") {
         qty = qty * boxPack;
-      } else if (unit === "inbox") {
+      } else if (!editingPurchaseId && unit === "inbox") {
         qty = qty * inboxPack;
       }
 
@@ -28414,12 +28633,14 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
               1
             ) || 1;
 
-          if (unit === "box") {
+          if (item.purchaseBasicUnit) {
+            qty = purchaseBillingQuantity(item);
+          } else if (!editingPurchaseId && unit === "box") {
             qty *= boxPack;
-          } else if (
+          } else if (!editingPurchaseId && (
             unit === "inbox" ||
             unit === "inner"
-          ) {
+          )) {
             qty *= inboxPack;
           }
 
@@ -28621,6 +28842,33 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       const netAmt =
         afterDiBc3 + rounding;
 
+      let authoritativePreview;
+      const activeItems = items.filter((item) => item.productCode || item.productId || item.code);
+      if (invType === "TAXABLE" && ["SRATE", "PRATE", "PURCHASE_RATE"].includes(taxOn) &&
+        activeItems.some((item) => purchaseUsesUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit)) &&
+        activeItems.every((item) => !item.grossAmountManuallyEdited && Number(item.purRate || 0) > 0)) {
+        try {
+          authoritativePreview = calculatePurchaseFinancials({ ...purchaseFormData, isIgst: isIgstPurchase ? "Y" : "N" },
+            activeItems.map((item) => ({
+              ...item,
+              purchaseUnitBasis: purchaseUsesUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit)
+                ? purchaseFormUnitBasis(item, item.purchaseBasicUnit) : undefined,
+            })), { purchaseUnitConversion: true });
+        } catch {
+          // Incomplete draft lines retain the existing form preview until they can be validated.
+        }
+      }
+      if (authoritativePreview) {
+        const calculatedByItem = new Map(activeItems.map((item, index) => [item, authoritativePreview.items[index]]));
+        for (const [index, item] of items.entries()) {
+          const calculated = calculatedByItem.get(item);
+          if (!calculated) continue;
+          for (const key of ["grossAmount", "taxable", "cgst", "sgst", "igst", "amount"]) {
+            recalculatedItems[index][key] = calculated[key].toFixed(2);
+          }
+        }
+      }
+
       setPurchaseItems(
         (currentItems) => {
           /*
@@ -28694,11 +28942,16 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
               0,
               netAmt
             ).toFixed(2),
+          ...(authoritativePreview ? Object.fromEntries(
+            ["mrpTotal", "grossAmount", "taxableAmount", "tcbAmount", "qbtAmt", "cgstAmt", "sgstAmt", "igstAmt", "netAmt"]
+              .map((key) => [key, authoritativePreview[key].toFixed(2)])
+          ) : {}),
         })
       );
     },
     [
       purchaseItems,
+      editingPurchaseId,
       purchaseFormData.supplier,
       purchaseFormData.isIgst,
       purchaseFormData.diBc1,
@@ -29047,6 +29300,8 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         product.unit ||
         product.Unit ||
         "PCS",
+      purchaseBasicUnit: product.basicUnit || "",
+      purchaseUnitBasis: undefined,
 
       salesRate:
         product.salesRate ??
@@ -29667,9 +29922,13 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
 
           return productValue !== "" && (qty > 0 || rate > 0 || mrp > 0);
         })
-        .map((item, index) => ({
+        .map(({ purchaseBasicUnit, ...item }, index) => ({
           ...item,
           sr: index + 1,
+          purchaseUnitBasis: undefined,
+          ...(purchaseBasicUnit && purchaseUsesUnitBasis(item.unitId ?? item.unit, purchaseBasicUnit) ? {
+            purchaseUnitBasis: purchaseFormUnitBasis(item, purchaseBasicUnit),
+          } : {}),
           quantity: Number(item.quantity || item.qty || 0),
           free: Number(item.free || 0),
           mrp: Number(item.mrp || 0),
@@ -29710,6 +29969,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
 
       const purchaseData = {
         ...purchaseFormData,
+        ...(!editingPurchaseId ? { purchaseUnitVersion: 1 } : {}),
         distributorId,
         firmId,
         firmName,
@@ -29756,6 +30016,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         return;
       }
 
+      window.dispatchEvent(new Event("erp:stock-committed"));
       showSuccessNotice(isEditMode ? "Purchase updated successfully!" : "Purchase saved successfully!");
       /*
   * A new Purchase is sorted at the top,
@@ -44798,7 +45059,7 @@ else if (item === 'Import Data From Desktop') {
     }
 
     // Close any open modals
-    setShowReceiptModal(false);
+    closeSettlementReceipt();
     setShowBatchModal(false);
     setShowProductMappingModal(false);
   };
@@ -60956,6 +61217,11 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
         const productName = String(purchaseItem.productName || "").trim();
         return {
           ...purchaseItem,
+          ...(purchaseItem.purchaseUnitBasis ? {
+            purchaseBasicUnit: purchaseItem.purchaseUnitBasis.basicUnit,
+            quantity: purchaseItem.purchaseUnitBasis.enteredQuantity,
+            purRate: purchaseItem.purchaseUnitBasis.enteredRate,
+          } : {}),
           id: purchaseItem.id || purchaseItem._id || `purchase-edit-${index}`,
           product: purchaseItem.product || [productCode, productName].filter(Boolean).join(" - "),
         };
@@ -64583,7 +64849,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       disabled={isFormReadOnly || isSavingSettleLoad}
                     >
                       <Save size={15} />
-                      {isSavingSettleLoad ? "Saving..." : "Save"}
+                      {isConfirmingSettleLoad ? "Confirming…" : isSavingSettleLoad ? "Saving..." : "Save"}
                     </button>
 
                     <button
@@ -64593,7 +64859,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                         unfinishedSettleLoad.current = false;
                         setIsSettleAdjustMode(false);
                         setSettleAdjustRowIndex(null);
-                        setShowReceiptModal(false);
+                        closeSettlementReceipt();
                         setCurrentReceiptItem(null);
                         setShowSettleLoad(false);
                         setOpenFormFor(null);
@@ -64732,6 +64998,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                           <th className="settle-col-status">Status</th>
                           <th className="settle-col-bill-type">Bill Type</th>
                           <th className="settle-col-bill-date">Bill Date</th>
+                          <th className="settle-col-series">Receipt Series</th>
+                          <th className="settle-col-bill-no">Receipt No</th>
                           <th className="settle-col-series">Bill Series</th>
                           <th className="settle-col-bill-no">Bill No</th>
                           <th className="settle-col-party-code">Party Code</th>
@@ -64760,7 +65028,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                         {settleLoadItems.length === 0 ? (
                           <tr>
                             <td
-                              colSpan={14}
+                              colSpan={16}
                               className="settle-premium-empty"
                             >
                               Enter Load Series and Load No to load bills
@@ -64782,6 +65050,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                               String(item.status || "").toLowerCase() ===
                               "cancelled";
 
+                            const postedReceipt = getSettlePostedReceipt(item);
+                            const receiptReferences = postedReceipt?.references || [];
                             const settlementActionFinalized =
                               isSettleLoadItemFinalized(item);
 
@@ -64794,6 +65064,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                             );
 
                             const receiptAdjustAmount = Number(
+                              (postedReceipt?.external ? postedReceipt.applied : undefined) ??
                               item.receiptAdjustAmount ??
                               item.receiptAmount ??
                               item.receivedAmount ??
@@ -64801,14 +65072,16 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                               0
                             );
 
-                            const currentStatus =
-                              getSettleItemStatus(item);
+                            const currentStatus = postedReceipt?.external && !isCancelled
+                              ? postedReceipt.pendingAmount > 0 ? "Partial" : "Received"
+                              : getSettleItemStatus(item);
 
                             const pendingAmount =
                               isCancelled
                                 ? 0
                                 : Math.max(
                                   Number(
+                                    postedReceipt?.pendingAmount ??
                                     item.pendingAmount ??
                                     item.PendingAmount ??
                                     originalBillAmount -
@@ -64865,7 +65138,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                         handleSettleAdjustEdit(item);
                                       }}
                                     >
-                                      Adjust
+                                      {settleAdjustLoading && settleAdjustRowIndex === index ? "Loading…" : "Adjust"}
                                     </button>
 
                                     <button
@@ -64892,31 +65165,11 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                       onClick={async () => {
                                         setSelectedSettleBillIndex(index);
 
-                                        let currentPendingAmount;
-                                        try {
-                                          [, currentPendingAmount] = await Promise.all([
-                                            loadReceiptLookups(),
-                                            getBillPendingAmount(item),
-                                          ]);
-                                        } catch (error) {
-                                          alert(error.message);
-                                          return;
-                                        }
-
-                                        if (
-                                          currentPendingAmount <= 0 ||
-                                          item.adjust === "Y" ||
-                                          currentStatus === "Received"
-                                        ) {
-                                          alert(
-                                            "This bill is already fully adjusted. Receipt is not allowed again."
-                                          );
-
-                                          return;
-                                        }
-
-                                        const nextNo =
-                                          await getNextReceiptNo();
+                                        receiptRequest.current?.abort();
+                                        const request = new AbortController();
+                                        receiptRequest.current = request;
+                                        const { distributorId, firmId } = getFirmSession();
+                                        setReceiptDetailsLoading(true);
 
                                         setCurrentReceiptItem({
                                           index,
@@ -64929,7 +65182,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                             .split("T")[0],
 
                                           receiptSeries: "RC",
-                                          receiptNo: nextNo,
+                                          receiptNo: "",
 
                                           ourBankAccount: "",
                                           bankName: "",
@@ -64940,7 +65193,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                             originalBillAmount,
 
                                           receiptAmount:
-                                            currentPendingAmount,
+                                            "",
 
                                           discount: 0,
 
@@ -64954,6 +65207,14 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                               item.partyName ||
                                               item.PartyName
                                             ),
+                                          salesmanCode:
+                                            item.salesmanCode ||
+                                            item.SalesmanCode ||
+                                            "",
+                                          salesmanName:
+                                            item.salesmanName ||
+                                            item.SalesmanName ||
+                                            "",
 
                                           micr: "",
                                           drawerBank: "",
@@ -64962,6 +65223,29 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                         });
 
                                         setShowReceiptModal(true);
+                                        try {
+                                          const [, currentPendingAmount] = await Promise.all([
+                                            loadReceiptLookups(request.signal),
+                                            getBillPendingAmount(item, request.signal),
+                                          ]);
+                                          if (request.signal.aborted || receiptRequest.current !== request) return;
+                                          const currentScope = getFirmSession();
+                                          if (currentScope.distributorId !== distributorId || currentScope.firmId !== firmId) {
+                                            closeSettlementReceipt();
+                                            return;
+                                          }
+                                          if (currentPendingAmount <= 0 || item.adjust === "Y" || currentStatus === "Received") {
+                                            closeSettlementReceipt();
+                                            alert("This bill is already fully adjusted. Receipt is not allowed again.");
+                                            return;
+                                          }
+                                          setReceiptFormData(form => ({ ...form, receiptAmount: currentPendingAmount }));
+                                          setReceiptDetailsLoading(false);
+                                        } catch (error) {
+                                          if (request.signal.aborted || receiptRequest.current !== request) return;
+                                          closeSettlementReceipt();
+                                          alert(error.message || "Unable to load receipt details.");
+                                        }
                                       }}
                                     >
                                       Receipt
@@ -65023,6 +65307,13 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                 {/* BILL DATE */}
                                 <td className="settle-col-bill-date">
                                   {displayBillDate}
+                                </td>
+
+                                <td className="settle-col-series">
+                                  {receiptReferences.map(({ series }, index) => <div key={index}>{series || "—"}</div>)}
+                                </td>
+                                <td className="settle-col-bill-no">
+                                  {receiptReferences.map(({ number }, index) => <div key={index}>{number ?? "—"}</div>)}
                                 </td>
 
                                 {/* BILL SERIES */}
@@ -65322,7 +65613,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       <h2 id="settle-receipt-title">Receipt Information</h2>
                       <p>Load No. {settleLoadFormData.loadNo || "—"} · Bill No. {currentReceiptItem.item.billNo || "—"}</p>
                     </div>
-                    <button type="button" className="settle-receipt-close" aria-label="Close receipt" onClick={() => setShowReceiptModal(false)}>
+                    <button type="button" className="settle-receipt-close" aria-label="Close receipt" onClick={closeSettlementReceipt}>
                       <X size={16} />
                     </button>
                   </div>
@@ -65346,9 +65637,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       <input
                         className="erp-input"
                         value={receiptFormData.receiptNo || ""}
-                        onChange={(e) =>
-                          setReceiptFormData({ ...receiptFormData, receiptNo: e.target.value })
-                        }
+                        placeholder="Assigned on Save"
+                        readOnly
                       />
                     </div>
 
@@ -65373,22 +65663,38 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                         className="erp-input"
                         value={(() => {
                           const value = String(receiptFormData.salesman || "").trim();
-                          const salesman = receiptLookups.salesmen.find((s) =>
+                          const salesman = receiptModalLookups.salesmen.find((s) =>
                             [s.salesmanCode, s.code, s.salesmanName, s.name].some((candidate) =>
                               String(candidate || "").trim().toLowerCase() === value.toLowerCase()
                             )
                           );
                           return salesman?.name || salesman?.salesmanName || value;
                         })()}
-                        onChange={(e) =>
-                          setReceiptFormData({ ...receiptFormData, salesman: e.target.value })
-                        }
+                        onChange={(e) => {
+                          const value = e.target.value;
+                          const selectedSalesman = receiptModalLookups.salesmen.find((salesman) =>
+                            [
+                              salesman.salesmanCode,
+                              salesman.code,
+                              salesman.salesmanName,
+                              salesman.name,
+                            ].some((candidate) =>
+                              String(candidate || "").trim().toLowerCase() === value.trim().toLowerCase()
+                            )
+                          );
+                          setReceiptFormData({
+                            ...receiptFormData,
+                            salesman: selectedSalesman?.salesmanName || selectedSalesman?.name || value,
+                            salesmanCode: selectedSalesman?.salesmanCode || selectedSalesman?.code || "",
+                            salesmanName: selectedSalesman?.salesmanName || selectedSalesman?.name || value,
+                          });
+                        }}
                       >
                         <option value="">Select Salesman</option>
-                        {receiptFormData.salesman && !receiptLookups.salesmen.some((s) =>
+                        {receiptFormData.salesman && !receiptModalLookups.salesmen.some((s) =>
                           [s.name, s.salesmanName, s.code, s.salesmanCode].some((name) => String(name || "").trim().toLowerCase() === String(receiptFormData.salesman).trim().toLowerCase())
                         ) && <option value={receiptFormData.salesman}>{receiptFormData.salesman}</option>}
-                        {receiptLookups.salesmen.map((s) => (
+                        {receiptModalLookups.salesmen.map((s) => (
                           <option key={s.id || s._id || s.code || s.salesmanCode} value={s.name || s.salesmanName}>
                             {s.name || s.salesmanName}
                           </option>
@@ -65429,6 +65735,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                         className="erp-input"
                         type="number"
                         value={receiptFormData.receiptAmount || ""}
+                        disabled={receiptDetailsLoading}
                         onChange={(e) =>
                           setReceiptFormData({ ...receiptFormData, receiptAmount: e.target.value })
                         }
@@ -65465,11 +65772,11 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       <select
                         className="erp-input"
                         disabled={receiptFormData.ourBankAccount === "cash"}
-                        value={receiptFormData.drawerBankCode || receiptLookups.customerBanks.find(
+                        value={receiptFormData.drawerBankCode || receiptModalLookups.customerBanks.find(
                           (bank) => bank.bankName === receiptFormData.drawerBank
                         )?.bankCode || ""}
                         onChange={(e) => {
-                          const selectedBank = receiptLookups.customerBanks.find(
+                          const selectedBank = receiptModalLookups.customerBanks.find(
                             (b) => b.bankCode === e.target.value
                           );
 
@@ -65484,7 +65791,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       >
                         <option value="">Select Customer Bank</option>
 
-                        {receiptLookups.customerBanks.map((bank) => (
+                        {receiptModalLookups.customerBanks.map((bank) => (
                           <option
                             key={bank.id || bank._id || bank.bankCode}
                             value={bank.bankCode}
@@ -65508,13 +65815,13 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   </div>
                   </div>
                   <div className="settle-receipt-footer">
-                    <span>Enter receipt information</span>
+                    <span role="status">{receiptDetailsLoading ? "Checking balance and loading receipt details…" : "Enter receipt information"}</span>
                     <div className="settle-receipt-footer-actions">
-                    <button type="button" className="settle-receipt-save" onClick={handleReceiptSubmit}>
+                    <button type="button" className="settle-receipt-save" onClick={handleReceiptSubmit} disabled={receiptDetailsLoading}>
                       Save Receipt
                     </button>
 
-                    <button type="button" className="settle-receipt-cancel" onClick={() => setShowReceiptModal(false)}>
+                    <button type="button" className="settle-receipt-cancel" onClick={closeSettlementReceipt}>
                       Cancel
                     </button>
                     </div>

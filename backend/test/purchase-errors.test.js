@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import { validateFinancialEnvelope } from "../financialValidation.js";
 import { purchaseSupplierFilter } from "../purchaseSupplier.js";
+import { runRetryableTransaction } from "../transactionCommit.js";
 import { assertSalesDateAllowed } from "../generalSetupDatePolicy.js";
 
 const source = (await readFile(new URL("../server.js", import.meta.url), "utf8")).replace(/\r\n/g, "\n");
@@ -11,9 +12,10 @@ const source = (await readFile(new URL("../server.js", import.meta.url), "utf8")
 // Run the actual routes and production response middleware without database writes.
 async function rejectedPurchase(method, missingMaster, databaseFailure = false) {
   let handler, middleware, aborted = 0, ended = 0;
+  let active = false;
   const session = {
-    startTransaction() {}, inTransaction: () => true,
-    async abortTransaction() { aborted += 1; }, endSession() { ended += 1; },
+    startTransaction() { active = true; }, inTransaction: () => active,
+    async abortTransaction() { aborted += 1; active = false; }, endSession() { ended += 1; },
   };
   const query = (value) => ({ session() { return this; }, sort() { return this; }, async lean() { return value; } });
   const master = (name) => ({ findOne() {
@@ -26,7 +28,8 @@ async function rejectedPurchase(method, missingMaster, databaseFailure = false) 
     mongoose: { startSession: async () => session },
     ensureConnection() {}, securityRouter: { authorizeRequest() {} },
     applyProductMasterTaxRates: async () => {}, validateFinancialEnvelope, purchaseSupplierFilter,
-    loadFirmGeneralSetup: async () => ({}), assertSalesDateAllowed,
+    loadFirmGeneralSetup: async () => ({}), assertSalesDateAllowed, runRetryableTransaction,
+    checkInvoicePeriods: async (_req, transaction) => { assert.equal(transaction, session); },
     PurchaseHeader: { findOne: () => query(null) }, nextDocumentNumber: async () => 1,
     OtherAccount: master("supplier"), Company: master("company"), GodownModel: master("godown"),
     console: { error() {} },

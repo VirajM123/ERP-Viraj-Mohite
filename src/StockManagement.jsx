@@ -49,6 +49,9 @@ export default function StockManagement({ mode, view = "list", products = [], go
   const [batchCache, setBatchCache] = useState({});
   const [loadingProducts, setLoadingProducts] = useState(false);
   const [batchLoadError, setBatchLoadError] = useState("");
+  const [batchRetry, setBatchRetry] = useState(0);
+  const savingRef = useRef(false);
+  const batchSelectionRef = useRef(null);
   const [dropdownIndex, setDropdownIndex] = useState(0);
   const [selectedBatch, setSelectedBatch] = useState(null);
   const [queuedRows, setQueuedRows] = useState([]);
@@ -113,6 +116,17 @@ export default function StockManagement({ mode, view = "list", products = [], go
     setForm((previous) => ({ ...previous, godownCode: text(godowns[0]?.code || godowns[0]?.godownCode) }));
   }, [godowns, form.godownCode]);
 
+  useEffect(() => {
+    const invalidate = () => {
+      batchSelectionRef.current?.abort();
+      setBatchCache({});
+    };
+    window.addEventListener("erp:stock-committed", invalidate);
+    return () => window.removeEventListener("erp:stock-committed", invalidate);
+  }, []);
+
+  useEffect(() => () => batchSelectionRef.current?.abort(), [tenantDistributorId, tenantFirmId, form.godownCode, mode, view]);
+
   const loadAdjustmentList = async () => {
     setListLoading(true);
     try {
@@ -161,7 +175,7 @@ export default function StockManagement({ mode, view = "list", products = [], go
       setLoadingProducts(true);
       setBatchLoadError("");
       const loaded = [];
-      const failures = [];
+      let failure = "";
       try {
         const query = new URLSearchParams({ distributorId: tenantDistributorId, firmId: tenantFirmId, gdCode: form.godownCode, stockType });
         missing.forEach((product) => query.append("prodCodes", productCode(product)));
@@ -177,20 +191,17 @@ export default function StockManagement({ mode, view = "list", products = [], go
         });
       } catch (error) {
         if (error.name === "AbortError") return;
-        failures.push(error.message || "Unable to load stock batches.");
-        missing.forEach((product) => loaded.push([batchCacheKey(tenantDistributorId, tenantFirmId, form.godownCode, productCode(product), stockType), []]));
+        failure = error.message || "Unable to load stock batches.";
       }
       if (!controller.signal.aborted) {
-        setBatchCache((previous) => ({ ...previous, ...Object.fromEntries(loaded) }));
-        setBatchLoadError(failures.length
-          ? `Unable to load batches for ${failures.length} product(s). ${failures[0]}`
-          : "");
+        if (!failure) setBatchCache((previous) => ({ ...previous, ...Object.fromEntries(loaded) }));
+        setBatchLoadError(failure);
         setLoadingProducts(false);
       }
     };
     load();
     return () => controller.abort();
-  }, [showProducts, form.godownCode, matchedProducts, batchCache, isDamageStock, tenantDistributorId, tenantFirmId]);
+  }, [showProducts, form.godownCode, matchedProducts, batchCache, isDamageStock, tenantDistributorId, tenantFirmId, batchRetry]);
 
   const dropdownRows = useMemo(() => matchedProducts.flatMap((product) => {
     const batches = batchCache[batchCacheKey(tenantDistributorId, tenantFirmId, form.godownCode, productCode(product), isDamageStock ? "DAMAGE" : "SALEABLE")] || [];
@@ -232,19 +243,27 @@ export default function StockManagement({ mode, view = "list", products = [], go
   };
 
   const openBatchModalForProduct = async (product, requestedMode = "") => {
+    batchSelectionRef.current?.abort();
+    const controller = new AbortController();
+    batchSelectionRef.current = controller;
     const stockType = isDamageStock ? "DAMAGE" : "SALEABLE";
     const key = batchCacheKey(tenantDistributorId, tenantFirmId, form.godownCode, productCode(product), stockType);
     let batches = batchCache[key];
     if (!batches) {
       try {
         const query = new URLSearchParams({ distributorId: tenantDistributorId, firmId: tenantFirmId, gdCode: form.godownCode, prodCode: productCode(product), stockType });
-        const response = await secureFetch(`${API_URL}/stock/batches?${query}`);
+        const response = await secureFetch(`${API_URL}/stock/batches?${query}`, { signal: controller.signal });
         const result = await response.json();
-        if (response.ok && Array.isArray(result.batches)) {
-          batches = result.batches;
-          setBatchCache((previous) => ({ ...previous, [key]: batches }));
+        if (!response.ok || !result.success || !Array.isArray(result.batches)) {
+          throw new Error(result.message || "Unable to load stock batches.");
         }
-      } catch { /* Show the picker empty state when batches cannot load. */ }
+        if (controller.signal.aborted) return;
+        batches = result.batches;
+        setBatchCache((previous) => ({ ...previous, [key]: batches }));
+      } catch (error) {
+        if (!controller.signal.aborted) setBatchLoadError(error.message || "Unable to load stock batches.");
+        return;
+      }
     }
     const initialMode = requestedMode || ((batches?.length || !isStockIn) ? "existing" : "new");
     setBatchProduct(product);
@@ -365,25 +384,29 @@ export default function StockManagement({ mode, view = "list", products = [], go
   };
 
   const save = async () => {
+    if (savingRef.current) return;
     const rows = [...queuedRows, ...(form.productCode ? [{ ...form, selectedBatch }] : [])];
     if (!form.godownCode || rows.length === 0) return alert("Select a godown and product, then enter Qty or Free Qty.");
     for (const row of rows) {
       if (num(row.quantity) + num(row.freeQuantity) <= 0) return alert(`Enter Qty or Free Qty for ${row.productCode}.`);
       if (!isStockIn && !row.selectedBatch) return alert(`Select an existing batch for ${row.productCode}.`);
-      if (!isStockIn && entryMode === "create" && num(row.quantity) + num(row.freeQuantity) > num(row.selectedBatch?.stockQty ?? row.selectedBatch?.qty)) return alert(`Insufficient stock for ${row.productCode}.`);
     }
 
+    savingRef.current = true;
     setSaving(true);
     try {
       const isEditing = entryMode === "edit" && editingAdjustment?._id;
-      for (const [index, row] of rows.entries()) {
-        const payload = { ...row, adjustmentType: mode, distributorId: localStorage.getItem("distributorId") || "", firmId: localStorage.getItem("firmId") || "", firmName: localStorage.getItem("firmName") || "", gdCode: form.godownCode, prodCode: row.productCode, godownName: text(selectedGodown?.name || selectedGodown?.godownName || editingAdjustment?.GodownName), quantity: num(row.quantity), freeQuantity: num(row.freeQuantity), mrp: num(row.mrp), purchaseRate: num(row.purchaseRate), salesRate: num(row.salesRate) };
-        const response = await secureFetch(isEditing ? `${API_URL}/stock/adjustments/${editingAdjustment._id}` : `${API_URL}/stock/adjust`, {
-          method: isEditing ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
-        });
-        const result = await response.json();
-        if (!response.ok || !result.success) throw new Error(`${index} row(s) saved. ${result.message || "Stock could not be saved."}`);
-      }
+      const payloads = rows.map((row) => ({ ...row, adjustmentType: mode, distributorId: localStorage.getItem("distributorId") || "", firmId: localStorage.getItem("firmId") || "", firmName: localStorage.getItem("firmName") || "", gdCode: form.godownCode, prodCode: row.productCode, godownName: text(selectedGodown?.name || selectedGodown?.godownName || editingAdjustment?.GodownName), quantity: num(row.quantity), freeQuantity: num(row.freeQuantity), mrp: num(row.mrp), purchaseRate: num(row.purchaseRate), salesRate: num(row.salesRate) }));
+      const response = await secureFetch(isEditing ? `${API_URL}/stock/adjustments/${editingAdjustment._id}` : `${API_URL}/stock/adjust`, {
+        method: isEditing ? "PUT" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(isEditing ? payloads[0] : { rows: payloads }),
+      });
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.message || "Stock could not be saved.");
+      setBatchCache({});
+      window.dispatchEvent(new Event("erp:stock-committed"));
+      await loadAdjustmentList();
       alert(`${rows.length} stock row(s) saved.`);
       resetForm();
       setEntryMode("create");
@@ -392,6 +415,7 @@ export default function StockManagement({ mode, view = "list", products = [], go
     } catch (error) {
       alert(error.message || "Stock could not be saved.");
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
@@ -413,6 +437,8 @@ export default function StockManagement({ mode, view = "list", products = [], go
       const result = await response.json();
       if (!response.ok || !result.success) throw new Error(result.message || "Stock adjustment could not be deleted.");
       alert(result.message);
+      setBatchCache({});
+      window.dispatchEvent(new Event("erp:stock-committed"));
       await loadAdjustmentList();
     } catch (error) {
       alert(error.message || "Stock adjustment could not be deleted.");
@@ -546,7 +572,7 @@ export default function StockManagement({ mode, view = "list", products = [], go
       <section className="stock-value-footer"><h3 className="stock-summary-heading">Stock Summary</h3><div><span>Stock Value as per MRP</span><strong>{(queuedRows.reduce((sum, row) => sum + (num(row.quantity) + num(row.freeQuantity)) * num(row.mrp), 0) + totalQuantity * num(form.mrp)).toFixed(2)}</strong></div><div><span>Stock Value as per Purchase Rate</span><strong>{(queuedRows.reduce((sum, row) => sum + (num(row.quantity) + num(row.freeQuantity)) * num(row.purchaseRate), 0) + totalQuantity * num(form.purchaseRate)).toFixed(2)}</strong></div><div><span>Stock Value as per Sales Rate</span><strong>{(queuedRows.reduce((sum, row) => sum + (num(row.quantity) + num(row.freeQuantity)) * num(row.salesRate), 0) + totalQuantity * num(form.salesRate)).toFixed(2)}</strong></div></section>
     </div>
 
-    {showProducts && createPortal(<div className="billing-product-dropdown stock-product-dropdown" style={{ top: dropdownPosition.top, left: dropdownPosition.left }} onMouseDown={(event) => { event.preventDefault(); event.stopPropagation(); }}><VisualActivity active={loadingProducts && dropdownRows.length === 0} variant="batches" title="Checking batches..." message="Finding available stock." /><div className="billing-product-dropdown-header"><span>Code</span><span>Product</span><span>Batch</span><span>MRP</span><span>Rate</span><span>Stock</span></div>{batchLoadError && <div className="stock-dropdown-empty" role="alert">{batchLoadError}</div>}{loadingProducts && dropdownRows.length === 0 ? <div className="stock-dropdown-empty" role="status"><span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true" /> Loading products and batches...</div> : dropdownRows.length === 0 ? <div className="stock-dropdown-empty"><Search className="erp-feedback-icon" size={16} aria-hidden="true" />No matching stock batch found.</div> : dropdownRows.map(({ product, batch, isNew }, index) => <div key={`${productCode(product)}-${batch?.batch || "new"}-${batch?.mrp || 0}-${index}`} className={`billing-product-dropdown-row ${dropdownIndex === index ? "is-active" : ""}`} onMouseEnter={() => setDropdownIndex(index)} onMouseDown={(event) => { event.preventDefault(); openBatchModalForProduct(product, isNew && isStockIn ? "new" : "existing"); }}><span className="billing-product-code">{productCode(product)}</span><span>{productName(product)}</span><span>{isNew ? "+ New Batch" : batch?.batch || batch?.batchNo || "."}</span><span>{num(batch?.mrp ?? product.mrp).toFixed(2)}</span><span>{num(batch?.purchaseRate ?? product.purchaseRate ?? product.Rate_Per_Unit).toFixed(2)}</span><span>{isNew ? "-" : num(batch?.stockQty).toFixed(2)}</span></div>)}</div>, document.body)}
+    {showProducts && createPortal(<div className="billing-product-dropdown stock-product-dropdown" style={{ top: dropdownPosition.top, left: dropdownPosition.left }} onMouseDown={(event) => { event.preventDefault(); event.stopPropagation(); }}><VisualActivity active={loadingProducts && dropdownRows.length === 0} variant="batches" title="Checking batches..." message="Finding available stock." /><div className="billing-product-dropdown-header"><span>Code</span><span>Product</span><span>Batch</span><span>MRP</span><span>Rate</span><span>Stock</span></div>{batchLoadError && <div className="stock-dropdown-empty" role="alert">{batchLoadError} <button type="button" onClick={() => setBatchRetry((retry) => retry + 1)}>Retry</button></div>}{loadingProducts && dropdownRows.length === 0 ? <div className="stock-dropdown-empty" role="status"><span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true" /> Loading products and batches...</div> : dropdownRows.length === 0 && !batchLoadError ? <div className="stock-dropdown-empty"><Search className="erp-feedback-icon" size={16} aria-hidden="true" />No matching stock batch found.</div> : dropdownRows.map(({ product, batch, isNew }, index) => <div key={`${productCode(product)}-${batch?.batch || "new"}-${batch?.mrp || 0}-${index}`} className={`billing-product-dropdown-row ${dropdownIndex === index ? "is-active" : ""}`} onMouseEnter={() => setDropdownIndex(index)} onMouseDown={(event) => { event.preventDefault(); openBatchModalForProduct(product, isNew && isStockIn ? "new" : "existing"); }}><span className="billing-product-code">{productCode(product)}</span><span>{productName(product)}</span><span>{isNew ? "+ New Batch" : batch?.batch || batch?.batchNo || "."}</span><span>{num(batch?.mrp ?? product.mrp).toFixed(2)}</span><span>{num(batch?.purchaseRate ?? product.purchaseRate ?? product.Rate_Per_Unit).toFixed(2)}</span><span>{isNew ? "-" : num(batch?.stockQty).toFixed(2)}</span></div>)}</div>, document.body)}
 
     {showBatchModal && batchProduct && createPortal(
       <div className="stock-batch-modal-overlay" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowBatchModal(false); }}>

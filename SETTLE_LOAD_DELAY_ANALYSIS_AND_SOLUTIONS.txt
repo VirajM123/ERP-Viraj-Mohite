@@ -1,0 +1,210 @@
+SETTLE LOAD DELAY ANALYSIS AND SOLUTIONS
+Target — confirmation of a committed settlement in 1–3 seconds
+
+FINDINGS
+
+1. Receipt click waits for two waves of network requests before showing anything.
+   In src/Dashboard.jsx around 64950, the handler waits for /receipt/lookups
+   and /receipt/bill-balance in parallel, then waits separately for
+   /receipt/next-no. Only then does it open the modal. Click-to-open time
+   therefore includes the slower of the first two requests plus the full
+   next-number request. The next number is only a preview. Save assigns the
+   actual receipt number on the server.
+
+   Each click re-downloads the bank and salesman lists even when the user has
+   just opened another receipt. The lookup endpoint reads three master
+   collections. A failed next-number request can also leave the modal closed
+   because that await is outside the catch covering the first two requests.
+   Rapid clicks can start overlapping requests. No latest-click guard is
+   present in that handler, so an older response can open the wrong bill
+   after a newer click. This is a source finding, not a reproduced incident.
+
+2. Adjust opens through its own two-wave request chain.
+   handleSettleAdjustEdit in src/Dashboard.jsx around 11960 first gets the sales
+   invoice, then requests the company’s area-to-party and salesman-area
+   mappings. It waits on those responses before filling the editor. Reopening
+   invoices under the same company repeats these reads. A large invoice also
+   requires line-item transformation before rendering. Preserve the saved
+   invoice and required mapping checks when changing this path.
+
+3. Ordinary selection can feel slow even without a request.
+   The settlement table at src/Dashboard.jsx around 64823 renders every bill
+   within Dashboard. Row selection and receipt refresh update parent state,
+   so the row map recomputes status, amounts, and localized dates for all
+   visible rows. Whether this causes long frames on your devices needs a
+   React profile. Local Pending and Cancel actions also rebuild items and
+   recalculate totals. Prioritize this only if the profiler shows long work.
+
+4. Background refresh can compete with clicks and save.
+   The posted-receipt effect around src/Dashboard.jsx:10721 refreshes on a
+   five-second timer, focus, visibility, and local receipt and settlement
+   events. Multiple refreshes can be in flight. The response order guard does
+   not deduplicate requests. Each success updates React state even when data
+   is equivalent. The backend resolves load invoices and searches receipt
+   lines by both current invoice ID and historical bill references
+   (backend/server.js:19403). Cost on large tenant histories is unmeasured.
+
+5. Receipt reads have avoidable authorization and query work.
+   backend/authorizeAny.js tests permission alternatives sequentially.
+   backend/securitySetup.js around 633 reads the same SecuritySetup record on
+   each check for non-admin users. A settlement-only user can incur multiple
+   reads before any bill or master data is returned. Admins take a fast path,
+   so admin-only benchmarks can miss this overhead.
+
+   The balance endpoint reads an invoice, then queries receipts using current
+   and legacy references and reduces receipt lines in JavaScript. The
+   next-number endpoint sorts across the tenant and firm by receipt number.
+   The visible receipt index places receiptSeries before rno, so confirm with
+   explain whether MongoDB can satisfy the tenant-wide sort efficiently.
+   The projection added earlier limits response fields from MongoDB. It
+   does not by itself change the sort plan. The repository declares a
+   legacy receipt-line index, but live index coverage for current invoice-ID
+   lookup must be checked separately.
+
+6. Save does most financial work sequentially for each new receipt.
+   backend/server.js around 21855 processes one receipt at a time within the
+   transaction. For a typical new cash receipt, source inspection shows
+   approximately 11 sequential database operations or commands before retries.
+
+     1  Resolve the active invoice on the load
+     4  Allocation path: read invoice, aggregate receipt history, establish
+        the allocated amount, then conditionally reserve the receipt amount
+     2  Bring the receipt counter up to its floor, then increment it
+     1  Write the receipt
+     2  Find the journal version, then write the balanced journal
+     1  Write the audit event
+
+   There is also a latest-receipt lookup on the first new receipt and an
+   optional historical ambiguity check per receipt. Cheques add instrument,
+   bank and event operations. Cancellation can add stock and ledger reversal
+   work. Missing invoice IDs can add legacy lookups. Load reads, posted receipt
+   checks, bill status writes, load save, operation marker and commit occur
+   in addition to this loop. A 100-bill load with 100 newly posted cash receipts
+   can therefore make roughly 1,100 serial driver calls from the receipt path
+   alone. This is a code count, not an observed production command trace.
+   A 100-bill load with mostly pending rows is a different workload.
+
+   The previous bulk change addressed only the bill-type stage. On an
+   isolated replica set, 100 eligible updates went from 100 commands to one.
+   That phase, including its test transaction commit, went from 149.5 ms
+   median to 88.8 ms. The fixture had zero receipts. It provides no estimate of
+   full-save latency.
+
+7. Confirmation, navigation, and recovery can add separate visible delays.
+   src/utils/settleLoadSave.js fingerprints the body, checks any locally
+   pending operation before resubmitting, then gives the POST up to 30 seconds.
+   Following an ambiguous response it performs a status request with a
+   10-second timeout. A quick negative status can mean the original transaction
+   is still in flight, so the user may have to press Save again to resolve the
+   result. The 30- and 10-second settings explain a possible wait envelope.
+   They do not explain why the transaction takes so long.
+
+   src/Dashboard.jsx around 12899 emits a settlement event, deep-clones rows,
+   shows a native alert, and waits for a settlement list refresh before
+   switching screens. The alert blocks the browser until it is dismissed.
+   Measure commit-to-confirmation and confirmation-to-list separately so
+   the list request and human dismissal do not distort the save baseline.
+
+PROPOSED IMPLEMENTATION ORDER
+
+P0 — Open the forms immediately and remove redundant click requests.
+   Mount the selected receipt or adjust form immediately. Display loading
+   only for fields that need fresh data. Keep monetary actions disabled
+   while the authoritative balance is unknown. Cancel stale reads or guard
+   them by selected invoice ID and load generation. Close and reopen forms
+   safely on failures.
+
+   Reuse an in-flight or recently loaded receipt master lookup per
+   authenticated tenant, firm, and session. Invalidate on firm switch, sign-out,
+   master changes, and expiry. Reuse company mappings similarly for Adjust.
+   Keep financial data out of the master cache. Show the number as assigned
+   on save, or populate a preview off the critical path if required by the
+   existing workflow. Keep the server responsible for numbering.
+
+   Collapse background refresh triggers into one in-flight fetch with one
+   queued refresh. Apply state only when relevant values change. Preserve
+   focus, event and periodic reconciliation and let the final save validate
+   the current database state. Profile the table with 100–200 rows and
+   isolate or memoize rows and formatting where measured. Preserve keyboard
+   navigation, selected row identity, and scroll behavior.
+
+P1 — Reduce per-request cost and establish measured baselines.
+   Read the permission document once per request and evaluate the same
+   permission alternatives against that snapshot. Keep missing-record
+   defaults, admin behavior, and deny semantics.
+
+   Compare query plans on representative tenant history for the tenant-wide
+   receipt-number sort, invoice-ID and legacy receipt-line lookups, and the
+   posted-receipt refresh. Capture keys and documents examined, sort stages,
+   and payload size. Candidate indexes to evaluate are tenant + firm + rno
+   and tenant + firm + receiptBills.salesInvoiceId. Inspect the actual indexes
+   first and test historical query branches independently. Include index
+   build and write cost in the rollout decision.
+
+   Track one operation ID through click, first modal paint, usable fields,
+   save POST, authorization, transaction attempts, commit and status checks.
+   Add driver command counts and durations by phase, pool wait, API-to-DB
+   latency, and transaction retry categories. Existing SETTLE_LOAD_TIMINGS
+   logs receipt-loop and bill-type totals, so extend them for the individual
+   allocations, counters, journals and cheque work. Avoid raw bill data,
+   request bodies, credentials and bank details in traces.
+
+P2 — Reduce transaction round trips while preserving atomicity.
+   Start with batched, scoped invoice resolution and historical allocation
+   reads in the same transaction. Keep exact legacy attribution rules,
+   duplicate-reference checks, rounding and balance reservations. Update
+   transaction-local balances for earlier receipts in the same save. Use
+   guarded ordered writes and validate expected results. Conflicts must
+   still fail or retry the whole transaction as appropriate. A pre-read
+   alone cannot protect against concurrent receipt posting.
+
+   Evaluate combining the allocation floor and reservation writes into a
+   single conditional update, with comparison tests for legacy values,
+   rounding, insufficient balances, and concurrent direct receipts. For
+   receipts proven to have new IDs, evaluate a dedicated first-posting
+   journal path with the same balanced-line validation and unique constraint.
+   Existing reversal and revision paths must retain version lookup.
+
+   Then measure whether transactional batching of receipt, audit, journal
+   or cheque writes offers enough additional savings to justify the change.
+   Preserve validation, processing order, receipt links, bank normalization,
+   and audit records. Optimize counter writes only after demonstrating
+   identical sequencing with historical floors, mixed receipt series and
+   financial years, rollback, and concurrent direct receipt creation.
+   Same-session MongoDB work should stay sequential or use supported
+   transactional bulk statements. Keep one atomic financial commitment.
+
+P3 — Make ambiguous saves recover automatically.
+   Display a clear confirmation-in-progress state and poll the existing
+   scoped commit marker with bounded backoff while the outcome is unknown.
+   Keep the same operation ID and preserve draft inputs. Show success only
+   after the server confirms commit. Keep ancillary list reload latency
+   out of the confirmation path while retaining the existing list refresh.
+
+ACCEPTANCE AND OPEN BASELINE ISSUES
+
+   Proposed service target — P95 at or below 3 seconds from Save click to
+   confirmed commit for the agreed normal 100-bill workload. Benchmark
+   100, 150, and 200 bills with separate pending-heavy, cash-heavy, mixed
+   cheque and cancellation workloads. Use realistic existing receipt
+   history, normal user permissions, multiple simultaneous users and a
+   production-representative API-to-database connection. Record warm and
+   cold results, receipt and cheque counts, retries, P50, P95, and success
+   rate. Measure first modal paint and time until fields are usable separately.
+   The 1–3 second target is currently unverified for full saves at any size.
+
+   Release checks include reconciliation of receipts, allocations, journals,
+   stock and cheque records, receipt numbering under contention, duplicate
+   clicks, lost responses, genuine rollback, and firm isolation. Prior
+   baseline work recorded one isolated test fixture failure involving
+   getSettlePostedReceipt. The broader disposable integration run also
+   encountered an intermittent distinct-ID result in the concurrent
+   direct-receipt replay assertion on one run and a catalog write conflict
+   on the unrelated sales path on another. Those findings need separate
+   verification before making broader integrity claims.
+
+   Evidence used — the current local source, the existing API inventory,
+   and the previous isolated benchmark and test results documented in
+   SETTLE_LOAD_PERFORMANCE_AND_INTEGRITY_REPORT.md. No new browser trace,
+   production trace, end-to-end timing or live query plan was captured for
+   this analysis. This file proposes changes and makes no application edits.

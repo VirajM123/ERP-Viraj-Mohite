@@ -16,7 +16,15 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: undefined
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined
+          if (id.includes('recharts') || id.includes('d3-')) return 'charts'
+          if (id.includes('jspdf') || id.includes('html2canvas')) return 'pdf-tools'
+          if (id.includes('xlsx')) return 'spreadsheets'
+          if (id.includes('@headlessui') || id.includes('@radix-ui') || id.includes('lucide-react')) return 'ui'
+          if (id.includes('mongoose') || id.includes('express')) return 'server-vendor'
+          return 'vendor'
+        }
       }
     }
   },

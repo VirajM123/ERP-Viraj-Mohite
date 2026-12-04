@@ -36,7 +36,7 @@ export const redactAuditValue = (value) => {
     : visit(JSON.parse(serializedValue));
 };
 
-export const writeAuditEvent = (req, event, session) => AuditEvent.create([{
+const auditDocument = (req, event) => ({
   ...event,
   distributorId: req.auth.distributorId,
   firmId: req.auth.firmId,
@@ -46,4 +46,16 @@ export const writeAuditEvent = (req, event, session) => AuditEvent.create([{
   requestId: String(req.headers["x-request-id"] || ""),
   ip: String(req.ip || ""),
   userAgent: String(req.headers["user-agent"] || "").slice(0, 300),
-}], { session });
+});
+
+export const writeAuditEvent = (req, event, session) =>
+  AuditEvent.create([auditDocument(req, event)], { session });
+
+export function prepareAuditEvent(req, event) {
+  const at = new Date();
+  return { ...auditDocument(req, event), createdAt: at, updatedAt: at };
+}
+
+export async function insertAuditEvents(events, session) {
+  if (events.length > 0) await AuditEvent.insertMany(events, { session, ordered: true });
+}

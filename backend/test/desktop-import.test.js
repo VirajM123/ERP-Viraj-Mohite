@@ -376,7 +376,7 @@ test("desktop sales preserve zero-quantity history without touching stock", asyn
   const server = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8");
   assert.match(server, /allowZeroQuantityItems: req\.body\._desktopImport === true/);
   assert.match(server, /skipZeroQuantityItems:\s*req\.body\._desktopImport === true/);
-  const start = server.indexOf("const applySalesStockMovement =");
+  const start = server.indexOf("const salesStockMrp =");
   const end = server.indexOf("\n};", start);
   const queries = [];
   const stock = {

@@ -1,0 +1,7 @@
+scenario,concurrent_users,p50_ms,p95_ms,error_rate,status
+ERP end-to-end write control,1,,,,Pending representative isolated endpoint workload
+Simultaneous sales and settlement,5,,,,Pending scaled and reconciled fixture
+Mixed reads and writes,10,,,,Pending scaled and reconciled fixture
+Mixed reads and writes,25,,,,Pending scaled and reconciled fixture
+Mixed reads and writes,50,,,,Pending scaled and reconciled fixture
+Two Sales Save requests against one shared stock key,2,,,,One commit and one expected stock rejection with reconciled quantity movement and journal

@@ -56,6 +56,30 @@ export const filterCreditControlRows = (rows, account = "") => {
     ? rows.filter((row) => `${row.accountCode || ""} ${row.accountName || ""}`.toLowerCase().includes(search))
     : rows;
 };
+export function buildCreditControlRows(accounts, sales, openingBills, today) {
+  const totals = new Map();
+  const addBill = (code, pending, dueDate) => {
+    if (Number.isNaN(code)) return;
+    const total = totals.get(code) ?? { outstanding: 0, pendingBills: 0, overdue: "NO" };
+    total.outstanding += Math.max(0, pending);
+    if (pending > 0) {
+      total.pendingBills += 1;
+      if (String(dueDate || "") < today) total.overdue = "YES";
+    }
+    totals.set(code, total);
+  };
+  for (const bill of sales) {
+    addBill(bill.PartyCode, salesAmount(bill) - number(bill.receiptAllocated), bill.DueDate);
+  }
+  for (const bill of openingBills) {
+    addBill(bill.accountCode, salesAmount({ NetAmount: bill.balanceAmount }) - number(bill.allocatedAmount), bill.postingDate);
+  }
+  return accounts.map(account => ({
+    accountCode: account.accountCode, accountName: account.accountName, blackListed: account.blackListed,
+    creditLimit: number(account.creditAmt), creditDays: number(account.creditDays), maximumBills: number(account.creditBills),
+    ...(totals.get(account.accountCode) ?? { outstanding: 0, pendingBills: 0, overdue: "NO" }),
+  }));
+}
 export const filterPermissionAuditRows = (rows, { user = "", module = "" } = {}) => {
   const userSearch = String(user || "").trim().toLowerCase();
   const moduleSearch = String(module || "").trim().toLowerCase();
@@ -174,7 +198,7 @@ export const recordStockMovements = async ({ distributorId, firmId, godown, item
     const salesMovement = sourceType === "SALES";
     const stockKey = salesMovement ? item.salesStockKey : null;
     const qty = salesMovement
-      ? number(item.qty ?? item.quantity ?? item.Qty) + number(item.free ?? item.Free ?? item.freeQty)
+      ? number(item.salesUnitBasis?.basicQuantity ?? item.qty ?? item.quantity ?? item.Qty) + number(item.free ?? item.Free ?? item.freeQty)
       : itemQty(item);
     const damaged = isReturn && String(item.TRN || item.trn || "").trim().toUpperCase() === "DGR";
     return {
@@ -948,9 +972,8 @@ export default function createP0FeaturesRouter(securityRouter) {
           const acceptedCompanyNames = [companyCode, selectedCompany?.companyName].filter(Boolean).map(text);
           filteredPurchases = filteredPurchases.filter((purchase) => acceptedCompanyNames.includes(text(purchase.company)));
         }
-        if (report === "purchase-register") return respond(purchases.filter((row) =>
-          matchesText([row.supplierCode, row.supplierName], accountFilter) &&
-          filteredPurchases.includes(row)
+        if (report === "purchase-register") return respond(filteredPurchases.filter((row) =>
+          matchesText([row.supplierCode, row.supplierName], accountFilter)
         ).map((row) => ({
           Date: row.invoiceDate || "", Voucher: [row.vouSer, row.vouNo].filter(Boolean).join("-"),
           SupplierCode: row.supplierCode || "", Supplier: row.supplierName || "",
@@ -1302,9 +1325,8 @@ export default function createP0FeaturesRouter(securityRouter) {
       .select("accountCode accountName blackListed creditAmt creditDays creditBills").lean() : [];
     const sales = Sales ? await Sales.find(tenant(req, activeSales)).select({ PartyCode: 1, NetAmount: 1, BillAmount: 1, receiptAllocated: 1, DueDate: 1 }).lean() : [];
     const openingBills = await openingOutstanding(req, 'Dr');
-    sales.push(...openingBills.map(row => ({ PartyCode: row.accountCode, NetAmount: row.balanceAmount, receiptAllocated: row.allocatedAmount, DueDate: row.postingDate })));
     const today = new Date().toISOString().slice(0, 10);
-    const rows = accounts.map((account) => { const bills = sales.filter((bill) => bill.PartyCode === account.accountCode); const outstanding = bills.reduce((sum, bill) => sum + Math.max(0, salesAmount(bill) - number(bill.receiptAllocated)), 0); return { accountCode: account.accountCode, accountName: account.accountName, blackListed: account.blackListed, creditLimit: number(account.creditAmt), creditDays: number(account.creditDays), maximumBills: number(account.creditBills), pendingBills: bills.filter((bill) => salesAmount(bill) - number(bill.receiptAllocated) > 0).length, outstanding, overdue: bills.some((bill) => salesAmount(bill) - number(bill.receiptAllocated) > 0 && String(bill.DueDate || "") < today) ? "YES" : "NO" }; });
+    const rows = buildCreditControlRows(accounts, sales, openingBills, today);
     res.json({ success: true, rows: filterCreditControlRows(rows, req.query.account) });
   });
   router.get("/dashboard/summary", async (req, res) => {
@@ -1339,6 +1361,16 @@ export default function createP0FeaturesRouter(securityRouter) {
     const collectionDateFilter = hasCollectionRange
       ? { $gte: requestedCollectionStart, $lte: requestedCollectionEnd }
       : { $lte: selectedDate };
+    const receiptScope = { ...scope, status: { $ne: "REVERSED" } };
+    const receiptFields = { receiptDate: 1, receiptAmount: 1, bankCash: 1, bankCashName: 1, bankCashGroup: 1, chequeNo: 1 };
+    const formatCollectionRows = (rows) => rows.map(row => ({
+      date: row.receiptDate, amount: number(row.receiptAmount), bankCash: row.bankCash || "",
+      bankCashName: row.bankCashName || "", bankCashGroup: row.bankCashGroup || "", chequeNo: row.chequeNo || "",
+    }));
+    if (req.query.collectionOnly === "true") {
+      const rows = await Receipt.find({ ...receiptScope, receiptDate: collectionDateFilter }, receiptFields).lean();
+      return res.json({ success: true, data: { collectionRows: formatCollectionRows(rows) } });
+    }
     const selectedMonth = selectedDate.slice(0, 7);
     const previousMonth = new Date(`${selectedMonth}-01T00:00:00Z`);
     previousMonth.setUTCMonth(previousMonth.getUTCMonth() - 1);
@@ -1405,12 +1437,12 @@ export default function createP0FeaturesRouter(securityRouter) {
         } },
       ]) : Promise.resolve([{ totals: [], flash: [], trend: [] }]),
       Receipt ? Receipt.aggregate([
-        { $match: { ...scope, status: { $ne: "REVERSED" } } },
+        { $match: receiptScope },
         { $facet: {
           totals: [{ $group: { _id: null, total: { $sum: numeric("$receiptAmount") } } }],
           rows: [
             { $match: { receiptDate: collectionDateFilter } },
-            { $project: { receiptDate: 1, receiptAmount: 1, bankCash: 1, bankCashName: 1, bankCashGroup: 1, chequeNo: 1 } },
+            { $project: receiptFields },
           ],
         } },
       ]) : Promise.resolve([{ totals: [], rows: [] }]),
@@ -1470,7 +1502,7 @@ export default function createP0FeaturesRouter(securityRouter) {
       expiry: number(stockTotals.expiry), totalInvoices: number(salesTotals.totalInvoices), recentInvoices,
       pendingEInvoices: salesData.pendingEInvoices || [],
       generateEInvoices: salesData.generateEInvoices || [], generateEInvoiceCount: number(salesData.generateEInvoiceCount?.[0]?.total),
-      collectionRows: collectionRows.map(row => ({ date: row.receiptDate, amount: number(row.receiptAmount), bankCash: row.bankCash || "", bankCashName: row.bankCashName || "", bankCashGroup: row.bankCashGroup || "", chequeNo: row.chequeNo || "" })),
+      collectionRows: formatCollectionRows(collectionRows),
       loads: (loadData.rows || []).map(row => ({ id: row._id, number: `${row.LoadSeries || ""}${row.LoadNo ?? ""}`, date: row.LoadDate || "", status: row.Status || "ACTIVE", delivered: row.IsSettled === true || String(row.Status || "").toUpperCase() === "SETTLED", bills: number(row.TotalBills), amount: number(row.TotalAmount) })),
       pendingLoadCount: number(loadData.pendingCount?.[0]?.total),
       topCustomers: salesData.topCustomers || [], topProducts: salesData.topProducts || [], salesTrend: salesData.salesTrend || [], purchaseTrend,

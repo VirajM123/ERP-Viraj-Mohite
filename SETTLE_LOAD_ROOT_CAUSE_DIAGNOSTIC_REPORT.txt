@@ -1,0 +1,219 @@
+SETTLE LOAD — ROOT CAUSE DIAGNOSTIC REPORT
+Diagnostic review | 2 December 2026 | ERP-Viraj-Mohite
+
+1. EXECUTIVE SUMMARY
+
+The current Receipt modal has a confirmed two-wave network dependency.
+The Adjust editor has a separate two-wave dependency. The save path
+has a confirmed per-receipt sequence of database calls that scales with
+new receipts. The time each contributes in production is unknown.
+
+The root cause of the reported 30–40+ second production delay and
+15–20 repeated attempts remains unconfirmed. The client has a known
+recovery gap that can require manual rechecking after a timeout. No new
+production incident trace, browser profile, or full-load benchmark was
+available to establish how often that gap is responsible.
+
+2. EXECUTION FLOW AND CLASSIFIED FINDINGS
+
+High priority, confirmed in source — Receipt click in src/Dashboard.jsx
+around 64950. GET /receipt/lookups and GET /receipt/bill-balance run in
+parallel. GET /receipt/next-no runs afterward before the modal opens.
+The number is a preview. The transaction assigns the posted number.
+The first request loads banks, other accounts and salesmen on each click.
+The modal also lacks a latest-click guard for out-of-order responses.
+
+High priority, confirmed in source — Adjust in handleSettleAdjustEdit,
+src/Dashboard.jsx around 11960. GET /sales/bill precedes the parallel
+company-area and salesman mapping reads. The editor then transforms
+invoice lines. The network and rendering shares are unmeasured.
+
+High priority, confirmed in source — Settlement receipt posting in
+backend/server.js around 21855. Save validates the load and posted
+receipts, applies removals or cancellations and writes the settlement.
+It then runs the receipt loop, updates bill and load state, writes the
+operation marker and commits through withTransaction. Receipt lookups,
+numbering, instrument creation, journals and audit writes are awaited
+in each iteration. Existing bill-type batching removes only its own
+per-bill write calls. Cancellation and stock reversal have separate
+costs that depend on the actual invoices and stock lines.
+
+High priority, confirmed in source and exercised with test doubles —
+Recovery in src/utils/settleLoadSave.js. Save fingerprints the payload
+and stores the operation ID. After a 30-second POST timeout or another
+ambiguous response, the client checks a scoped commit marker once. The
+status request has a 10-second timeout. A negative status can occur
+before commit. The current flow then returns an unconfirmed result
+and asks the user to retry. The retry checks the previous operation
+first. The 30- and 10-second values are timeout ceilings.
+
+Secondary confirmed behaviors. Posted-receipt refresh runs every five
+seconds while the load is visible and on focus, visibility and receipt
+events. Multiple refreshes can overlap. The table recomputes visible row
+values when shared Dashboard state changes. The confirmed-success alert
+blocks browser interaction, and the settlement list refresh is awaited
+before navigation. For non-admin requests, authorizeAny can call the
+permission resolver multiple times and reread the same permission record.
+
+Suspected runtime costs requiring measurement. Receipt query scans or
+sorts, MongoDB pool checkout delay, counter collisions, transaction
+retries or commit stalls, overlapping refresh contention, long React
+frames, client network delay and cross-region API-to-database delay.
+The source does not rank these by production impact.
+
+3. DATABASE QUERY AUDIT
+
+Operation                                    Evidence and verification
+Load and settlement reads                     Check scoped load keys,
+                                             legacy IDs and duplicates.
+Posted receipt lookup                         Inspect current invoice-ID
+                                             and legacy bill references
+                                             independently. Capture
+                                             examined keys and docs.
+Receipt number preview                        Inspect the plan for tenant
+                                             and firm filter plus rno sort.
+                                             The existing series index
+                                             contains receiptSeries ahead
+                                             of rno.
+Receipt balance                               Inspect invoice lookup,
+                                             modern and historical receipt
+                                             references and array payload.
+Per-receipt allocation                        Invoice resolution and read,
+                                             receipt history aggregate,
+                                             floor update and conditional
+                                             reservation. Legacy ambiguity
+                                             can add an invoice query.
+Numbering                                    Floor update then increment.
+                                             Check same-series contention,
+                                             retry count and commit time.
+Financial writes                              Receipt write, journal version
+                                             lookup and journal write,
+                                             audit write, plus cheque bank,
+                                             instrument and event work.
+Final settlement writes                       Bill status, bill-type batch,
+                                             load document, operation
+                                             marker and transaction commit.
+
+Source estimate for a new cash receipt is about 11 awaited DB calls
+before shared, conditional and retry costs. At 100 new cash receipts,
+this is roughly 1,100 calls from that loop. It is an architectural
+count. Actual driver commands, per-query durations and execution plans
+for a full settlement remain unavailable.
+
+4. BENCHMARK AND DIAGNOSTIC EVIDENCE
+
+Fresh diagnostic execution. Ran the existing settlement allocation,
+receipt flow and save recovery files with the network-isolation preload.
+Result was 13 passes, zero failures. Test cases include lost response,
+operation-key reuse, changed draft preservation, validation rejection,
+historical ambiguity and over-allocation. These are isolated tests.
+
+Earlier observed data. The existing performance and integrity report
+records the following isolated bill-type transaction benchmarks for
+MongoDB 8.2.3. Each size has 10 measured runs per variant and zero
+receipts. Values include commit for the isolated phase.
+
+bills,old_update_commands,new_update_commands,old_median_ms,new_median_ms,old_p95_ms,new_p95_ms
+10,10,1,67.4,56.1,105.3,281.3
+20,20,1,67.0,45.4,594.6,64.0
+40,40,1,104.8,61.3,317.4,73.1
+80,80,1,116.4,77.3,339.5,122.6
+100,100,1,149.5,88.8,393.4,149.8
+
+The earlier real replica-set save subtest passed bill-type updates and
+sequential replay. Two runs of the broader suite had separate failures.
+One returned distinct IDs from a concurrent direct-receipt replay
+assertion. The other hit a catalog write conflict on the sales route.
+These prior observations do not establish a reproducible production
+integrity defect. Repeat same-key concurrent posting and verify actual
+receipt and journal counts. Also test legacy posted-receipt recognition
+against current invoice IDs and ambiguous historical references.
+
+5. COLLECTION PROCEDURE FOR MISSING EVIDENCE
+
+Use a disposable replica set and an isolated API instance with synthetic
+data. Exercise 10, 20, 40, 80, 100, 150 and 200 bills. Separate cash-heavy,
+mixed cheque, pending-heavy, legacy and cancellation workloads. Record
+exact receipt, cheque, pending and cancelled counts. Test an ordinary
+user and an admin, solo and concurrent saves, and simultaneous direct
+receipt posting. Repeat warm runs and keep cold samples separate.
+
+In the browser, record a trace from Receipt or Adjust click to first
+modal paint and to usable fields. Record Save click to confirmed
+commit separately from navigation. Capture request waterfall, TTFB and
+download timing and React commit duration. Export only sanitized timing
+and route metadata. Cross-check the request ID against the server trace.
+
+Enable SETTLE_LOAD_TIMINGS=1 in the isolated API for existing transaction,
+receipt-loop and bill-type timings. Add temporary stage timers for
+authorization, allocation, numbering, journals, cheque and audit work,
+and operation-marker writes. Capture commit attempts and outcome using
+driver command monitoring. Count commands by collection and command
+name, without logging command bodies. Capture pool checkout wait
+separately. Compare database command time and API-to-database latency
+with server metrics. Use read-only explain executionStats outside the
+write transaction for the matching read query shapes.
+
+Store one row per measured attempt with these columns.
+scenario,bills,receipts,cheques,pending,cancelled,user_type,concurrency,db_commands,retries,backend_ms,frontend_ms,commit_ms,save_total_ms,commit_result
+
+For an actual reported incident, use the existing operation ID and
+request ID to link client timeline, save outcome, retries, and status
+responses. Send no customer data or credentials. Confirm whether each
+repeat was a new POST, a status-only check, a rejected request or a
+response lost after commit before attributing a cause.
+
+6. PRIORITIZED 3-SECOND IMPLEMENTATION PLAN
+
+1. Remove the modal-opening dependency on preview numbering. Paint the
+   modal immediately. Keep submission gated on the verified balance.
+   Reuse receipt master data and same-company mappings within the
+   authorized firm and session. Guard against stale responses. Verify
+   mixed clicks, firm switching, read failures and payment validation.
+   Expected effect is removal of one awaited GET from the Receipt
+   opening path and fewer repeated lookups. Millisecond gain is unknown.
+
+2. Coalesce background refreshes and evaluate permissions against one
+   request-local permission snapshot. Trace ordinary users and validate
+   identical role, firm and fallback authorization behavior. Optimize
+   the read plans only after explaining both current and legacy shapes.
+   Query and database command savings depend on measured request volume.
+
+3. Batch invoice resolution and receipt history reads, then measure
+   ordered transactional writes and conditional allocation updates.
+   Preserve in-transaction balance reservations, rounding, update order,
+   retry behavior and rollback. Test same-invoice concurrent receipts,
+   legacy matches, and failure after partial processing. Measure command
+   reduction before changing counters or journal writes.
+
+4. Investigate counter and journal hot spots after tracing them. Any
+   counter batching must preserve receipt series, financial year,
+   monotonic numbering rules and rollback semantics. Any first-journal
+   path must preserve balanced validation and duplicate prevention.
+   Reconcile journals, receipt numbers and instruments before release.
+
+5. Recheck ambiguous saves with bounded automatic status polling using
+   the existing operation ID. Preserve drafts and show success after
+   confirmed commit. Measure duplicate clicks and lost responses.
+   Separate ancillary list navigation from the confirmation budget.
+
+Provisional budget for the agreed normal 100-bill mix at P95 is 300 ms
+for browser work and network, 200 ms for API and authorization, 2,000 ms
+for transaction work including commit, and 500 ms for confirmation and
+headroom. This is a planning allocation. End-to-end samples determine
+acceptance. The plan requires staging and financial reconciliation
+before rollout. Keep each patch independently reversible. Roll back
+the corresponding code or approved index change on regression. Existing
+measurements do not establish a need for Redis, migration or upgrades.
+
+7. FINAL STATUS
+
+Full measured settlement duration, critical production root cause,
+slowest measured query, allocation, numbering, journal and commit times,
+retry counts, pool wait and client/API network times are unavailable.
+Four high-priority source-level findings are identified above.
+No production-critical cause is confirmed by incident telemetry.
+The 2–3 second full-settlement target remains unverified. This TXT
+consolidates the requested report, query audit, benchmark data, plan and
+evidence. Production data, application business logic and deployment
+were untouched during this review.

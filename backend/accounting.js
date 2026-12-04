@@ -68,6 +68,25 @@ export const postBalancedJournal = async (entry, session) => {
   return journal;
 };
 
+export async function postSettlementReceiptJournals(scope, entries, session) {
+  if (!entries.length) return;
+  entries.forEach(entry => validateJournalEntryLines(entry.lines));
+  const sourceType = "RECEIPT";
+  const sourceIds = entries.map(entry => entry.sourceId);
+  const previous = await Journal.find({ ...scope, sourceType, sourceId: { $in: sourceIds } })
+    .sort({ postingVersion: -1 }).select("sourceId postingVersion").session(session).lean();
+  const versions = new Map();
+  for (const journal of previous) {
+    if (!versions.has(journal.sourceId)) versions.set(journal.sourceId, Number(journal.postingVersion || 0));
+  }
+  const documents = entries.map(entry => {
+    const postingVersion = (versions.get(entry.sourceId) ?? 0) + 1;
+    versions.set(entry.sourceId, postingVersion);
+    return { ...entry, ...scope, sourceType, postingVersion };
+  });
+  await Journal.insertMany(documents, { session, ordered: true });
+}
+
 export const reverseSourceJournal = async ({ distributorId, firmId, sourceType, sourceId, createdBy, documentDate, reason = "Reversal", requirePostedJournal = false }, session) => {
   // The latest event is either the current posting or its reversal. Never
   // reverse a reversal (including retries after a successful cancellation).

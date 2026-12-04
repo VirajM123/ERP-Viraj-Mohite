@@ -43,6 +43,8 @@ export default function DashboardHome({ userName, firmName, accountCount, itemCo
   const [taskTab, setTaskTab] = useState("invoices");
   const [trendDays, setTrendDays] = useState("7");
   const [collectionPeriod, setCollectionPeriod] = useState("today");
+  const [collectionResult, setCollectionResult] = useState(null);
+  const tenantKey = JSON.stringify([localStorage.getItem("distributorId"), localStorage.getItem("firmId")]);
   const [collectionDetail, setCollectionDetail] = useState("");
   const [savedJson, setSavedJson] = useState({});
   const [invoiceAction, setInvoiceAction] = useState("");
@@ -52,26 +54,47 @@ export default function DashboardHome({ userName, firmName, accountCount, itemCo
   const collectionEnd = collectionPeriod === "week" ? shiftDate(weekStart(date), -1) : date;
   useEffect(() => {
     const refresh = () => setSettlementRevision((revision) => revision + 1);
-    window.addEventListener("erp:settlement-committed", refresh);
-    return () => window.removeEventListener("erp:settlement-committed", refresh);
+    const events = ["erp:settlement-committed", "erp:receipt-committed", "erp:stock-committed"];
+    events.forEach((event) => window.addEventListener(event, refresh));
+    return () => events.forEach((event) => window.removeEventListener(event, refresh));
   }, []);
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
+    setSummary(null);
     const query = new URLSearchParams({
       date,
       fromDate: periodStart,
-      collectionFromDate: collectionStart,
-      collectionToDate: collectionEnd,
+      collectionFromDate: date,
+      collectionToDate: date,
     });
-    secureFetch(`${API_URL}/p0/dashboard/summary?${query}`, { cache: "no-store" })
+    secureFetch(`${API_URL}/p0/dashboard/summary?${query}`, { cache: "no-store", signal: controller.signal })
       .then(async (response) => {
         const result = await response.json();
         if (!response.ok || !result.success) throw new Error(result.message || "Unable to load dashboard summary");
-        if (!cancelled) { setSummary(result.data || null); setError(""); }
+        if (!controller.signal.aborted) { setSummary(result.data || null); setError(""); }
       })
-      .catch((cause) => { if (!cancelled) { setSummary(null); setError(cause.message || "Unable to load dashboard summary"); } });
-    return () => { cancelled = true; };
-  }, [date, periodStart, collectionStart, collectionEnd, settlementRevision]);
+      .catch((cause) => { if (!controller.signal.aborted) { setSummary(null); setError(cause.message || "Unable to load dashboard summary"); } });
+    return () => controller.abort();
+  }, [date, periodStart, tenantKey, settlementRevision]);
+
+  const collectionKey = JSON.stringify([tenantKey, date, collectionStart, collectionEnd, settlementRevision]);
+  useEffect(() => {
+    if (collectionStart === date && collectionEnd === date) return;
+    const controller = new AbortController();
+    const query = new URLSearchParams({
+      date, collectionFromDate: collectionStart, collectionToDate: collectionEnd, collectionOnly: "true",
+    });
+    secureFetch(`${API_URL}/p0/dashboard/summary?${query}`, { cache: "no-store", signal: controller.signal })
+      .then(async (response) => {
+        const result = await response.json();
+        if (!response.ok || !result.success) throw new Error(result.message || "Unable to load collections.");
+        if (!controller.signal.aborted) setCollectionResult({ key: collectionKey, rows: result.data.collectionRows });
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted) setCollectionResult({ key: collectionKey, error: error.message });
+      });
+    return () => controller.abort();
+  }, [date, collectionStart, collectionEnd, collectionKey]);
 
   const flash = summary?.flashCard;
   const salesPoints = summary?.salesTrend || [];
@@ -86,7 +109,9 @@ export default function DashboardHome({ userName, firmName, accountCount, itemCo
   const taskInvoices = taskTab === "einvoice" ? generateEInvoices : pendingInvoices;
   const loads = summary?.loads || [];
   const pendingLoads = loads.filter((row) => !row.delivered);
-  const collectionReceipts = (summary?.collectionRows || []).filter((row) => row.date >= collectionStart && row.date <= collectionEnd);
+  const usesSummaryCollections = collectionStart === date && collectionEnd === date;
+  const activeCollections = collectionResult?.key === collectionKey ? collectionResult : null;
+  const collectionReceipts = (usesSummaryCollections ? summary?.collectionRows : activeCollections?.rows) || [];
   const collectionAmounts = collectionReceipts.reduce((result, row) => {
     const method = collectionMethod(row);
     result[method] += Number(row.amount) || 0;
@@ -171,7 +196,7 @@ export default function DashboardHome({ userName, firmName, accountCount, itemCo
     </div>
     <div className="flash-dashboard-bottom">
       <section className="flash-dashboard-panel flash-dashboard-collection">
-        <div className="flash-dashboard-panel-heading"><h2>Collection Summary</h2><div className="flash-dashboard-heading-actions"><select aria-label="Collection period" value={collectionPeriod} onChange={(event) => { setCollectionPeriod(event.target.value); setCollectionDetail(""); }}><option value="today">Today</option><option value="week">Last Week</option><option value="month">This Month</option></select><button type="button" className="flash-dashboard-link" onClick={() => go("Receipt")}>View All</button></div></div>
+        <div className="flash-dashboard-panel-heading"><h2>Collection Summary</h2>{activeCollections?.error && <span role="alert">{activeCollections.error}</span>}<div className="flash-dashboard-heading-actions"><select aria-label="Collection period" value={collectionPeriod} onChange={(event) => { setCollectionPeriod(event.target.value); setCollectionDetail(""); }}><option value="today">Today</option><option value="week">Last Week</option><option value="month">This Month</option></select><button type="button" className="flash-dashboard-link" onClick={() => go("Receipt")}>View All</button></div></div>
         <div className="flash-dashboard-collection-grid">{[["upi", "UPI", QrCode, upiCollectionIcon], ["bank", "Bank", Landmark, bankCollectionIcon], ["cash", "Cash", Banknote, cashCollectionIcon], ["cheque", "Cheque", CreditCard], ["total", "Total Collection", ReceiptText]].map(([key, label, Icon, iconImage]) => <button type="button" key={key} className={`flash-dashboard-collection-item ${collectionDetail === key ? "active" : ""}`} onClick={() => setCollectionDetail((current) => current === key ? "" : key)}><span className={`flash-dashboard-summary-icon ${iconImage ? "image" : "green"}`}>{iconImage ? <img src={iconImage} alt="" /> : <Icon size={18} />}</span><span><small>{label}</small><strong>{money(collectionAmounts[key])}</strong></span></button>)}</div>
         {collectionDetail && <div className="flash-dashboard-summary-detail"><strong>{collectionDetail === "total" ? "All payments" : `${collectionDetail[0].toUpperCase()}${collectionDetail.slice(1)} payments`}</strong>{collectionReceipts.filter((row) => collectionDetail === "total" || collectionMethod(row) === collectionDetail).length ? <div className="flash-dashboard-table-scroll"><table><thead><tr><th>Date</th><th>Method</th><th>Amount</th></tr></thead><tbody>{collectionReceipts.filter((row) => collectionDetail === "total" || collectionMethod(row) === collectionDetail).map((row, index) => <tr key={`${row.date}-${index}`}><td>{row.date}</td><td>{collectionMethod(row)}</td><td>{money(row.amount)}</td></tr>)}</tbody></table></div> : <p>No payments for this period.</p>}</div>}
       </section>

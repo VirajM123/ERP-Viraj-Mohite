@@ -1,0 +1,76 @@
+scenario,layer,records,samples_per_variant,baseline_p50_ms,current_p50_ms,baseline_p95_ms,current_p95_ms,before_lookup_or_command_count,after_lookup_or_command_count,notes
+Credit Control row calculation,Local isolated CPU,1000 accounts and 20000 bills,20,240.43,1.13,309.88,2.05,,,Differential equality with old computation
+Authorization second alternative,Mock scoped model,2 alternatives,1,,,,,2,1,Lookup count only
+Settle Load prior Phase 2,Local replica set,100 bills and 97 receipts,2,1800.11,775.29,2057.36,835.43,986,218,Prior local evidence with sample P95 equal to maximum
+Sales Save initialized,Local replica set API,1000 lines on one stock key,1,2838.49,1119.90,,,2018,1018,One observed value per variant with zero aborts
+Sales Save startup,Local replica set API,1000 lines on one stock key,1,6897.20,7527.00,,,4035,3054,Startup samples with different retry counts
+Sales Save startup,Local replica set API,100 lines on one stock key,1,6152.04,5817.68,,,662,469,Startup samples with different stock write pass counts
+Sales Save ordered bulk,Initialized local replica set,10 lines across two stock keys,1,183.61,152.52,,,28,19,One observed response per variant
+Sales Save ordered bulk,Initialized local replica set,100 lines across two stock keys,1,294.68,193.97,,,118,19,One observed response per variant
+Sales Save ordered bulk,Initialized local replica set,500 lines across two stock keys,1,623.46,359.24,,,518,19,One observed response per variant
+Sales Save ordered bulk,Initialized local replica set,1000 lines across two stock keys,3,1303.63,457.18,2166.20,488.85,1018,19,Sample P95 equals maximum
+Sales Save ordered bulk,Initialized local replica set,2000 lines across two stock keys,1,2402.16,1318.28,,,2018,19,One observed response per variant
+Settle Load receipt numbering range,Local replica set API,100 bills and 97 same-scope receipts,1,1164.69,1158.10,,,218,123,One reconciled save and status sample per variant
+Purchase Save ordered stock batch,Disposable MongoDB 8.2 replica-set API,1000 repeated-key lines,3,899.83,373.29,974.72,400.75,1015 total / 1000 stock,16 total / 1 stock,"P95 is max of three samples; current route includes bounded transient-transaction retry; local timing only"
+Purchase Save ordered stock batch,Disposable MongoDB 8.2 replica-set API,1000 unique-key lines,3,962.01,466.94,1030.66,474.76,1016 total / 1000 stock,17 total / 1 stock,"P95 is max of three samples; current route includes bounded transient-transaction retry; local timing only"
+Purchase Save warm serial,Disposable MongoDB 8.2 replica-set API,100 repeated-key lines,50,,56.13,,82.44,,16 total / 1 stock,"Max 117.06 ms; commit P95 18 ms; checkout P95 1 ms; 50 commits; 0 retries"
+Purchase Save warm serial,Disposable MongoDB 8.2 replica-set API,100 unique-key lines,50,,64.35,,85.93,,16 total / 1 stock,"Max 106.70 ms; commit P95 11 ms; checkout P95 1 ms; 50 commits; 0 retries"
+Purchase Save warm serial,Disposable MongoDB 8.2 replica-set API,500 repeated-key lines,50,,181.29,,211.91,,16 total / 1 stock,"Max 265.79 ms; commit P95 14 ms; checkout P95 1 ms; 50 commits; 0 retries"
+Purchase Save warm serial,Disposable MongoDB 8.2 replica-set API,500 unique-key lines,50,,232.76,,316.55,,17 total / 1 stock,"Max 335.55 ms; commit P95 21 ms; checkout P95 1 ms; 50 commits; 0 retries"
+Purchase Save warm serial,Disposable MongoDB 8.2 replica-set API,1000 repeated-key lines,50,,349.86,,494.68,,16 total / 1 stock,"Max 556.51 ms; commit P95 26 ms; checkout P95 1 ms; 50 commits; 0 retries"
+Purchase Save warm serial,Disposable MongoDB 8.2 replica-set API,1000 unique-key lines,50,,439.38,,633.13,,17 total / 1 stock,"Max 722.96 ms; commit P95 35 ms; checkout P95 1 ms; 50 commits; 0 retries"
+Sales Edit repeated stock restoration,Disposable replica-set API,100 lines and 1 stock keys,1,358.18,268.76,,,321 total / 200 stock writes,222 total / 200 stock writes,One observed response per variant with matched financial snapshot
+Sales Cancellation repeated stock restoration,Disposable replica-set API,100 lines and 1 stock keys,1,235.80,147.06,,,216 total / 100 stock writes,117 total / 100 stock writes,One observed response per variant with matched financial snapshot
+Sales Edit repeated stock restoration,Disposable replica-set API,100 lines and 100 stock keys,1,322.82,305.15,,,322 total / 200 stock writes,322 total / 200 stock writes,One observed response per variant with matched financial snapshot
+Sales Cancellation repeated stock restoration,Disposable replica-set API,100 lines and 100 stock keys,1,226.35,212.23,,,216 total / 100 stock writes,216 total / 100 stock writes,One observed response per variant with matched financial snapshot
+Sales Edit repeated stock restoration,Disposable replica-set API,500 lines and 1 stock keys,1,1381.09,889.91,,,1522 total / 1000 stock writes,1023 total / 1000 stock writes,One observed response per variant with matched financial snapshot
+Sales Cancellation repeated stock restoration,Disposable replica-set API,500 lines and 1 stock keys,1,910.61,501.67,,,1016 total / 500 stock writes,517 total / 500 stock writes,One observed response per variant with matched financial snapshot
+Sales Edit repeated stock restoration,Disposable replica-set API,500 lines and 500 stock keys,1,1366.30,1223.70,,,1522 total / 1000 stock writes,1522 total / 1000 stock writes,One observed response per variant with matched financial snapshot
+Sales Cancellation repeated stock restoration,Disposable replica-set API,500 lines and 500 stock keys,1,1027.87,900.79,,,1016 total / 500 stock writes,1016 total / 500 stock writes,One observed response per variant with matched financial snapshot
+Sales Edit repeated stock restoration,Disposable replica-set API,1000 lines and 1 stock keys,1,2564.50,1672.36,,,3022 total / 2000 stock writes,2023 total / 2000 stock writes,One observed response per variant with matched financial snapshot
+Sales Cancellation repeated stock restoration,Disposable replica-set API,1000 lines and 1 stock keys,1,2064.00,911.91,,,2016 total / 1000 stock writes,1017 total / 1000 stock writes,One observed response per variant with matched financial snapshot
+Sales Edit repeated stock restoration,Disposable replica-set API,1000 lines and 1000 stock keys,1,3039.62,2260.67,,,3022 total / 2000 stock writes,3022 total / 2000 stock writes,One observed response per variant with matched financial snapshot
+Sales Cancellation repeated stock restoration,Disposable replica-set API,1000 lines and 1000 stock keys,1,1780.85,1597.94,,,2016 total / 1000 stock writes,2016 total / 1000 stock writes,One observed response per variant with matched financial snapshot
+Settle Load mixed cheque trace,Disposable replica-set API,100 bills and 97 receipts including 96 cheques,1,,999.44,,,,514 total,Status confirmation at 1003.62 ms and receipt processing at 832.20 ms
+Settle Load cash-heavy trace,Disposable replica-set API,100 bills and 97 receipts including 2 cheques,1,,1666.50,,,,433 observed,4 attempts and 17 startup index commands in the observation window
+Settle Load cash-heavy trace rerun,Disposable replica-set API,100 bills and 97 receipts including 2 cheques,1,,859.92,,,,171 observed,3 attempts and 7 startup index commands in the observation window
+Create Load candidate bill weights,Isolated CPU,100 bills and 100 products,50,1.10,0.28,1.37,0.47,,,Identical per-bill weights
+Create Load candidate bill weights,Isolated CPU,500 bills and 500 products,50,22.28,1.39,33.68,2.89,,,Identical per-bill weights
+Create Load candidate bill weights,Isolated CPU,1000 bills and 1000 products,50,96.54,2.94,132.22,6.38,,,Identical per-bill weights
+Purchase Edit metadata-complete repost,Disposable replica-set API,1 packed line,1,,,,,1 stock read,0 stock reads,Equal stock metadata and supplier net
+Settle Load house-bank reuse,Disposable replica-set API,100 bills and 96 same-bank cheques,1,999.44,698.48,,,514 total / 96 bank reads,419 total / 1 bank read,Single local observation per variant
+Settle Load new-receipt cheque lookup,Disposable replica-set API,100 bills and 96 same-bank cheques,1,1105.96,958.15,,,419 total / 96 instrument reads,323 total / 0 instrument reads,Single observations; commit 6 to 8 ms; one transaction attempt each
+Purchase Edit complete repost metadata,Disposable replica-set API,100 repeated-key lines,1,265.83,182.01,,,220 total / 100 stock reads,120 total / 0 stock reads,Single observations; stock movements and supplier net reconciled
+Purchase Edit complete repost metadata,Disposable replica-set API,100 distinct-key lines,1,276.95,159.15,,,220 total / 100 stock reads,120 total / 0 stock reads,Single observations; stock movements and supplier net reconciled
+Purchase Edit complete repost metadata,Disposable replica-set API,500 repeated-key lines,1,1201.48,740.28,,,1020 total / 500 stock reads,520 total / 0 stock reads,Single observations; stock movements and supplier net reconciled
+Purchase Edit complete repost metadata,Disposable replica-set API,500 distinct-key lines,1,1817.56,679.2,,,1020 total / 500 stock reads,520 total / 0 stock reads,Single observations; stock movements and supplier net reconciled
+Purchase Edit complete repost metadata,Disposable replica-set API,1000 repeated-key lines,1,3377.19,1402.81,,,2020 total / 1000 stock reads,1020 total / 0 stock reads,Single observations; stock movements and supplier net reconciled
+Purchase Edit complete repost metadata,Disposable replica-set API,1000 distinct-key lines,1,5838.07,1136.46,,,2020 total / 1000 stock reads,1020 total / 0 stock reads,Single observations; stock movements and supplier net reconciled
+Settle Load current worktree,Disposable replica-set API,100 bills and 96 same-bank cheques,5,,1047,,1269,323 historical,133,Fresh-process endpoint samples; nearest-rank P95 equals max; financial fixture passed; production P95 open
+Purchase Edit current worktree,Disposable replica-set API,1000 lines repeated and distinct,1 per key variant,,,,,1020 historical,21 each,1049 ms repeated and 1123 ms distinct; two stock writes; rollback and fixture checks passed
+Settle Load size matrix,Disposable replica-set API,50 bills and 46 same-bank cheques,1,,,,,,151 raw,1424 ms observed during index initialization with 16 background commands and five attempts
+Settle Load size matrix,Disposable replica-set API,50 bills and 2 cheques,1,,,,,,83,554 ms observed with one attempt
+Settle Load size matrix,Disposable replica-set API,100 bills and 2 cheques,1,,,,,,133,581 ms observed with one attempt
+Settle Load size matrix,Disposable replica-set API,200 bills and 196 same-bank cheques,1,,,,,,236,1134 ms observed with one attempt
+Settle Load size matrix,Disposable replica-set API,200 bills and 2 cheques,1,,,,,,236,1428 ms observed with one attempt
+Sales Edit ordered stock batching,Disposable replica-set API,100 lines with 1 stock keys,1 before and 3 after,,106.82,,108.49,222,24,Snapshots matched. Before single sample 241.19 ms. Stock writes 200 to 2.
+Sales Cancellation ordered stock batching,Disposable replica-set API,100 lines with 1 stock keys,1 before and 3 after,,70.28,,70.52,117,18,Snapshots matched. Before single sample 141.47 ms. Stock writes 100 to 1.
+Sales Edit ordered stock batching,Disposable replica-set API,100 lines with 100 stock keys,1 before and 3 after,,149.77,,199.83,322,25,Snapshots matched. Before single sample 309.35 ms. Stock writes 200 to 2.
+Sales Cancellation ordered stock batching,Disposable replica-set API,100 lines with 100 stock keys,1 before and 3 after,,88.38,,89.88,216,18,Snapshots matched. Before single sample 263.6 ms. Stock writes 100 to 1.
+Sales Edit ordered stock batching,Disposable replica-set API,500 lines with 1 stock keys,1 before and 3 after,,339.55,,340.36,1023,25,Snapshots matched. Before single sample 970.76 ms. Stock writes 1000 to 2.
+Sales Cancellation ordered stock batching,Disposable replica-set API,500 lines with 1 stock keys,1 before and 3 after,,192.8,,194.38,517,18,Snapshots matched. Before single sample 511.93 ms. Stock writes 500 to 1.
+Sales Edit ordered stock batching,Disposable replica-set API,500 lines with 500 stock keys,1 before and 3 after,,474.23,,494.53,1522,26,Snapshots matched. Before single sample 1223.86 ms. Stock writes 1000 to 2.
+Sales Cancellation ordered stock batching,Disposable replica-set API,500 lines with 500 stock keys,1 before and 3 after,,332.64,,344.74,1016,19,Snapshots matched. Before single sample 856.54 ms. Stock writes 500 to 1.
+Sales Edit ordered stock batching,Disposable replica-set API,1000 lines with 1 stock keys,1 before and 3 after,,613.45,,846.58,2023,25,Snapshots matched. Before single sample 1860.13 ms. Stock writes 2000 to 2.
+Sales Cancellation ordered stock batching,Disposable replica-set API,1000 lines with 1 stock keys,1 before and 3 after,,350.65,,353.1,1017,18,Snapshots matched. Before single sample 1032.61 ms. Stock writes 1000 to 1.
+Sales Edit ordered stock batching,Disposable replica-set API,1000 lines with 1000 stock keys,1 before and 3 after,,916.02,,981.71,3022,26,Snapshots matched. Before single sample 2443.72 ms. Stock writes 2000 to 2.
+Sales Cancellation ordered stock batching,Disposable replica-set API,1000 lines with 1000 stock keys,1 before and 3 after,,620.09,,626.44,2016,19,Snapshots matched. Before single sample 1587.32 ms. Stock writes 1000 to 1.
+Sales Save final warm serial,Disposable replica-set complete request,1000 lines repeated,50,,404.93,,547.37,19 historical reference,23 measured,One stock write and 50 successful commits. Max 626.84 ms. Financial invariants passed.
+Settle Load final profile,Disposable replica-set API,100 bills and 96 same-bank cheques,1,,,,,133,133,1303.10 ms during other local verification with one attempt. Rollback and integrity passed. No new percentile.
+Purchase Save final warm serial,Disposable replica-set API,100 lines and 1 stock keys,50,,78.4,,153.08,,16,50 successful commits. Max 162.56 ms. Zero retries. One stock write.
+Purchase Save final warm serial,Disposable replica-set API,100 lines and 100 stock keys,50,,90,,177.61,,16,50 successful commits. Max 194.04 ms. Zero retries. One stock write.
+Purchase Save final warm serial,Disposable replica-set API,500 lines and 1 stock keys,50,,217.72,,328.12,,16,50 successful commits. Max 415.72 ms. Zero retries. One stock write.
+Purchase Save final warm serial,Disposable replica-set API,500 lines and 500 stock keys,50,,297.84,,561.16,,17,50 successful commits. Max 597.86 ms. Zero retries. One stock write.
+Purchase Save final warm serial,Disposable replica-set API,1000 lines and 1 stock keys,50,,531.58,,980.26,,16,50 successful commits. Max 1144.18 ms. Zero retries. One stock write.
+Purchase Save final warm serial,Disposable replica-set API,1000 lines and 1000 stock keys,50,,617.79,,1183.3,,17,50 successful commits. Max 1272.29 ms. Zero retries. One stock write.
+Settle Load release-blocker check,Disposable replica-set API,100 bills and 96 same-bank cheques,1,,,,,133,133,1779.10 ms during concurrent local verification. One attempt and financial reconciliation passed.

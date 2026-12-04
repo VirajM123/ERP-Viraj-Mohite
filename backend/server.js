@@ -1,24 +1,25 @@
 import express from "express";
 import crypto from "node:crypto";
 import { validateOpeningTransactions } from "../shared/openingTransactions.js";
-import { salesBillingHeaderError } from "../shared/salesBillingRules.js";
+import { isBoxLikeSalesUnit, salesBillingHeaderError } from "../shared/salesBillingRules.js";
 import createOpeningBalancesRouter, { saveAccountWithOpenings } from "./openingBalances.js";
 import mongoose from "mongoose";
 import cors from "cors";
 import dotenv from "dotenv";
-import { createHeldChequeInstrument } from "./chequeReceiptLifecycle.js";
+import { createHeldChequeInstrument, flushNewReceiptCheques } from "./chequeReceiptLifecycle.js";
 import createTransactionRouter from "./transaction.js"; 
 import generalSetupRoutes from "./generalSetup.js";
 import companyWiseSeriesRoutes from "./companyWiseSeries.js";
 import createBatchLockRouter from "./batchLock.js";
 import printAccountDetailsRoutes from "./printAccountDetails.js";
-import { buildPrintLoadProductRows, buildPrintLoadPartyRows, calculateLoadWeight } from "./printLoadData.js";
+import { buildPrintLoadProductRows, buildPrintLoadPartyRows, calculateLoadBillWeights, calculateLoadWeight } from "./printLoadData.js";
+import { purchaseUnitFactor } from "../shared/purchaseUnits.js";
 import { excludeBillsInOtherLoads } from "./loadBillAvailability.js";
 import { buildLoadReports } from "./loadReports.js";
 import createSecuritySetupRouter from "./securitySetup.js";
 import { authorizeAny } from "./authorizeAny.js";
 import { allowedBrowserOrigin, browserLoginRequested, createBrowserSession, revokeBrowserSession } from "./browserSessions.js";
-import createFinancialPeriodsRouter from "./financialPeriods.js";
+import createFinancialPeriodsRouter, { validateFinancialOperation } from "./financialPeriods.js";
 import createImportRouter from "./importRoutes.js";
 import createDesktopImportRouter from "./desktopImportRoutes.js";
 import createProductSalesReportRouter from "./productSalesReport.js";
@@ -34,11 +35,11 @@ import {
   validatePasswordStrength,
   verifyPassword,
 } from "./auth.js";
-import { writeAuditEvent } from "./audit.js";
-import { postBalancedJournal, reverseSourceJournal } from "./accounting.js";
+import { insertAuditEvents, prepareAuditEvent, writeAuditEvent } from "./audit.js";
+import { postBalancedJournal, postSettlementReceiptJournals, reverseSourceJournal } from "./accounting.js";
 import { salesLoadStatusCondition } from "../shared/salesLoadStatus.js";
-import { activeSettlementInvoiceReference, reserveSettlementAllocation, resolveLoadedSalesInvoice, settlementInvoiceAction } from "./settlementAllocation.js";
-import { nextDocumentNumber } from "./counters.js";
+import { activeSettlementInvoiceReference, readLoadedSalesInvoices, readSettlementReceiptTotals, reserveSettlementAllocation, reserveSettlementAllocations, resolveLoadedSalesInvoice, settlementInvoiceAction } from "./settlementAllocation.js";
+import { nextDocumentNumber, reserveDocumentNumberRange } from "./counters.js";
 import { businessDateIST } from "./businessDate.js";
 import { assertSalesDateAllowed } from "./generalSetupDatePolicy.js";
 import { validateFinancialEnvelope } from "./financialValidation.js";
@@ -48,7 +49,7 @@ import createProductMappingRouter from "./productMapping.js";
 import { assertMasterNotUsed } from "./masterUsageGuard.js";
 import { apiErrorHandler } from "./apiError.js";
 import { buildAllowedOrigins, corsOriginAllowed } from "./corsOrigins.js";
-import { commitTransactionReliably } from "./transactionCommit.js";
+import { commitTransactionReliably, runRetryableTransaction } from "./transactionCommit.js";
 import { purchaseSupplierFilter } from "./purchaseSupplier.js";
 import { saveEInvoiceJson } from "./einvoiceJsonFiles.js";
 import { observeRequest } from "./observability.js";
@@ -281,9 +282,24 @@ const Company = mongoose.model("Mas_Company", companySchema);
 const securityRouter =
     createSecuritySetupRouter(User);
 
-const authorizeReadFor = (...permissions) => authorizeAny(securityRouter.authorize, permissions);
+const authorizeReadFor = (...permissions) =>
+  authorizeAny(securityRouter.authorize, permissions, securityRouter.authorizeOneOf);
 
 app.use("/api/financial-periods", ensureConnection, createFinancialPeriodsRouter(securityRouter));
+
+const checkInvoicePeriods = async (req, session, ...dates) => {
+  try {
+    await validateFinancialOperation(req, {
+      distributorId: req.auth.distributorId,
+      firmId: req.auth.firmId,
+      dates: [...new Set(dates.filter(Boolean))],
+      allowUnconfigured: true,
+    }, session);
+  } catch (error) {
+    if (error.status) error.statusCode = error.status;
+    throw error;
+  }
+};
 
 const authorizeFeatureMethods = (moduleCode, operationCode, actions) => (req, res, next) => {
   const action = actions[req.method];
@@ -1283,14 +1299,47 @@ const Group = mongoose.model("Mas_Group", groupSchema);
 const Category = mongoose.model("Mas_Category", categorySchema);
 const Product = mongoose.model("Mas_Product", productSchema);
 
-const applyProductMasterTaxRates = async ({ items, distributorId, firmId, session, captureLoadWeightBasis = false }) => {
-  const codes = items.map((item) => String(item.productCode || item.ProductCode || item.productId || item.code || String(item.product || "").split(" - ")[0] || "").trim());
+const invoiceProductCode = (item) => String(item.productCode || item.ProductCode || item.productId || item.code ||
+  String(item.product || "").split(" - ")[0] || "").trim();
+const purchasePackingKey = (item) => JSON.stringify([
+  invoiceProductCode(item),
+  String(item.batchNo || item.batch || item.selectedBatch?.batchNo || item.selectedBatch?.Batch || ".").trim() || ".",
+  Number(item.mrp ?? item.MRP ?? item.selectedBatch?.mrp ?? item.selectedBatch?.MRP ?? 0),
+  String(item.unitId ?? item.unit ?? "").trim().toUpperCase(),
+]);
+
+const applyProductMasterTaxRates = async ({ items, distributorId, firmId, session, captureLoadWeightBasis = false, validatePurchaseUnitBasis = false, validatePurchaseMasterPacking = false, historicalPurchaseItems = [] }) => {
+  const codes = items.map(invoiceProductCode);
   if (codes.some((code) => !code)) throw new Error("Every invoice item must contain a product code.");
   const products = await Product.find({ distributorId, firmId, productCode: { $in: [...new Set(codes)] }, isActive: true }).session(session).lean();
   const productMap = new Map(products.map((product) => [String(product.productCode), product]));
+  const historicalPacking = new Map();
+  for (const item of historicalPurchaseItems) {
+    const basis = item.purchaseUnitBasis;
+    if (basis && Number.isFinite(basis.factor) && basis.factor > 0) {
+      const key = purchasePackingKey(item);
+      if (!historicalPacking.has(key)) historicalPacking.set(key, new Set());
+      historicalPacking.get(key).add(basis.factor);
+    }
+  }
   for (let index = 0; index < items.length; index += 1) {
     const product = productMap.get(codes[index]);
     if (!product) throw new Error(`Product ${codes[index]} was not found in this firm.`);
+    if (validatePurchaseUnitBasis && items[index].purchaseUnitBasis) {
+      const selectedBasicUnit = String(items[index].purchaseUnitBasis.basicUnit || "").trim().toUpperCase();
+      const basicUnit = String(product.basicUnit || "").trim().toUpperCase();
+      if (!basicUnit || selectedBasicUnit !== basicUnit) {
+        throw Object.assign(new Error(`Purchase basic unit no longer matches the product master for ${codes[index]}.`), { statusCode: 400 });
+      }
+      if (validatePurchaseMasterPacking) {
+        const unit = items[index].unitId ?? items[index].unit;
+        const factor = purchaseUnitFactor(unit, basicUnit, items[index]);
+        if (!historicalPacking.get(purchasePackingKey(items[index]))?.has(factor) &&
+          factor !== purchaseUnitFactor(unit, basicUnit, product)) {
+          throw Object.assign(new Error(`Purchase packing does not match the product master for ${codes[index]}.`), { statusCode: 400 });
+        }
+      }
+    }
     if (captureLoadWeightBasis) {
       items[index].loadWeightBasis = { basicUnit: String(product.basicUnit || ""), weight: Number(product.weight || 0) };
     }
@@ -2353,7 +2402,7 @@ stockAdjustmentSchema.index(
 const StockAdjustment = mongoose.model("T_Stock_Adjustment", stockAdjustmentSchema);
 const PurchaseHeader = mongoose.model("T_Pur_Header", purchaseHeaderSchema);
 
-const enforceTrustedSalesRates = async ({ req, items, distributorId, firmId, gdCode, generalSetup, session }) => {
+const enforceTrustedSalesRates = async ({ req, items, distributorId, firmId, gdCode, generalSetup, session, historicalItems = [] }) => {
   const normalize = (value) => String(value ?? "").trim();
   const itemKey = (productCode, batch, mrp) => [normalize(productCode).toUpperCase(), normalize(batch || ".").toUpperCase(), Number(mrp || 0)].join("\u0000");
   const productCodes = [...new Set(items.map((item) => normalize(item.productCode || item.productId || item.code || String(item.product || "").split(" - ")[0])).filter(Boolean))];
@@ -2361,6 +2410,15 @@ const enforceTrustedSalesRates = async ({ req, items, distributorId, firmId, gdC
   const products = await Product.find({ distributorId, firmId, productCode: { $in: productCodes }, isActive: true }).session(session).lean();
   const stockByKey = new Map(stockRows.map((row) => [itemKey(row.ProdCode, row.Batch, row.MRP), row]));
   const productByCode = new Map(products.map((row) => [normalize(row.productCode).toUpperCase(), row]));
+  const historicalFactors = new Map();
+  for (const line of historicalItems) {
+    const basis = line.salesUnitBasis;
+    if (!basis) continue;
+    const key = itemKey(invoiceProductCode(line), line.salesStockKey?.batchNo ?? line.batchNo, line.salesStockKey?.mrp ?? line.mrp);
+    const unitKey = `${key}\u0000${normalize(line.units ?? line.unit).toUpperCase()}`;
+    if (!historicalFactors.has(unitKey)) historicalFactors.set(unitKey, new Set());
+    historicalFactors.get(unitKey).add(basis.factor);
+  }
   // The sales-billing screen uses this General Setup setting to decide whether
   // the Rate field can be edited. Keep the server-side rule identical so an
   // enabled setting permits the edited rate to be saved as well. readSetupBoolean
@@ -2374,9 +2432,26 @@ const enforceTrustedSalesRates = async ({ req, items, distributorId, firmId, gdC
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index];
     const code = normalize(item.productCode || item.productId || item.code || String(item.product || "").split(" - ")[0]);
-    const stock = stockByKey.get(itemKey(code, item.batchNo || item.Batch || item.selectedBatch?.Batch, item.mrp ?? item.MRP ?? item.selectedBatch?.MRP));
+    const key = itemKey(code, item.batchNo || item.Batch || item.selectedBatch?.Batch, item.mrp ?? item.MRP ?? item.selectedBatch?.MRP);
+    const stock = stockByKey.get(key);
     const product = productByCode.get(code.toUpperCase());
-    const trustedRate = Number(stock?.SRate || product?.Rate_Per_Unit || 0);
+    let trustedRate = Number(stock?.SRate || product?.Rate_Per_Unit || 0);
+    if (item.salesUnitBasis) {
+      const basis = item.salesUnitBasis;
+      const basicUnit = String(product?.basicUnit || "").trim().toUpperCase();
+      if (!basicUnit || String(basis.basicUnit || "").trim().toUpperCase() !== basicUnit ||
+        !["BASIC", "SELECTED"].includes(basis.rateBasis)) {
+        throw Object.assign(new Error(`Invalid unit or rate basis for sales product ${code}.`), { statusCode: 400 });
+      }
+      const unit = item.units ?? item.unit;
+      const factor = purchaseUnitFactor(unit, basicUnit, item);
+      const packing = { boxPack: stock?.BoxPack ?? product?.boxPack, inboxPack: stock?.InBoxPack ?? product?.inboxPack };
+      if (!historicalFactors.get(`${key}\u0000${normalize(unit).toUpperCase()}`)?.has(factor) &&
+        factor !== purchaseUnitFactor(unit, basicUnit, packing)) {
+        throw Object.assign(new Error(`Sales packing does not match the selected stock or product master for ${code}.`), { statusCode: 400 });
+      }
+      if (basis.rateBasis === "SELECTED") trustedRate *= factor;
+    }
     const submittedRate = Number(item.rate ?? item.salesRate ?? item.SRate ?? 0);
     const changed = trustedRate <= 0 || Math.abs(submittedRate - trustedRate) > 0.001;
     if (changed && !overrideAllowed) {
@@ -5196,32 +5271,25 @@ app.get(
         ];
       }
 
-      const totalRecords =
-        await Company.countDocuments(filter);
-
-      const totalPages = Math.max(
-        1,
-        Math.ceil(totalRecords / limit)
-      );
-
-      const currentPage = Math.min(
-        page,
-        totalPages
-      );
-
-      const skip =
-        (currentPage - 1) * limit;
-
-      const companies = await Company.find(
-        filter
-      )
-        .sort({
-          createdAt: -1,
-          _id: -1,
-        })
-        .skip(skip)
-        .limit(limit)
-        .lean();
+      const loadCompanyPage = (pageToLoad) =>
+        Company.find(filter)
+          .sort({
+            createdAt: -1,
+            _id: -1,
+          })
+          .skip((pageToLoad - 1) * limit)
+          .limit(limit)
+          .lean();
+      const [totalRecords, requestedCompanies] = await Promise.all([
+        Company.countDocuments(filter),
+        loadCompanyPage(page),
+      ]);
+      const totalPages = Math.max(1, Math.ceil(totalRecords / limit));
+      const currentPage = Math.min(page, totalPages);
+      const companies =
+        currentPage === page
+          ? requestedCompanies
+          : await loadCompanyPage(currentPage);
 
       return res.json({
         success: true,
@@ -5587,30 +5655,25 @@ app.get(
         ];
       }
 
-      const totalRecords =
-        await Group.countDocuments(filter);
-
-      const totalPages = Math.max(
-        1,
-        Math.ceil(totalRecords / limit)
-      );
-
-      const currentPage = Math.min(
-        page,
-        totalPages
-      );
-
-      const skip =
-        (currentPage - 1) * limit;
-
-      const groups = await Group.find(filter)
-        .sort({
-          createdAt: -1,
-          _id: -1,
-        })
-        .skip(skip)
-        .limit(limit)
-        .lean();
+      const loadGroupPage = (pageToLoad) =>
+        Group.find(filter)
+          .sort({
+            createdAt: -1,
+            _id: -1,
+          })
+          .skip((pageToLoad - 1) * limit)
+          .limit(limit)
+          .lean();
+      const [totalRecords, requestedGroups] = await Promise.all([
+        Group.countDocuments(filter),
+        loadGroupPage(page),
+      ]);
+      const totalPages = Math.max(1, Math.ceil(totalRecords / limit));
+      const currentPage = Math.min(page, totalPages);
+      const groups =
+        currentPage === page
+          ? requestedGroups
+          : await loadGroupPage(currentPage);
 
       return res.json({
         success: true,
@@ -5821,31 +5884,25 @@ app.get(
         ];
       }
 
-      const totalRecords =
-        await Category.countDocuments(filter);
-
-      const totalPages = Math.max(
-        1,
-        Math.ceil(totalRecords / limit)
-      );
-
-      const currentPage = Math.min(
-        page,
-        totalPages
-      );
-
-      const skip =
-        (currentPage - 1) * limit;
-
-      const categories =
-        await Category.find(filter)
+      const loadCategoryPage = (pageToLoad) =>
+        Category.find(filter)
           .sort({
             createdAt: -1,
             _id: -1,
           })
-          .skip(skip)
+          .skip((pageToLoad - 1) * limit)
           .limit(limit)
           .lean();
+      const [totalRecords, requestedCategories] = await Promise.all([
+        Category.countDocuments(filter),
+        loadCategoryPage(page),
+      ]);
+      const totalPages = Math.max(1, Math.ceil(totalRecords / limit));
+      const currentPage = Math.min(page, totalPages);
+      const categories =
+        currentPage === page
+          ? requestedCategories
+          : await loadCategoryPage(currentPage);
 
       return res.json({
         success: true,
@@ -6260,45 +6317,29 @@ app.get(
         filter.$and = andConditions;
       }
 
-      /*
-      * Count matching records.
-      */
-      const totalRecords =
-        await Product.countDocuments(filter);
+      const loadProductPage = (pageToLoad) =>
+        Product.find(filter)
+          .sort({
+            ProdName: 1,
+            productName: 1,
+            ProdCode: 1,
+            productCode: 1,
+            _id: 1,
+          })
+          .skip((pageToLoad - 1) * limit)
+          .limit(limit)
+          .lean();
 
-      const totalPages = Math.max(
-        1,
-        Math.ceil(totalRecords / limit)
-      );
-
-      /*
-      * Prevent requesting a page greater than
-      * the available page count.
-      */
-      const currentPage = Math.min(
-        page,
-        totalPages
-      );
-
-      const skip =
-        (currentPage - 1) * limit;
-
-      /*
-      * Fetch only the current page.
-      */
-      const products = await Product.find(
-        filter
-      )
-        .sort({
-          ProdName: 1,
-          productName: 1,
-          ProdCode: 1,
-          productCode: 1,
-          _id: 1,
-        })
-        .skip(skip)
-        .limit(limit)
-        .lean();
+      const [totalRecords, requestedProducts] = await Promise.all([
+        Product.countDocuments(filter),
+        loadProductPage(page),
+      ]);
+      const totalPages = Math.max(1, Math.ceil(totalRecords / limit));
+      const currentPage = Math.min(page, totalPages);
+      const products =
+        currentPage === page
+          ? requestedProducts
+          : await loadProductPage(currentPage);
 
       return res.status(200).json({
         success: true,
@@ -8592,7 +8633,13 @@ app.put(
   ),
   async (req, res) => {
   const session = await mongoose.startSession();
+  try {
+    return await updateSalesBill(true);
+  } finally {
+    await session.endSession();
+  }
 
+  async function updateSalesBill(batchDeductions) {
   try {
     session.startTransaction();
 
@@ -8664,11 +8711,25 @@ app.put(
       session,
     });
     assertSalesDateAllowed({ setup: generalSetup, existingDate: oldBill.BillDate, documentDate: BillDate, action: "edit" });
+    await checkInvoicePeriods(req, session, oldBill.BillDate, BillDate);
     await applyProductMasterTaxRates({ items, distributorId, firmId, session, captureLoadWeightBasis: true });
-    await enforceTrustedSalesRates({ req, items, distributorId, firmId, gdCode: GDCode, generalSetup, session });
-    const canonicalSales = validateFinancialEnvelope(req.body, items, { vatMode: generalSetup?.vatOn });
+    await enforceTrustedSalesRates({ req, items, distributorId, firmId, gdCode: GDCode, generalSetup, session,
+      historicalItems: oldBill.GDCode === GDCode ? oldBill.items : undefined });
+    if (oldBill.items?.length && oldBill.items.every((item) => item.salesUnitBasis) && items.some((item) => !item.salesUnitBasis)) {
+      throw Object.assign(new Error("This bill requires an explicit sales unit and rate basis on every item."), { statusCode: 400 });
+    }
+    const canonicalSales = validateFinancialEnvelope(req.body, items, { vatMode: generalSetup?.vatOn, salesUnitConversion: true });
     items.splice(0, items.length, ...canonicalSales.items);
     Object.assign(req.body, canonicalSales);
+
+    if (req.body.settleLoadAdjustment === true && Number(oldBill.LoadNo) > 0) {
+      const posted = await getLoadPostedReceipts({ distributorId, firmId }, [{
+        SalesBillId: oldBill._id, BillSeries: oldBill.BillSeries, BillNo: oldBill.BillNo,
+      }], session);
+      if (posted.get(settlementBillKey(oldBill))?.external) {
+        throw Object.assign(new Error("A receipt has already been posted for this bill."), { statusCode: 409 });
+      }
+    }
 
     const allowEditBillAfterLoad =
       generalSetup?.allowEditBillAfterLoad === true;
@@ -8762,6 +8823,8 @@ const editedStockItems = await applySalesStockMovement({
     -1,
 
   allowNegativeStock,
+
+  batchDeductions,
 
   session,
 });
@@ -9272,6 +9335,11 @@ loadQuantityUpdated:
     });
   } catch (error) {
     if (session.inTransaction()) await session.abortTransaction();
+    if (error === salesStockBulkMismatch && batchDeductions) {
+      // The transaction was aborted, including restoration. Retain the existing
+      // line-specific stock diagnostics by rerunning the guarded deductions in order.
+      return updateSalesBill(false);
+    }
 
     const duplicateKeyText = `${JSON.stringify(
       error.keyPattern || {}
@@ -9297,8 +9365,7 @@ loadQuantityUpdated:
           ? "A related sales record already exists. Please retry the update."
           : error.message || "Sales update failed",
     });
-  } finally {
-    session.endSession();
+  }
   }
 });
 app.get(
@@ -10726,330 +10793,307 @@ app.post(
   const session = await mongoose.startSession();
 
   try {
-    session.startTransaction();
-
-    let {
-      distributorId,
-      firmId,
-      firmName,
-      invoiceDate,
-      vouSer,
-      vouNo,
-      vno,
-      supplierCode,
-      supplierName,
-      company,
-      gdCode,
-      godownName,
-      isIgst,
-      invoiceNumber,
-      narration,
-      items = [],
-    } = req.body;
-
-    if (!distributorId || !firmId) {
-      throw new Error("Distributor/Firm not found");
-    }
-
-    if (!vouNo) {
-      throw new Error("Vou No is required");
-    }
-
-    if (!supplierName) {
-      throw new Error("Supplier is required");
-    }
-
-    if (!gdCode) {
-      throw new Error("Godown code is required");
-    }
-
-    if (!items.length) {
-      throw new Error("At least one product is required");
-    }
-    const purchaseSetup = await loadFirmGeneralSetup({ distributorId, firmId, session });
-    assertSalesDateAllowed({ setup: purchaseSetup, documentDate: invoiceDate, action: "create" });
-    await applyProductMasterTaxRates({ items, distributorId, firmId, session });
-    const canonicalPurchase = validateFinancialEnvelope(req.body, items, { type: "purchase" });
-    items.splice(0, items.length, ...canonicalPurchase.items);
-    Object.assign(req.body, canonicalPurchase);
-    const lastPurchaseForCounter = await PurchaseHeader.findOne({ distributorId, firmId, vouSer: String(vouSer || "").trim() }).sort({ vouNo: -1 }).session(session).lean();
-    const assignedVouNo = req.body._desktopImport === true && Number(vouNo) > 0
-      ? Number(vouNo)
-      : await nextDocumentNumber({ distributorId, firmId, documentType: "PURCHASE", series: String(vouSer || "").trim(), documentDate: invoiceDate, session, minimumValue: Number(lastPurchaseForCounter?.vouNo || 0) });
-    const purchaseSupplier = await OtherAccount.findOne(purchaseSupplierFilter(req.body)).session(session).lean();
-    const purchaseCompany = await Company.findOne({ distributorId, firmId, isActive: { $ne: false }, $or: [{ companyCode: company }, { companyName: company }] }).session(session).lean();
-    const purchaseGodown = await GodownModel.findOne({ distributorId, firmId, godownCode: gdCode, isActive: { $ne: false } }).session(session).lean();
-    if (!purchaseSupplier) throw Object.assign(new Error("Invalid or inactive supplier account."), { statusCode: 400 });
-    if (!purchaseCompany) throw Object.assign(new Error("Invalid or inactive company."), { statusCode: 400 });
-    if (!purchaseGodown) throw Object.assign(new Error("Invalid or inactive godown."), { statusCode: 400 });
-    if (req.body.supplierId) {
-      supplierCode = purchaseSupplier.accountCode;
-      supplierName = purchaseSupplier.accountName;
-      if (!String(supplierCode ?? "").trim()) throw Object.assign(new Error("The selected supplier has no account code. Please update Other Account Master."), { statusCode: 400 });
-    }
-    const purchaseSnapshot = { capturedAt: new Date(), supplier: purchaseSupplier ? { code: purchaseSupplier.accountCode, name: purchaseSupplier.accountName, address: purchaseSupplier.address || "", gstin: purchaseSupplier.gstNo || "", state: purchaseSupplier.state || "", pinCode: purchaseSupplier.pinCode || "" } : { code: supplierCode || "", name: supplierName || "" }, company: purchaseCompany ? { code: purchaseCompany.companyCode, name: purchaseCompany.companyName, address: purchaseCompany.companyAddress || "", gstin: purchaseCompany.gstNo || "", state: purchaseCompany.state || "" } : null, products: items.map((item) => ({ code: item.productCode || item.code || "", name: item.productName || "", hsn: item.hsn || "", gstRate: Number(item.gst || 0), mrp: Number(item.mrp || 0), rate: Number(item.purRate ?? item.purchaseRate ?? 0) })) };
-
-    const header = await PurchaseHeader.create(
-      [{
+    const purchaseResult = await runRetryableTransaction(session, async () => {
+      let {
         distributorId,
         firmId,
         firmName,
         invoiceDate,
-        vouSer: String(vouSer || "").trim(),
-        vouNo: assignedVouNo,
-        vno: vno || "",
-        supplierCode: supplierCode || "",
+        vouSer,
+        vouNo,
+        vno,
+        supplierCode,
         supplierName,
         company,
         gdCode,
         godownName,
-        isIgst: isIgst || "N",
+        isIgst,
         invoiceNumber,
         narration,
+        items = [],
+      } = req.body;
 
-        mrpTotal: Number(req.body.mrpTotal || 0),
-        grossAmount: Number(req.body.grossAmount || 0),
-        cgstAmt: Number(req.body.cgstAmt || 0),
-        sgstAmt: Number(req.body.sgstAmt || 0),
-        igstAmt: Number(req.body.igstAmt || 0),
-        qbtAmt: Number(req.body.qbtAmt || 0),
-        rounding: Number(req.body.rounding || 0),
-        netAmt: Number(req.body.netAmt || 0),
+      if (!distributorId || !firmId) {
+        throw new Error("Distributor/Firm not found");
+      }
 
-        items,
-        historicalSnapshot: purchaseSnapshot,
-        isActive: true,
-      }],
-      { session }
-    );
-    const purchaseTax = Number(req.body.cgstAmt || 0) + Number(req.body.sgstAmt || 0) + Number(req.body.igstAmt || 0);
-    await postBalancedJournal({
-      distributorId, firmId, sourceType: "PURCHASE", sourceId: String(header[0]._id),
-      documentNo: `${String(vouSer || "")}${assignedVouNo}`, documentDate: String(invoiceDate || ""), createdBy: req.auth.userId,
-      lines: [
-        { accountCode: "PURCHASE", debit: Number(req.body.netAmt || 0) - purchaseTax, credit: 0, narration: narration || "Purchase" },
-        ...(purchaseTax > 0 ? [{ accountCode: "INPUT_GST", debit: purchaseTax, credit: 0, narration: "Input GST" }] : []),
-        { accountCode: String(supplierCode || supplierName), debit: 0, credit: Number(req.body.netAmt || 0), narration: narration || "Purchase" },
-      ],
-    }, session);
-    await writeAuditEvent(req, { entityType: "PURCHASE", entityId: String(header[0]._id), action: "CREATE", after: header[0].toObject() }, session);
+      if (!vouNo) {
+        throw new Error("Vou No is required");
+      }
 
-    for (const item of items) {
-      const prodCode = String(
-        item.productCode ||
-        item.code ||
-        item.productId ||
-        String(item.product || "")
-          .split(" - ")[0] ||
-        ""
-      ).trim();
+      if (!supplierName) {
+        throw new Error("Supplier is required");
+      }
 
-      const batchNo =
-        String(
-          item.batchNo ||
-          item.batch ||
-          item.selectedBatch?.batchNo ||
-          item.selectedBatch?.Batch ||
-          "."
-        ).trim() || ".";
+      if (!gdCode) {
+        throw new Error("Godown code is required");
+      }
 
-      const mrp = Number(
-        item.mrp ??
-        item.MRP ??
-        item.selectedBatch?.mrp ??
-        item.selectedBatch?.MRP ??
-        0
+      if (!items.length) {
+        throw new Error("At least one product is required");
+      }
+      const purchaseSetup = await loadFirmGeneralSetup({ distributorId, firmId, session });
+      assertSalesDateAllowed({ setup: purchaseSetup, documentDate: invoiceDate, action: "create" });
+      await checkInvoicePeriods(req, session, invoiceDate);
+      if (req.body.purchaseUnitVersion !== undefined &&
+        (req.body.purchaseUnitVersion !== 1 || req.body._desktopImport === true || items.some((item) => !item.purchaseUnitBasis))) {
+        throw Object.assign(new Error("Each purchase item requires an explicit unit and rate basis."), { statusCode: 400 });
+      }
+      await applyProductMasterTaxRates({
+        items, distributorId, firmId, session,
+        validatePurchaseUnitBasis: req.body._desktopImport !== true,
+        validatePurchaseMasterPacking: req.body._desktopImport !== true,
+      });
+      const canonicalPurchase = validateFinancialEnvelope(req.body, items, { type: "purchase", purchaseUnitConversion: true });
+      items.splice(0, items.length, ...canonicalPurchase.items);
+      Object.assign(req.body, canonicalPurchase);
+      const lastPurchaseForCounter = await PurchaseHeader.findOne({ distributorId, firmId, vouSer: String(vouSer || "").trim() }).sort({ vouNo: -1 }).session(session).lean();
+      const assignedVouNo = req.body._desktopImport === true && Number(vouNo) > 0
+        ? Number(vouNo)
+        : await nextDocumentNumber({ distributorId, firmId, documentType: "PURCHASE", series: String(vouSer || "").trim(), documentDate: invoiceDate, session, minimumValue: Number(lastPurchaseForCounter?.vouNo || 0) });
+      const purchaseSupplier = await OtherAccount.findOne(purchaseSupplierFilter(req.body)).session(session).lean();
+      const purchaseCompany = await Company.findOne({ distributorId, firmId, isActive: { $ne: false }, $or: [{ companyCode: company }, { companyName: company }] }).session(session).lean();
+      const purchaseGodown = await GodownModel.findOne({ distributorId, firmId, godownCode: gdCode, isActive: { $ne: false } }).session(session).lean();
+      if (!purchaseSupplier) throw Object.assign(new Error("Invalid or inactive supplier account."), { statusCode: 400 });
+      if (!purchaseCompany) throw Object.assign(new Error("Invalid or inactive company."), { statusCode: 400 });
+      if (!purchaseGodown) throw Object.assign(new Error("Invalid or inactive godown."), { statusCode: 400 });
+      if (req.body.supplierId) {
+        supplierCode = purchaseSupplier.accountCode;
+        supplierName = purchaseSupplier.accountName;
+        if (!String(supplierCode ?? "").trim()) throw Object.assign(new Error("The selected supplier has no account code. Please update Other Account Master."), { statusCode: 400 });
+      }
+      const purchaseSnapshot = { capturedAt: new Date(), supplier: purchaseSupplier ? { code: purchaseSupplier.accountCode, name: purchaseSupplier.accountName, address: purchaseSupplier.address || "", gstin: purchaseSupplier.gstNo || "", state: purchaseSupplier.state || "", pinCode: purchaseSupplier.pinCode || "" } : { code: supplierCode || "", name: supplierName || "" }, company: purchaseCompany ? { code: purchaseCompany.companyCode, name: purchaseCompany.companyName, address: purchaseCompany.companyAddress || "", gstin: purchaseCompany.gstNo || "", state: purchaseCompany.state || "" } : null, products: items.map((item) => ({ code: item.productCode || item.code || "", name: item.productName || "", hsn: item.hsn || "", gstRate: Number(item.gst || 0), mrp: Number(item.mrp || 0), rate: Number(item.purRate ?? item.purchaseRate ?? 0) })) };
+
+      const header = await PurchaseHeader.create(
+        [{
+          distributorId,
+          firmId,
+          firmName,
+          invoiceDate,
+          vouSer: String(vouSer || "").trim(),
+          vouNo: assignedVouNo,
+          vno: vno || "",
+          supplierCode: supplierCode || "",
+          supplierName,
+          company,
+          gdCode,
+          godownName,
+          isIgst: isIgst || "N",
+          invoiceNumber,
+          narration,
+
+          mrpTotal: Number(req.body.mrpTotal || 0),
+          grossAmount: Number(req.body.grossAmount || 0),
+          cgstAmt: Number(req.body.cgstAmt || 0),
+          sgstAmt: Number(req.body.sgstAmt || 0),
+          igstAmt: Number(req.body.igstAmt || 0),
+          qbtAmt: Number(req.body.qbtAmt || 0),
+          rounding: Number(req.body.rounding || 0),
+          netAmt: Number(req.body.netAmt || 0),
+
+          items,
+          historicalSnapshot: purchaseSnapshot,
+          isActive: true,
+        }],
+        { session }
       );
+      const purchaseTax = Number(req.body.cgstAmt || 0) + Number(req.body.sgstAmt || 0) + Number(req.body.igstAmt || 0);
+      await postBalancedJournal({
+        distributorId, firmId, sourceType: "PURCHASE", sourceId: String(header[0]._id),
+        documentNo: `${String(vouSer || "")}${assignedVouNo}`, documentDate: String(invoiceDate || ""), createdBy: req.auth.userId,
+        lines: [
+          { accountCode: "PURCHASE", debit: Number(req.body.netAmt || 0) - purchaseTax, credit: 0, narration: narration || "Purchase" },
+          ...(purchaseTax > 0 ? [{ accountCode: "INPUT_GST", debit: purchaseTax, credit: 0, narration: "Input GST" }] : []),
+          { accountCode: String(supplierCode || supplierName), debit: 0, credit: Number(req.body.netAmt || 0), narration: narration || "Purchase" },
+        ],
+      }, session);
+      await writeAuditEvent(req, { entityType: "PURCHASE", entityId: String(header[0]._id), action: "CREATE", after: header[0].toObject() }, session);
 
-      const qty =
-        Number(
-          item.quantity ??
-          item.qty ??
-          item.Qty ??
+      const purchaseStockOperations = [];
+      for (const item of items) {
+        const prodCode = String(
+          item.productCode ||
+          item.code ||
+          item.productId ||
+          String(item.product || "")
+            .split(" - ")[0] ||
+          ""
+        ).trim();
+
+        const batchNo =
+          String(
+            item.batchNo ||
+            item.batch ||
+            item.selectedBatch?.batchNo ||
+            item.selectedBatch?.Batch ||
+            "."
+          ).trim() || ".";
+
+        const mrp = Number(
+          item.mrp ??
+          item.MRP ??
+          item.selectedBatch?.mrp ??
+          item.selectedBatch?.MRP ??
           0
-        ) +
-        Number(
-          item.free ??
-          item.Free ??
+        );
+
+        const qty =
+          Number(
+            item.quantity ??
+            item.qty ??
+            item.Qty ??
+            0
+          ) +
+          Number(
+            item.free ??
+            item.Free ??
+            0
+          );
+
+        const finalPurchaseRate = Number(
+          item.purRate ??
+          item.purchaseRate ??
+          item.PurchaseRate ??
+          item.pRate ??
+          item.PRate ??
+          item.prate ??
+          item.selectedBatch?.purRate ??
+          item.selectedBatch?.purchaseRate ??
+          item.selectedBatch?.PurchaseRate ??
+          item.selectedBatch?.pRate ??
+          item.selectedBatch?.PRate ??
           0
         );
 
-      const finalPurchaseRate = Number(
-        item.purRate ??
-        item.purchaseRate ??
-        item.PurchaseRate ??
-        item.pRate ??
-        item.PRate ??
-        item.prate ??
-        item.selectedBatch?.purRate ??
-        item.selectedBatch?.purchaseRate ??
-        item.selectedBatch?.PurchaseRate ??
-        item.selectedBatch?.pRate ??
-        item.selectedBatch?.PRate ??
-        0
-      );
-
-      const finalSalesRate = Number(
-        item.salesRate ??
-        item.SalesRate ??
-        item.sRate ??
-        item.SRate ??
-        item.rate ??
-        item.selectedBatch?.salesRate ??
-        item.selectedBatch?.SalesRate ??
-        item.selectedBatch?.sRate ??
-        item.selectedBatch?.SRate ??
-        0
-      );
-
-      if (!prodCode) {
-        throw new Error(
-          "Product code is missing in Purchase item."
+        const finalSalesRate = Number(
+          item.salesRate ??
+          item.SalesRate ??
+          item.sRate ??
+          item.SRate ??
+          item.rate ??
+          item.selectedBatch?.salesRate ??
+          item.selectedBatch?.SalesRate ??
+          item.selectedBatch?.sRate ??
+          item.selectedBatch?.SRate ??
+          0
         );
-      }
 
-      if (
-        !Number.isFinite(mrp) ||
-        mrp <= 0
-      ) {
-        throw new Error(
-          `Valid MRP is required for product ${prodCode}.`
-        );
-      }
+        if (!prodCode) {
+          throw new Error(
+            "Product code is missing in Purchase item."
+          );
+        }
 
-      if (
-        !Number.isFinite(qty) ||
-        qty <= 0
-      ) {
-        throw new Error(
-          `Quantity is required for product ${prodCode}.`
-        );
-      }
+        if (
+          !Number.isFinite(mrp) ||
+          mrp <= 0
+        ) {
+          throw new Error(
+            `Valid MRP is required for product ${prodCode}.`
+          );
+        }
 
-      if (
-        !Number.isFinite(finalPurchaseRate) ||
-        finalPurchaseRate <= 0
-      ) {
-        throw new Error(
-          `Purchase Rate is required for product ${prodCode}, batch ${batchNo}, MRP ${mrp}.`
-        );
-      }
+        if (
+          !Number.isFinite(qty) ||
+          qty <= 0
+        ) {
+          throw new Error(
+            `Quantity is required for product ${prodCode}.`
+          );
+        }
 
-      if (typeof process !== "undefined" && process.env.DEBUG_PURCHASE_STOCK === "true") {
-        console.log(
-          "PURCHASE STOCK SAVE DEBUG:",
-          {
-            prodCode,
-            batchNo,
-            mrp,
-            qty,
-            finalPurchaseRate,
-            finalSalesRate,
-            rawPurRate:
-              item.purRate,
-          }
-        );
-      }
+        if (
+          !Number.isFinite(finalPurchaseRate) ||
+          finalPurchaseRate <= 0
+        ) {
+          throw new Error(
+            `Purchase Rate is required for product ${prodCode}, batch ${batchNo}, MRP ${mrp}.`
+          );
+        }
 
-      const updatedStock =
-        await Stock.findOneAndUpdate(
-          {
-            distributorId,
-            firmId,
-            GDCode: gdCode,
-            ProdCode: prodCode,
-            Batch: batchNo,
-            MRP: mrp,
+        if (typeof process !== "undefined" && process.env.DEBUG_PURCHASE_STOCK === "true") {
+          console.log(
+            "PURCHASE STOCK SAVE DEBUG:",
+            {
+              prodCode,
+              batchNo,
+              mrp,
+              qty,
+              finalPurchaseRate,
+              finalSalesRate,
+              rawPurRate:
+                item.purRate,
+            }
+          );
+        }
+
+        const filter = {
+          distributorId,
+          firmId,
+          GDCode: gdCode,
+          ProdCode: prodCode,
+          Batch: batchNo,
+          MRP: mrp,
+        };
+        const update = {
+          $setOnInsert: { ...filter },
+          $set: {
+            firmName,
+            isActive: true,
+            ExpDt: item.expDate || item.selectedBatch?.expDate || null,
+            MfgDt: item.mfgDate || item.selectedBatch?.mfgDate || null,
+            PRate: finalPurchaseRate,
+            SRate: finalSalesRate,
+            IsLocked: item.isLocked || item.selectedBatch?.isLocked || "N",
+            BoxPack: Number(
+              item.boxPack ??
+              item.BoxPack ??
+              item.selectedBatch?.boxPack ??
+              item.selectedBatch?.BoxPack ??
+              1
+            ),
+            InBoxPack: Number(
+              item.inBoxPack ??
+              item.inboxPack ??
+              item.InBoxPack ??
+              item.selectedBatch?.inBoxPack ??
+              item.selectedBatch?.inboxPack ??
+              item.selectedBatch?.InBoxPack ??
+              item.ratePerUnit ??
+              1
+            ),
           },
-          {
-            $setOnInsert: {
-              distributorId,
-              firmId,
+          $inc: { Qty: qty },
+        };
 
-              GDCode: gdCode,
-              ProdCode: prodCode,
-              Batch: batchNo,
-              MRP: mrp,
-            },
+        // bulkWrite skips update validators; validate the updated schema paths first.
+        await Stock.validate(update.$set, Object.keys(update.$set));
+        purchaseStockOperations.push({
+          updateOne: { filter, update, upsert: true, setDefaultsOnInsert: true },
+        });
+      }
 
-            $set: {
-              firmName,
-              isActive: true,
+      const stockResult = await Stock.bulkWrite(purchaseStockOperations, { ordered: true, session });
+      if (stockResult.matchedCount + stockResult.upsertedCount !== purchaseStockOperations.length) {
+        throw new Error("Purchase stock update did not apply every item.");
+      }
 
-              ExpDt:
-                item.expDate ||
-                item.selectedBatch?.expDate ||
-                null,
+      await recordStockMovements({
+        distributorId, firmId, godown: gdCode, items, movementDate: invoiceDate,
+        sourceType: "PURCHASE", sourceId: header[0]._id,
+        documentNo: `${String(vouSer || "")}${assignedVouNo}`, direction: 1,
+        userId: req.auth.userId, session,
+      });
 
-              MfgDt:
-                item.mfgDate ||
-                item.selectedBatch?.mfgDate ||
-                null,
-
-              PRate:
-                finalPurchaseRate,
-
-              SRate:
-                finalSalesRate,
-
-              IsLocked:
-                item.isLocked ||
-                item.selectedBatch?.isLocked ||
-                "N",
-
-              BoxPack: Number(
-                item.boxPack ??
-                item.BoxPack ??
-                item.selectedBatch?.boxPack ??
-                item.selectedBatch?.BoxPack ??
-                1
-              ),
-
-              InBoxPack: Number(
-                item.inBoxPack ??
-                item.inboxPack ??
-                item.InBoxPack ??
-                item.selectedBatch?.inBoxPack ??
-                item.selectedBatch?.inboxPack ??
-                item.selectedBatch?.InBoxPack ??
-                item.ratePerUnit ??
-                1
-              ),
-            },
-
-            $inc: {
-              Qty: qty,
-            },
-          },
-          {
-            upsert: true,
-            new: true,
-            session,
-            runValidators: true,
-            setDefaultsOnInsert: true,
-          }
-        );
-
-     
-    }
-
-    await recordStockMovements({
-      distributorId, firmId, godown: gdCode, items, movementDate: invoiceDate,
-      sourceType: "PURCHASE", sourceId: header[0]._id,
-      documentNo: `${String(vouSer || "")}${assignedVouNo}`, direction: 1,
-      userId: req.auth.userId, session,
+      const nextVouNo = assignedVouNo + 1;
+      return { header: header[0], nextVouNo };
     });
-    await commitTransactionReliably(session);
-
-    const nextVouNo = assignedVouNo + 1;
 
     res.status(201).json({
       success: true,
       message: "Purchase saved successfully",
-      data: {
-        header: header[0],
-      },
-      nextVouNo,
+      data: { header: purchaseResult.header },
+      nextVouNo: purchaseResult.nextVouNo,
     });
   } catch (error) {
     if (session.inTransaction()) await session.abortTransaction();
@@ -11087,6 +11131,10 @@ app.post(
               reverse old 100 -> stock -30
               apply new 200   -> stock 170
 ========================================================= */
+const purchaseStockMrp = item => Number(item.mrp ?? item.MRP ?? item.selectedBatch?.mrp ?? item.selectedBatch?.MRP ?? 0);
+const purchaseStockMissing = ({ ProdCode, Batch }) =>
+  Object.assign(new Error(`Purchase stock row is missing for ${ProdCode}, batch ${Batch}. Reconcile stock before reversal.`), { statusCode: 409 });
+
 const applyPurchaseStockMovement = async ({
   items,
   distributorId,
@@ -11097,6 +11145,25 @@ const applyPurchaseStockMovement = async ({
   session,
 }) => {
   const safeItems = Array.isArray(items) ? items : [];
+  const reversals = direction < 0 && safeItems.length > 1 &&
+    safeItems.every(item => {
+      const mrp = purchaseStockMrp(item);
+      return Number.isFinite(mrp) && mrp > 0;
+    }) ? [] : null;
+  const reposts = [];
+  const flushReposts = async () => {
+    if (!reposts.length) return;
+    if (reposts.length === 1) {
+      const { filter, update } = reposts[0].updateOne;
+      await Stock.updateOne(filter, update, { upsert: true, session, runValidators: true, setDefaultsOnInsert: true });
+    } else {
+      const result = await Stock.bulkWrite(reposts, { ordered: true, session });
+      if (result.matchedCount + result.upsertedCount !== reposts.length) {
+        throw new Error("Purchase stock repost did not apply every item.");
+      }
+    }
+    reposts.length = 0;
+  };
 
   for (const item of safeItems) {
     const prodCode = String(
@@ -11115,10 +11182,7 @@ const applyPurchaseStockMovement = async ({
       "."
     ).trim() || ".";
 
-    const mrp = Number(
-      item.mrp ?? item.MRP ??
-      item.selectedBatch?.mrp ?? item.selectedBatch?.MRP ?? 0
-    );
+    const mrp = purchaseStockMrp(item);
 
     const qty =
       Number(item.quantity ?? item.qty ?? item.Qty ?? 0) +
@@ -11132,8 +11196,27 @@ const applyPurchaseStockMovement = async ({
       throw new Error(`Quantity is required for product ${prodCode}.`);
     }
 
-    const { existingStock, effectiveBatchNo, effectiveMrp } =
-      await resolveStockRowContext({
+    const finalSalesRate = direction < 0 ? 0 : Number(
+      item.salesRate ?? item.SalesRate ?? item.sRate ?? item.SRate ??
+      item.rate ?? item.selectedBatch?.salesRate ??
+      item.selectedBatch?.SalesRate ?? item.selectedBatch?.sRate ??
+      item.selectedBatch?.SRate ?? 0
+    );
+    const boxPack = direction < 0 ? 0 : Number(
+      item.boxPack ?? item.BoxPack ?? item.selectedBatch?.boxPack ??
+      item.selectedBatch?.BoxPack ?? 1
+    ) || 1;
+    const inBoxPack = direction < 0 ? 0 : Number(
+      item.inBoxPack ?? item.inboxPack ?? item.InBoxPack ??
+      item.selectedBatch?.inBoxPack ?? item.selectedBatch?.inboxPack ??
+      item.selectedBatch?.InBoxPack ?? item.ratePerUnit ?? 1
+    ) || 1;
+    const explicitLock = item.isLocked || item.selectedBatch?.isLocked;
+    const needsStockMetadata = !(direction < 0 || (finalSalesRate > 0 && boxPack > 0 && inBoxPack > 0 && explicitLock));
+    if (needsStockMetadata && reposts.length) await flushReposts();
+    const { existingStock, effectiveBatchNo, effectiveMrp } = !needsStockMetadata && Number.isFinite(mrp) && mrp > 0
+      ? { effectiveBatchNo: batchNo, effectiveMrp: mrp }
+      : await resolveStockRowContext({
         distributorId,
         firmId,
         gdCode,
@@ -11154,13 +11237,12 @@ const applyPurchaseStockMovement = async ({
 
     if (direction < 0) {
       // Reverse an old item — subtract only, no availability gating.
-      const reversed = await Stock.findOneAndUpdate(
-        stockFilter,
-        { $inc: { Qty: -qty } },
-        { new: true, session }
-      );
-      if (!reversed) {
-        throw Object.assign(new Error(`Purchase stock row is missing for ${prodCode}, batch ${effectiveBatchNo}. Reconcile stock before reversal.`), { statusCode: 409 });
+      const reversal = { filter: stockFilter, update: { $inc: { Qty: -qty } } };
+      if (reversals) {
+        reversals.push({ updateOne: reversal });
+      } else {
+        const reversed = await Stock.updateOne(reversal.filter, reversal.update, { session });
+        if (reversed.matchedCount !== 1) throw purchaseStockMissing(stockFilter);
       }
       continue;
     }
@@ -11184,27 +11266,7 @@ const applyPurchaseStockMovement = async ({
       );
     }
 
-    const finalSalesRate = Number(
-      item.salesRate ?? item.SalesRate ?? item.sRate ?? item.SRate ??
-      item.rate ?? item.selectedBatch?.salesRate ??
-      item.selectedBatch?.SalesRate ?? item.selectedBatch?.sRate ??
-      item.selectedBatch?.SRate ?? 0
-    );
-
-    const boxPack = Number(
-      item.boxPack ?? item.BoxPack ?? item.selectedBatch?.boxPack ??
-      item.selectedBatch?.BoxPack ?? 1
-    ) || 1;
-
-    const inBoxPack = Number(
-      item.inBoxPack ?? item.inboxPack ?? item.InBoxPack ??
-      item.selectedBatch?.inBoxPack ?? item.selectedBatch?.inboxPack ??
-      item.selectedBatch?.InBoxPack ?? item.ratePerUnit ?? 1
-    ) || 1;
-
-    await Stock.findOneAndUpdate(
-      stockFilter,
-      {
+    const update = {
         $setOnInsert: {
           distributorId: String(distributorId).trim(),
           firmId: String(firmId).trim(),
@@ -11229,8 +11291,7 @@ const applyPurchaseStockMovement = async ({
               ? { SRate: Number(existingStock.SRate || 0) }
               : {}),
           IsLocked: String(
-            item.isLocked ||
-              item.selectedBatch?.isLocked ||
+            explicitLock ||
               existingStock?.IsLocked ||
               "N"
           )
@@ -11248,9 +11309,23 @@ const applyPurchaseStockMovement = async ({
               : {}),
         },
         $inc: { Qty: qty },
-      },
-      { upsert: true, new: true, session, runValidators: true, setDefaultsOnInsert: true }
-    );
+    };
+    if (!needsStockMetadata && safeItems.length > 1) {
+      await Stock.validate(update.$set, Object.keys(update.$set));
+      reposts.push({ updateOne: { filter: stockFilter, update, upsert: true, setDefaultsOnInsert: true } });
+    } else {
+      await Stock.updateOne(stockFilter, update, { upsert: true, session, runValidators: true, setDefaultsOnInsert: true });
+    }
+  }
+  await flushReposts();
+  if (reversals) {
+    const result = await Stock.bulkWrite(reversals, { ordered: true, session });
+    if (result.matchedCount !== reversals.length) {
+      for (const { updateOne: { filter } } of reversals) {
+        if (!await Stock.exists(filter).session(session)) throw purchaseStockMissing(filter);
+      }
+      throw Object.assign(new Error("Purchase stock changed during reversal. Reconcile stock before reversal."), { statusCode: 409 });
+    }
   }
 };
 
@@ -11472,8 +11547,19 @@ app.put(
       if (!supplierName) throw new Error("Supplier is required");
       if (!gdCode) throw new Error("Godown code is required");
       if (!items.length) throw new Error("At least one product is required");
-      await applyProductMasterTaxRates({ items, distributorId, firmId, session });
-      const canonicalPurchase = validateFinancialEnvelope(req.body, items, { type: "purchase" });
+      const oldPurchase = await PurchaseHeader.findOne({ _id: id, distributorId, firmId, isActive: true }).session(session);
+      if (!oldPurchase) throw new Error("Original purchase not found");
+      if (oldPurchase.items?.length && oldPurchase.items.every((item) => item.purchaseUnitBasis) &&
+        (req.body._desktopImport === true || items.some((item) => !item.purchaseUnitBasis))) {
+        throw Object.assign(new Error("This purchase requires an explicit unit and rate basis on every item."), { statusCode: 400 });
+      }
+      await applyProductMasterTaxRates({
+        items, distributorId, firmId, session,
+        validatePurchaseUnitBasis: req.body._desktopImport !== true,
+        validatePurchaseMasterPacking: req.body._desktopImport !== true,
+        historicalPurchaseItems: oldPurchase.gdCode === gdCode ? oldPurchase.items : undefined,
+      });
+      const canonicalPurchase = validateFinancialEnvelope(req.body, items, { type: "purchase", purchaseUnitConversion: true });
       items.splice(0, items.length, ...canonicalPurchase.items);
       Object.assign(req.body, canonicalPurchase);
       const purchaseSupplier = await OtherAccount.findOne(purchaseSupplierFilter(req.body)).session(session).lean();
@@ -11489,16 +11575,9 @@ app.put(
       }
       const purchaseSnapshot = { capturedAt: new Date(), supplier: { code: supplierCode || "", name: supplierName || "" }, company: { name: company || "" }, products: items.map((item) => ({ code: item.productCode || item.code || "", name: item.productName || "", hsn: item.hsn || "", gstRate: Number(item.gst || 0), mrp: Number(item.mrp || 0), rate: Number(item.purRate ?? item.purchaseRate ?? 0) })) };
 
-      const oldPurchase = await PurchaseHeader.findOne({
-        _id: id,
-        distributorId,
-        firmId,
-        isActive: true,
-      }).session(session);
-
-      if (!oldPurchase) throw new Error("Original purchase not found");
       const purchaseSetup = await loadFirmGeneralSetup({ distributorId, firmId, session });
       assertSalesDateAllowed({ setup: purchaseSetup, existingDate: oldPurchase.invoiceDate, documentDate: invoiceDate, action: "edit" });
+      await checkInvoicePeriods(req, session, oldPurchase.invoiceDate, invoiceDate);
 
       await assertPurchaseStockOutcome({
         distributorId, firmId, session,
@@ -12404,7 +12483,9 @@ const assertPurchaseStockOutcome = async ({ distributorId, firmId, legs, session
       if (!prodCode || !Number.isFinite(quantity) || quantity <= 0) {
         throw Object.assign(new Error(`Invalid purchase stock item${prodCode ? ` for product ${prodCode}` : ""}.`), { statusCode: 400 });
       }
-      const { effectiveBatchNo, effectiveMrp } = await resolveStockRowContext({ distributorId, firmId, gdCode: leg.gdCode, prodCode, batchNo, mrp, session });
+      const { effectiveBatchNo, effectiveMrp } = Number.isFinite(mrp) && mrp > 0
+        ? { effectiveBatchNo: batchNo, effectiveMrp: mrp }
+        : await resolveStockRowContext({ distributorId, firmId, gdCode: leg.gdCode, prodCode, batchNo, mrp, session });
       const filter = {
         distributorId: String(distributorId).trim(), firmId: String(firmId).trim(), GDCode: String(leg.gdCode || "").trim(),
         ProdCode: prodCode, Batch: effectiveBatchNo, MRP: effectiveMrp,
@@ -12431,6 +12512,18 @@ const assertPurchaseStockOutcome = async ({ distributorId, firmId, legs, session
    +1 = restore stock while editing/deleting Sales Bill
 ========================================================= */
 
+const salesStockMrp = item => Number(item.mrp ?? item.MRP ?? item.selectedBatch?.mrp ?? item.selectedBatch?.MRP ?? 0);
+const hasExactSalesStockMrp = mrp => Number.isFinite(mrp) && mrp > 0;
+const salesStockBulkMismatch = Symbol("sales stock bulk did not modify every line");
+
+const salesStockProductCode = item => String(
+  item.productCode || item.productId || item.code || String(item.product || "").split(" - ")[0] || ""
+).trim();
+
+const salesStockBatchNo = item => String(
+  item.batchNo || item.Batch || item.selectedBatch?.batchNo || item.selectedBatch?.Batch || "."
+).trim() || ".";
+
 const applySalesStockMovement = async ({
   items,
   distributorId,
@@ -12441,6 +12534,7 @@ const applySalesStockMovement = async ({
   allowNegativeStock = false,
   initializeMissingStock = false,
   skipZeroQuantityItems = false,
+  batchDeductions = false,
   session,
 }) => {
   const safeItems =
@@ -12449,34 +12543,37 @@ const applySalesStockMovement = async ({
       : [];
 
   const stockItems = [];
+  const restoredStock = direction > 0 ? new Map() : null;
+  const restorationIdentity = item => ({
+    ProdCode: salesStockProductCode(item),
+    Batch: item.salesStockKey?.batchNo ?? salesStockBatchNo(item),
+    MRP: item.salesStockKey?.mrp ?? salesStockMrp(item),
+  });
+  const scopedStock = {
+    distributorId: String(distributorId).trim(), firmId: String(firmId).trim(), GDCode: String(gdCode).trim(),
+  };
+  const restoreIdentityKey = ({ ProdCode, Batch, MRP }) => JSON.stringify([ProdCode, Batch, MRP]);
+  const identities = restoredStock && safeItems.length > 1 && safeItems.every(item => item.salesStockKey)
+    ? safeItems.map(restorationIdentity) : [];
+  const restorations = identities.length && identities.every(({ ProdCode, Batch, MRP }) =>
+    ProdCode && typeof Batch === "string" && Number.isFinite(MRP)) ? [] : null;
+  if (restorations) {
+    const distinct = [...new Map(identities.map(identity => [restoreIdentityKey(identity), identity])).values()];
+    const rows = await Stock.find({ ...scopedStock, $or: distinct }).session(session).lean();
+    for (const row of rows) restoredStock.set(restoreIdentityKey(row), row);
+  }
+  const deductions = batchDeductions && direction < 0 && !allowNegativeStock &&
+    !skipZeroQuantityItems && safeItems.length > 1 &&
+    safeItems.every(item => hasExactSalesStockMrp(salesStockMrp(item)))
+    ? [] : null;
   for (const item of safeItems) {
-    const prodCode = String(
-      item.productCode ||
-      item.productId ||
-      item.code ||
-      String(item.product || "")
-        .split(" - ")[0] ||
-      ""
-    ).trim();
+    const prodCode = salesStockProductCode(item);
+    const batchNo = salesStockBatchNo(item);
 
-    const batchNo = String(
-      item.batchNo ||
-      item.Batch ||
-      item.selectedBatch?.batchNo ||
-      item.selectedBatch?.Batch ||
-      "."
-    ).trim() || ".";
-
-    const mrp = Number(
-      item.mrp ??
-      item.MRP ??
-      item.selectedBatch?.mrp ??
-      item.selectedBatch?.MRP ??
-      0
-    );
+    const mrp = salesStockMrp(item);
 
     const salesQty = Number(
-      item.qty ??
+      item.salesUnitBasis?.basicQuantity ?? item.qty ??
       item.quantity ??
       item.Qty ??
       0
@@ -12507,7 +12604,7 @@ const applySalesStockMovement = async ({
     );
 
     const salesRate = Number(
-      item.rate ??
+      item.salesUnitBasis?.basicRate ?? item.rate ??
       item.salesRate ??
       item.SRate ??
       item.selectedBatch?.salesRate ??
@@ -12549,17 +12646,20 @@ const applySalesStockMovement = async ({
 
     const savedStockKey = direction > 0 ? item.salesStockKey : null;
     const stockFilter = {
-      distributorId: String(distributorId).trim(),
-      firmId: String(firmId).trim(),
-      GDCode: String(gdCode).trim(),
+      ...scopedStock,
       ProdCode: prodCode,
       Batch: savedStockKey?.batchNo ?? batchNo,
       MRP: savedStockKey?.mrp ?? (Number.isFinite(mrp) ? mrp : 0),
     };
 
     let existingStock;
+    let restoreKey;
     if (direction > 0) {
-      existingStock = await Stock.findOne(stockFilter).session(session).lean();
+      if ((savedStockKey || mrp > 0) && Number.isFinite(stockFilter.MRP) && typeof stockFilter.Batch === "string") {
+        restoreKey = restoreIdentityKey(stockFilter);
+      }
+      existingStock = (restoreKey && restoredStock.get(restoreKey))
+        || (restorations ? null : await Stock.findOne(stockFilter).session(session).lean());
       if (!savedStockKey && !(mrp > 0) && !existingStock) {
         const { MRP, ...batchFilter } = stockFilter;
         const batchRows = await Stock.find(batchFilter).limit(2).session(session).lean();
@@ -12569,7 +12669,7 @@ const applySalesStockMovement = async ({
         [existingStock] = batchRows;
         stockFilter.MRP = existingStock?.MRP ?? MRP;
       }
-    } else {
+    } else if (!hasExactSalesStockMrp(mrp)) {
       const { effectiveBatchNo, effectiveMrp } = await resolveStockRowContext({
         distributorId, firmId, gdCode, prodCode, batchNo, mrp, session,
       });
@@ -12583,9 +12683,7 @@ const applySalesStockMovement = async ({
      * Restoring old Sales stock always increases quantity.
      */
     if (direction > 0) {
-      await Stock.findOneAndUpdate(
-        stockFilter,
-        {
+      const update = {
           $setOnInsert: {
             distributorId:
               String(distributorId).trim(),
@@ -12662,14 +12760,27 @@ const applySalesStockMovement = async ({
             Qty:
               totalQty,
           },
-        },
+        };
+      if (restorations) {
+        restorations.push({ updateOne: { filter: stockFilter, update, upsert: true, setDefaultsOnInsert: true } });
+        restoredStock.set(restoreKey, { ...existingStock, ...update.$set });
+        stockItems.push(withStockKey(stockFilter.Batch, stockFilter.MRP));
+        continue;
+      }
+      const updatedStock = await Stock.findOneAndUpdate(
+        stockFilter,
+        update,
         {
           upsert: true,
           new: true,
           session,
           setDefaultsOnInsert: true,
+          lean: true,
         }
       );
+      if (restoreKey) restoredStock.set(restoreKey, updatedStock);
+      // A legacy lookup can resolve to a stock row already cached by its exact key.
+      else restoredStock.clear();
 
       stockItems.push(withStockKey(stockFilter.Batch, stockFilter.MRP));
       continue;
@@ -12771,30 +12882,16 @@ const applySalesStockMovement = async ({
      * This prevents two simultaneous Sales Bills from
      * both using the same available stock.
      */
-    const stockResult =
-      await Stock.updateOne(
-        {
-          ...stockFilter,
-
-          IsLocked: {
-            $ne: "Y",
-          },
-
-          Qty: {
-            $gte:
-              totalQty,
-          },
-        },
-        {
-          $inc: {
-            Qty:
-              -totalQty,
-          },
-        },
-        {
-          session,
-        }
-      );
+    const deduction = {
+      filter: { ...stockFilter, IsLocked: { $ne: "Y" }, Qty: { $gte: totalQty } },
+      update: { $inc: { Qty: -totalQty } },
+    };
+    if (deductions) {
+      deductions.push({ updateOne: deduction });
+      stockItems.push(withStockKey(stockFilter.Batch, stockFilter.MRP));
+      continue;
+    }
+    const stockResult = await Stock.updateOne(deduction.filter, deduction.update, { session });
 
     if (
       stockResult.modifiedCount !== 1
@@ -12836,6 +12933,16 @@ const applySalesStockMovement = async ({
     }
     stockItems.push(withStockKey(stockFilter.Batch, stockFilter.MRP));
   }
+  if (restorations?.length) {
+    const result = await Stock.bulkWrite(restorations, { ordered: true, session });
+    if (result.modifiedCount + result.upsertedCount !== restorations.length) {
+      throw new Error("Sales stock restoration did not apply every item.");
+    }
+  }
+  if (deductions) {
+    const result = await Stock.bulkWrite(deductions, { ordered: true, session });
+    if (result.modifiedCount !== deductions.length) throw salesStockBulkMismatch;
+  }
   return stockItems;
 };
 
@@ -12851,8 +12958,10 @@ app.post(
     const session =
       await mongoose.startSession();
 
-    try {
-      session.startTransaction();
+    const originalBody = structuredClone(req.body);
+    const saveSale = async (attempt, batchDeductions = true) => {
+      // Validation normalizes the body and its line items on each attempt.
+      if (attempt > 0) req.body = structuredClone(originalBody);
 
       const {
         distributorId,
@@ -12930,6 +13039,10 @@ app.post(
         desktopImport: req.body._desktopImport === true,
       });
       if (billingHeaderError) throw Object.assign(new Error(billingHeaderError), { statusCode: 400 });
+      if (req.body.salesUnitVersion !== undefined &&
+        (req.body.salesUnitVersion !== 1 || req.body._desktopImport === true || items.some((item) => !item.salesUnitBasis))) {
+        throw Object.assign(new Error("Each sales item requires an explicit unit and rate basis."), { statusCode: 400 });
+      }
       if (req.auth.role === "SALESMAN") {
         if (!req.auth.salesmanCode) throw Object.assign(new Error("This user is not assigned to a salesman master."), { statusCode: 403 });
         if (String(SalesmanCode || "").trim() !== req.auth.salesmanCode) throw Object.assign(new Error("Salesmen may only post bills assigned to themselves."), { statusCode: 403 });
@@ -12964,6 +13077,7 @@ app.post(
           session,
       });
       assertSalesDateAllowed({ setup: generalSetup, documentDate: BillDate, action: "create" });
+      await checkInvoicePeriods(req, session, BillDate);
       await applyProductMasterTaxRates({ items, distributorId, firmId, session, captureLoadWeightBasis: true });
       // Historical desktop invoices must retain the rate at which they were
       // originally posted. Current-rate overrides apply only to new billing.
@@ -12973,6 +13087,7 @@ app.post(
       const canonicalSales = validateFinancialEnvelope(req.body, items, {
         vatMode: generalSetup?.vatOn,
         allowZeroQuantityItems: req.body._desktopImport === true,
+        salesUnitConversion: req.body._desktopImport !== true,
       });
       items.splice(0, items.length, ...canonicalSales.items);
       Object.assign(req.body, canonicalSales);
@@ -13056,6 +13171,7 @@ app.post(
 
         skipZeroQuantityItems:
           req.body._desktopImport === true,
+        batchDeductions,
 
         session,
       });
@@ -13291,16 +13407,12 @@ app.post(
          2. Sales Bill creation
       ===================================================== */
 
-      await commitTransactionReliably(session);
-
       const savedBill =
         header[0]?.toObject
           ? header[0].toObject()
           : header[0];
 
-      return res
-        .status(201)
-        .json({
+      return {
           success:
             true,
 
@@ -13327,18 +13439,21 @@ app.post(
 
           nextBillNo:
             assignedBillNo + 1,
-        });
-    } catch (error) {
-      /*
-       * Roll back both stock and Sales Bill changes.
-       */
-      if (
-        session.inTransaction()
-      ) {
-        await session
-          .abortTransaction();
-      }
+      };
+    };
 
+    try {
+      let response;
+      try {
+        response = await runRetryableTransaction(session, saveSale);
+      } catch (error) {
+        if (error !== salesStockBulkMismatch) throw error;
+        // The previous transaction has been aborted. Recheck sequentially to
+        // retain the specific stock error and its original line ordering.
+        response = await runRetryableTransaction(session, attempt => saveSale(attempt + 1, false));
+      }
+      return res.status(201).json(response);
+    } catch (error) {
       console.error(
         "Sales save error:",
         error
@@ -15354,201 +15469,222 @@ app.delete(
   }
 });
 
+const applyStockAdjustmentRow = async (req, body, session, batch) => {
+  const distributorId = String(req.auth.distributorId || "").trim();
+  const firmId = String(req.auth.firmId || "").trim();
+  const firmName = String(body?.firmName || "").trim();
+  const adjustmentType = String(body?.adjustmentType || "")
+    .trim()
+    .toUpperCase();
+  const GDCode = String(body?.gdCode || "").trim();
+  const ProdCode = String(body?.prodCode || "").trim();
+  const Batch = String(body?.batch || ".").trim() || ".";
+  const requestId = String(body?.requestId || "").trim();
+  const quantity = Number(body?.quantity || 0);
+  const freeQuantity = Number(body?.freeQuantity || 0);
+  const totalQuantity = quantity + freeQuantity;
+  const MRP = Number(body?.mrp || 0);
+  const PRate = Number(body?.purchaseRate || 0);
+  const SRate = Number(body?.salesRate || 0);
+
+  if (!distributorId || !firmId || !GDCode || !ProdCode || !requestId) {
+    throw Object.assign(new Error("Firm, godown and product are required."), { statusCode: 400 });
+  }
+
+  if (!["IN", "OUT", "DAMAGE_IN", "DAMAGE_OUT"].includes(adjustmentType)) {
+    throw Object.assign(new Error("Invalid stock adjustment type."), { statusCode: 400 });
+  }
+
+  if (
+    !Number.isFinite(quantity) || quantity < 0 ||
+    !Number.isFinite(freeQuantity) || freeQuantity < 0 ||
+    totalQuantity <= 0
+  ) {
+    throw Object.assign(new Error("Quantity must be greater than zero."), { statusCode: 400 });
+  }
+
+  const stockKey = {
+    distributorId,
+    firmId,
+    GDCode,
+    ProdCode,
+    Batch,
+    MRP,
+  };
+
+  await validateStockAdjustmentReferences({
+    distributorId, firmId, gdCode: GDCode, prodCode: ProdCode,
+    companyCode: String(body?.companyCode || "").trim(), session,
+  });
+  const priorRequest = await StockAdjustment.findOne({
+    distributorId,
+    firmId,
+    RequestId: requestId,
+  }).session(session).lean();
+
+  if (priorRequest?.Status === "COMPLETED") {
+    if (batch && (priorRequest.AdjustmentType !== adjustmentType || priorRequest.GDCode !== GDCode ||
+        priorRequest.ProdCode !== ProdCode || priorRequest.Batch !== Batch || priorRequest.MRP !== MRP ||
+        priorRequest.Qty !== quantity || priorRequest.FreeQty !== freeQuantity ||
+        priorRequest.PRate !== PRate || priorRequest.SRate !== SRate)) {
+      throw Object.assign(new Error("This request ID was already used for a different stock adjustment."), { statusCode: 409 });
+    }
+    return {
+      success: true,
+      message: "This stock adjustment was already saved.",
+      replayed: true,
+      stock: { quantity: Number(priorRequest.BalanceAfter || 0) },
+    };
+  }
+
+  if (priorRequest) {
+    throw Object.assign(new Error("This stock adjustment is already being processed. Refresh the list before retrying."), { statusCode: 409 });
+  }
+
+  const voucherPrefix = ({ IN: "STI", OUT: "STO", DAMAGE_IN: "DMI", DAMAGE_OUT: "DMO" })[adjustmentType];
+  const [adjustment] = await StockAdjustment.create([{
+    RequestId: requestId,
+    VoucherNo: `${voucherPrefix}-${Date.now()}`,
+    VoucherDate: String(body?.voucherDate || "").trim() || new Date().toISOString().slice(0, 10),
+    AdjustmentType: adjustmentType,
+    GDCode,
+    GodownName: String(body?.godownName || "").trim(),
+    CompanyCode: String(body?.companyCode || "").trim(),
+    ProdCode,
+    ProductName: String(body?.productName || "").trim(),
+    Unit: String(body?.unit || "PCS").trim(),
+    Batch,
+    MRP,
+    PRate,
+    SRate,
+    MfgDate: String(body?.manufacturingDate || "").trim(),
+    ExpiryDate: String(body?.expiryDate || "").trim(),
+    BoxPack: Number(body?.boxPack || 1),
+    InBoxPack: Number(body?.inBoxPack || 1),
+    Qty: quantity,
+    FreeQty: freeQuantity,
+    TotalQty: totalQuantity,
+    Narration: String(body?.narration || "").trim(),
+    distributorId,
+    firmId,
+    firmName,
+  }], { session });
+
+  let stockRow;
+
+  const StockModel = getAdjustmentStockModel(adjustmentType);
+
+  if (isStockInAdjustment(adjustmentType)) {
+    stockRow = await StockModel.findOneAndUpdate(
+      stockKey,
+      {
+        $inc: { Qty: totalQuantity },
+        $set: {
+          PRate,
+          SRate,
+          ExpDt: body?.expiryDate || null,
+          MfgDt: body?.manufacturingDate || null,
+          BoxPack: Number(body?.boxPack || 1),
+          InBoxPack: Number(body?.inBoxPack || 1),
+          firmName,
+        },
+        $setOnInsert: { ...stockKey, IsLocked: "N" },
+      },
+      { new: true, upsert: true, runValidators: true, session }
+    ).lean();
+  } else {
+    stockRow = await StockModel.findOneAndUpdate(
+      { ...stockKey, Qty: { $gte: totalQuantity }, IsLocked: { $ne: "Y" } },
+      { $inc: { Qty: -totalQuantity } },
+      { new: true, runValidators: true, session }
+    ).lean();
+
+    if (!stockRow) {
+      const currentRow = await StockModel.findOne(stockKey).session(session).lean();
+      const insufficient = new Error(currentRow
+        ? `Only ${Number(currentRow.Qty || 0)} ${isDamageStockAdjustment(adjustmentType) ? "damaged" : "saleable"} units are available in this batch.`
+        : "The selected stock batch no longer exists.");
+      insufficient.statusCode = 409;
+      throw insufficient;
+    }
+  }
+
+  await StockAdjustment.updateOne(
+    { _id: adjustment._id },
+    { $set: { Status: "COMPLETED", BalanceAfter: Number(stockRow.Qty || 0) } },
+    { session }
+  );
+  await recordStockMovements({
+    distributorId, firmId, godown: GDCode,
+    items: [{ productCode: ProdCode, productName: adjustment.ProductName, batch: Batch, mrp: MRP, quantity, free: freeQuantity }],
+    movementDate: adjustment.VoucherDate, sourceType: "STOCK_ADJUSTMENT", sourceId: String(adjustment._id),
+    documentNo: adjustment.VoucherNo, direction: isStockInAdjustment(adjustmentType) ? 1 : -1,
+    userId: req.auth.userId, session,
+  });
+  await writeAuditEvent(req, {
+    entityType: "STOCK_ADJUSTMENT", entityId: String(adjustment._id), action: "CREATE",
+    reason: adjustment.Narration || getStockAdjustmentLabel(adjustmentType), after: adjustment.toObject(),
+  }, session);
+
+  return {
+    success: true,
+    message: `${getStockAdjustmentLabel(adjustmentType)} saved successfully.`,
+    stock: {
+      id: stockRow._id,
+      gdCode: stockRow.GDCode,
+      prodCode: stockRow.ProdCode,
+      batch: stockRow.Batch,
+      mrp: Number(stockRow.MRP || 0),
+      quantity: Number(stockRow.Qty || 0),
+    },
+  };
+};
+
 app.post(
   "/api/stock/adjust",
   ensureConnection,
   securityRouter.authorizeRequest("VOUCHERS", "STOCK_ADJUSTMENT", "add"),
   async (req, res) => {
-  const session = await mongoose.startSession();
-  try {
-    const distributorId = String(req.auth.distributorId || "").trim();
-    const firmId = String(req.auth.firmId || "").trim();
-    const firmName = String(req.body?.firmName || "").trim();
-    const adjustmentType = String(req.body?.adjustmentType || "")
-      .trim()
-      .toUpperCase();
-    const GDCode = String(req.body?.gdCode || "").trim();
-    const ProdCode = String(req.body?.prodCode || "").trim();
-    const Batch = String(req.body?.batch || ".").trim() || ".";
-    const requestId = String(req.body?.requestId || "").trim();
-    const quantity = Number(req.body?.quantity || 0);
-    const freeQuantity = Number(req.body?.freeQuantity || 0);
-    const totalQuantity = quantity + freeQuantity;
-    const MRP = Number(req.body?.mrp || 0);
-    const PRate = Number(req.body?.purchaseRate || 0);
-    const SRate = Number(req.body?.salesRate || 0);
+    const batch = req.body?.rows !== undefined;
+    const rows = batch ? req.body.rows : [req.body];
+    const requestIds = Array.isArray(rows) ? rows.map(row => String(row?.requestId || "").trim()) : [];
+    if (!Array.isArray(rows) || !rows.length || rows.length > 1000 ||
+        requestIds.some(id => !id) || new Set(requestIds).size !== rows.length) {
+      return res.status(400).json({ success: false, message: "Supply stock adjustment rows with distinct request IDs." });
+    }
+    if (rows.some(row =>
+      (row.distributorId && String(row.distributorId).trim() !== req.auth.distributorId) ||
+      (row.firmId && String(row.firmId).trim() !== req.auth.firmId)
+    )) {
+      return res.status(403).json({ success: false, message: "Stock adjustment tenant does not match the session." });
+    }
 
-    if (!distributorId || !firmId || !GDCode || !ProdCode || !requestId) {
-      return res.status(400).json({
+    const session = await mongoose.startSession();
+    try {
+      const results = await session.withTransaction(async () => {
+        const results = [];
+        for (const row of rows) results.push(await applyStockAdjustmentRow(req, row, session, batch));
+        if (batch && results.some(result => result.replayed) && results.some(result => !result.replayed)) {
+          throw Object.assign(new Error("Some rows were already saved. Refresh the adjustment list before creating a new batch."), { statusCode: 409 });
+        }
+        return results;
+      }, { writeConcern: { w: "majority" } });
+      if (batch) return res.json({ success: true, count: results.length, adjustments: results.map(({ stock }) => stock) });
+      const { replayed, ...result } = results[0];
+      return res.json(result);
+    } catch (error) {
+      const unknown = error.hasErrorLabel?.("UnknownTransactionCommitResult");
+      return res.status(error.statusCode || (error.code === 11000 ? 409 : unknown ? 503 : 500)).json({
         success: false,
-        message: "Firm, godown and product are required.",
+        message: error.statusCode ? error.message : error.code === 11000 || unknown
+          ? "The stock adjustment could not be confirmed. Retry the same rows to check the result."
+          : "Failed to update stock.",
       });
+    } finally {
+      await session.endSession();
     }
-
-    if (!["IN", "OUT", "DAMAGE_IN", "DAMAGE_OUT"].includes(adjustmentType)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid stock adjustment type.",
-      });
-    }
-
-    if (
-      !Number.isFinite(quantity) || quantity < 0 ||
-      !Number.isFinite(freeQuantity) || freeQuantity < 0 ||
-      totalQuantity <= 0
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Quantity must be greater than zero.",
-      });
-    }
-
-    const stockKey = {
-      distributorId,
-      firmId,
-      GDCode,
-      ProdCode,
-      Batch,
-      MRP,
-    };
-
-    session.startTransaction();
-    await validateStockAdjustmentReferences({
-      distributorId, firmId, gdCode: GDCode, prodCode: ProdCode,
-      companyCode: String(req.body?.companyCode || "").trim(), session,
-    });
-    const priorRequest = await StockAdjustment.findOne({
-      distributorId,
-      firmId,
-      RequestId: requestId,
-    }).session(session).lean();
-
-    if (priorRequest?.Status === "COMPLETED") {
-      await session.abortTransaction();
-      return res.json({
-        success: true,
-        message: "This stock adjustment was already saved.",
-        stock: { quantity: Number(priorRequest.BalanceAfter || 0) },
-      });
-    }
-
-    if (priorRequest) {
-      await session.abortTransaction();
-      return res.status(409).json({
-        success: false,
-        message: "This stock adjustment is already being processed. Refresh the list before retrying.",
-      });
-    }
-
-    const voucherPrefix = ({ IN: "STI", OUT: "STO", DAMAGE_IN: "DMI", DAMAGE_OUT: "DMO" })[adjustmentType];
-    const [adjustment] = await StockAdjustment.create([{
-      RequestId: requestId,
-      VoucherNo: `${voucherPrefix}-${Date.now()}`,
-      VoucherDate: String(req.body?.voucherDate || "").trim() || new Date().toISOString().slice(0, 10),
-      AdjustmentType: adjustmentType,
-      GDCode,
-      GodownName: String(req.body?.godownName || "").trim(),
-      CompanyCode: String(req.body?.companyCode || "").trim(),
-      ProdCode,
-      ProductName: String(req.body?.productName || "").trim(),
-      Unit: String(req.body?.unit || "PCS").trim(),
-      Batch,
-      MRP,
-      PRate,
-      SRate,
-      MfgDate: String(req.body?.manufacturingDate || "").trim(),
-      ExpiryDate: String(req.body?.expiryDate || "").trim(),
-      BoxPack: Number(req.body?.boxPack || 1),
-      InBoxPack: Number(req.body?.inBoxPack || 1),
-      Qty: quantity,
-      FreeQty: freeQuantity,
-      TotalQty: totalQuantity,
-      Narration: String(req.body?.narration || "").trim(),
-      distributorId,
-      firmId,
-      firmName,
-    }], { session });
-
-    let stockRow;
-
-    const StockModel = getAdjustmentStockModel(adjustmentType);
-
-    if (isStockInAdjustment(adjustmentType)) {
-      stockRow = await StockModel.findOneAndUpdate(
-        stockKey,
-        {
-          $inc: { Qty: totalQuantity },
-          $set: {
-            PRate,
-            SRate,
-            ExpDt: req.body?.expiryDate || null,
-            MfgDt: req.body?.manufacturingDate || null,
-            BoxPack: Number(req.body?.boxPack || 1),
-            InBoxPack: Number(req.body?.inBoxPack || 1),
-            firmName,
-          },
-          $setOnInsert: { ...stockKey, IsLocked: "N" },
-        },
-        { new: true, upsert: true, runValidators: true, session }
-      ).lean();
-    } else {
-      stockRow = await StockModel.findOneAndUpdate(
-        { ...stockKey, Qty: { $gte: totalQuantity }, IsLocked: { $ne: "Y" } },
-        { $inc: { Qty: -totalQuantity } },
-        { new: true, runValidators: true, session }
-      ).lean();
-
-      if (!stockRow) {
-        const currentRow = await StockModel.findOne(stockKey).session(session).lean();
-        const insufficient = new Error(currentRow
-          ? `Only ${Number(currentRow.Qty || 0)} ${isDamageStockAdjustment(adjustmentType) ? "damaged" : "saleable"} units are available in this batch.`
-          : "The selected stock batch no longer exists.");
-        insufficient.statusCode = 409;
-        throw insufficient;
-      }
-    }
-
-    await StockAdjustment.updateOne(
-      { _id: adjustment._id },
-      { $set: { Status: "COMPLETED", BalanceAfter: Number(stockRow.Qty || 0) } },
-      { session }
-    );
-    await recordStockMovements({
-      distributorId, firmId, godown: GDCode,
-      items: [{ productCode: ProdCode, productName: adjustment.ProductName, batch: Batch, mrp: MRP, quantity, free: freeQuantity }],
-      movementDate: adjustment.VoucherDate, sourceType: "STOCK_ADJUSTMENT", sourceId: String(adjustment._id),
-      documentNo: adjustment.VoucherNo, direction: isStockInAdjustment(adjustmentType) ? 1 : -1,
-      userId: req.auth.userId, session,
-    });
-    await writeAuditEvent(req, {
-      entityType: "STOCK_ADJUSTMENT", entityId: String(adjustment._id), action: "CREATE",
-      reason: adjustment.Narration || getStockAdjustmentLabel(adjustmentType), after: adjustment.toObject(),
-    }, session);
-    await commitTransactionReliably(session);
-
-    return res.json({
-      success: true,
-      message: `${getStockAdjustmentLabel(adjustmentType)} saved successfully.`,
-      stock: {
-        id: stockRow._id,
-        gdCode: stockRow.GDCode,
-        prodCode: stockRow.ProdCode,
-        batch: stockRow.Batch,
-        mrp: Number(stockRow.MRP || 0),
-        quantity: Number(stockRow.Qty || 0),
-      },
-    });
-  } catch (error) {
-    if (session.inTransaction()) await session.abortTransaction();
-    console.error("Manual stock adjustment error:", error);
-    return res.status(error.statusCode || (error?.code === 11000 ? 409 : 500)).json({
-      success: false,
-      message: error.statusCode || error?.code === 11000 ? error.message : "Failed to update stock.",
-    });
-  } finally {
-    await session.endSession();
   }
-});
+);
 // ============================================================
 // CREDIT NOTE BATCHES
 // GDR => Mas_Stock
@@ -17291,7 +17427,8 @@ app.get(
       const bills = excludeBillsInOtherLoads(candidateBills, activeLoads, editingLoad?._id, settlements);
       const codes = [...new Set(bills.flatMap((bill) => (bill.items || []).map((item) => String(item.productCode || item.ProdCode || item.code || "").trim())).filter(Boolean))];
       const products = codes.length ? await Product.find({ distributorId, firmId, productCode: { $in: codes } }).select("productCode boxPack basicUnit weight").lean() : [];
-      const weightedBills = bills.map((bill) => ({ ...bill, loadWeight: calculateLoadWeight([bill], products) }));
+      const billWeights = calculateLoadBillWeights(bills, products);
+      const weightedBills = bills.map((bill, index) => ({ ...bill, loadWeight: billWeights[index] }));
 
       res.json({
         success: true,
@@ -19386,6 +19523,124 @@ app.post(
     }
   }
 );
+const settlementBillKey = (bill) => {
+  const series = bill.BillSeries ?? bill.Series ?? bill.billSeries ?? "";
+  return `${String(series).trim()}|${Number(bill.BillNo ?? bill.billNo)}`;
+};
+
+async function getLoadPostedReceipts(scope, bills, session = null) {
+  const references = bills.map((bill) => buildCreateLoadBillCondition({
+    BillSeries: bill.BillSeries ?? bill.Series ?? bill.billSeries,
+    BillNo: bill.BillNo ?? bill.billNo,
+  })).filter(Boolean);
+  if (!references.length) return new Map();
+
+  const sales = await SalesHeader.find({ ...scope, $or: references })
+    .select("BillSeries BillNo BillDate NetAmount BillAmount receiptAllocated").session(session).lean();
+  const salesByKey = new Map();
+  for (const sale of sales) {
+    const key = settlementBillKey(sale);
+    if (!salesByKey.has(key)) salesByKey.set(key, []);
+    salesByKey.get(key).push(sale);
+  }
+
+  const invoices = new Map();
+  const legacyInvoices = new Map();
+  for (const bill of bills) {
+    const key = settlementBillKey(bill);
+    const candidates = salesByKey.get(key) || [];
+    const invoiceId = String(bill.SalesBillId || bill.salesBillId || "");
+    const sale = invoiceId
+      ? candidates.find(({ _id }) => String(_id) === invoiceId)
+      : candidates.length === 1 ? candidates[0] : null;
+    if (!sale) continue;
+    invoices.set(String(sale._id), { key, sale });
+    if (candidates.length === 1) legacyInvoices.set(key, String(sale._id));
+  }
+  if (!invoices.size) return new Map();
+
+  const receiptReferences = [{ salesInvoiceId: { $in: [...invoices.keys()] } }];
+  for (const invoiceId of legacyInvoices.values()) {
+    const { sale } = invoices.get(invoiceId);
+    receiptReferences.push({
+      salesInvoiceId: { $in: [null, ""] },
+      trnSeries: sale.BillSeries,
+      trnNo: { $in: [String(sale.BillNo), sale.BillNo] },
+    });
+  }
+  const receipts = await mongoose.connection.collection("T_Receipt").find({
+    ...scope, status: { $ne: "REVERSED" },
+    receiptBills: { $elemMatch: { $or: receiptReferences } },
+  }, { session, projection: { receiptSeries: 1, billSeries: 1, rno: 1, receiptSource: 1, receiptBills: 1 } })
+    .sort({ rno: 1, _id: 1 }).toArray();
+
+  const posted = new Map();
+  for (const receipt of receipts) {
+    const seen = new Set();
+    for (const line of receipt.receiptBills || []) {
+      if (line.openingTransactionId || line.legacyUnmatched) continue;
+      const invoiceId = line.salesInvoiceId || legacyInvoices.get(settlementBillKey({
+        billSeries: line.trnSeries, billNo: line.trnNo,
+      }));
+      const invoice = invoices.get(String(invoiceId));
+      if (!invoice) continue;
+      if (!line.salesInvoiceId && line.trnDate && invoice.sale.BillDate &&
+          String(line.trnDate).slice(0, 10) !== String(invoice.sale.BillDate).slice(0, 10)) continue;
+      const applied = line.legacyOverAllocation
+        ? Number(line.appliedAmount || 0)
+        : Number(line.nowAdjust || 0) + Number(line.discAmt || 0);
+      if (!(applied > 0)) continue;
+
+      const { key, sale } = invoice;
+      const entry = posted.get(key) || { references: [], applied: 0, external: false };
+      if (!seen.has(key)) {
+        entry.references.push({ series: receipt.receiptSeries || receipt.billSeries || "", number: receipt.rno });
+        seen.add(key);
+      }
+      entry.external ||= receipt.receiptSource !== "SETTLE_LOAD";
+      entry.applied += applied;
+      const billAmount = Number(sale.NetAmount ?? sale.BillAmount ?? 0);
+      entry.pendingAmount = Math.max(Math.round((billAmount - Math.max(
+        entry.applied, Number(sale.receiptAllocated || 0)
+      )) * 100) / 100, 0);
+      posted.set(key, entry);
+    }
+  }
+  return posted;
+}
+
+app.get(
+  "/api/settle-load/posted-receipts",
+  ensureConnection,
+  securityRouter.authorizeRequest("SALES", "SETTLE_LOAD", "view"),
+  async (req, res) => {
+    const { distributorId, firmId } = req.auth;
+    const loadSeries = String(req.query.loadSeries || "").trim();
+    const loadNo = Number(req.query.loadNo);
+    if (!Number.isFinite(loadNo) || loadNo <= 0) {
+      return res.status(400).json({ success: false, message: "Load No is required." });
+    }
+    try {
+      const load = await LoadHeader.findOne({
+        DistributorId: distributorId, FirmId: firmId, LoadSeries: loadSeries, LoadNo: loadNo,
+      }).select("Bills").lean();
+      const settlement = await SettleLoad.findOne({
+        distributorId, firmId, loadSeries, loadNo: String(loadNo), isActive: true,
+      }).select("bills").lean();
+      const billsByKey = new Map((load?.Bills || []).map((bill) => [settlementBillKey(bill), bill]));
+      for (const bill of settlement?.bills || []) {
+        const key = settlementBillKey(bill);
+        if (bill.SalesBillId || !billsByKey.has(key)) billsByKey.set(key, bill);
+      }
+      const posted = await getLoadPostedReceipts({ distributorId, firmId }, [...billsByKey.values()]);
+      res.set("Cache-Control", "no-store").json({ success: true, posted: Object.fromEntries(posted) });
+    } catch (error) {
+      console.error("Failed to read settlement receipts:", error);
+      res.status(500).json({ success: false, message: "Failed to read settlement receipts." });
+    }
+  }
+);
+
 app.get(
   "/api/settle-load",
   ensureConnection,
@@ -20957,6 +21212,8 @@ const settleLoadBillSchema = new mongoose.Schema(
     partyCode: String,
     partyName: String,
     salesman: String,
+    salesmanCode: String,
+    salesmanName: String,
 
     billType: String,
     loadedItems: { type: Array, default: undefined },
@@ -20972,6 +21229,7 @@ const settleLoadBillSchema = new mongoose.Schema(
       type: String,
       default: "",
     },
+    drawerBankId: String,
     bankName: String,
     chequeNo: String,
     chequeDate: String,
@@ -21086,6 +21344,10 @@ const receiptSchema = new mongoose.Schema(
     bankCash: { type: String, default: "" },
     bankCashName: { type: String, default: "" },
     bankCashGroup: { type: String, default: "" },
+    receiptMode: { type: String, default: "" },
+    paymentMode: { type: String, default: "" },
+    upiId: { type: String, default: "" },
+    transactionNo: { type: String, default: "" },
     drawerBankId: { type: String, default: "" },
     drawerBankName: { type: String, default: "" },
 
@@ -21248,6 +21510,9 @@ const saveLoadSettlement = (mode) => async (req, res) => {
     let session;
     let attempts = 0;
     let transactionStartedAt;
+    const timings = mode === "save" && process.env.SETTLE_LOAD_TIMINGS === "1"
+      ? { receiptProcessingMs: 0, billTypeWritesMs: 0, billTypeUpdates: 0 }
+      : undefined;
 
     const saveSettlement = async () => {
       attempts += 1;
@@ -21432,6 +21697,28 @@ const saveLoadSettlement = (mode) => async (req, res) => {
             item.billAmount ??
             0
           );
+          const salesmanCode = String(
+            item.salesmanCode ||
+            item.SalesmanCode ||
+            previous?.salesmanCode ||
+            snapshot?.SalesmanCode ||
+            snapshot?.salesmanCode ||
+            ""
+          ).trim();
+          const salesmanName = String(
+            item.salesmanName ||
+            item.SalesmanName ||
+            previous?.salesmanName ||
+            snapshot?.SalesmanName ||
+            snapshot?.salesmanName ||
+            ""
+          ).trim();
+          const bankCash = String(item.bankCash || item.bankName || "").trim();
+          const receiptMode = bankCash
+            ? /^cash$/i.test(bankCash)
+              ? "Cash"
+              : String(item.receiptMode || item.paymentMode || "Cheque").trim()
+            : String(item.receiptMode || item.paymentMode || "").trim();
 
           const billAmount = isCancelled
             ? 0
@@ -21476,7 +21763,13 @@ const saveLoadSettlement = (mode) => async (req, res) => {
               item.partyName || "",
 
             salesman:
-              item.salesman || "",
+              salesmanName ||
+              item.salesman ||
+              item.Salesman ||
+              salesmanCode,
+
+            salesmanCode,
+            salesmanName,
 
             billType:
               item.billType || "Credit",
@@ -21503,12 +21796,12 @@ const saveLoadSettlement = (mode) => async (req, res) => {
             ),
 
             receiptMode:
-              item.receiptMode || item.paymentMode || "",
+              receiptMode,
 
             bankCode:
               item.bankCode || "",
 
-            bankCash: String(item.bankCash || item.bankName || "").trim(),
+            bankCash,
 
             bankName:
               item.bankName ||
@@ -21517,6 +21810,10 @@ const saveLoadSettlement = (mode) => async (req, res) => {
             drawerBank:
               String(
                 item.drawerBank || ""
+              ).trim(),
+            drawerBankId:
+              String(
+                item.drawerBankId || ""
               ).trim(),
             chequeNo:
               item.chequeNo || "",
@@ -21567,6 +21864,54 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           };
         }
       );
+
+      const missingSalesmanCodes = [...new Set(
+        normalizedItems
+          .filter((item) => item.salesmanCode &&
+            (!item.salesmanName || item.salesmanName === item.salesmanCode))
+          .map((item) => item.salesmanCode)
+      )];
+      const salesmanNamesByCode = new Map(
+        missingSalesmanCodes.length
+          ? (await Salesman.find({
+              distributorId,
+              firmId,
+              salesmanCode: { $in: missingSalesmanCodes },
+            }).select("salesmanCode salesmanName").session(session).lean())
+              .map((salesman) => [
+                String(salesman.salesmanCode || "").trim(),
+                String(salesman.salesmanName || "").trim(),
+              ])
+          : []
+      );
+      for (const item of normalizedItems) {
+        if (!item.salesmanName || item.salesmanName === item.salesmanCode) {
+          item.salesmanName =
+            salesmanNamesByCode.get(item.salesmanCode) ||
+            item.salesmanName ||
+            "";
+        }
+        item.salesman = item.salesmanName || item.salesman || item.salesmanCode || "";
+      }
+
+      const postedReceipts = await getLoadPostedReceipts(scope, load.Bills || [], session);
+      for (const item of normalizedItems) {
+        const posted = postedReceipts.get(settlementBillKey(item));
+        if (!posted?.external) continue;
+        const previous = previousSnapshotByBill.get(`${item.billSeries}|${item.billNo}`);
+        if ((item.cancel === "Y" && previous?.cancel !== "Y") ||
+            (item.pending === "Y" && previous?.pending !== "Y") ||
+            (item.adjust === "Y" && previous?.adjust !== "Y") ||
+            (item.receiptAmount > 0 && !Number(previous?.receiptAmount || 0))) {
+          throw Object.assign(new Error(
+            `A receipt has already been posted for bill ${item.billSeries}-${item.billNo}. Review the updated settlement row before saving.`
+          ), { statusCode: 409 });
+        }
+        if (item.cancel !== "Y" && item.pending !== "Y") {
+          item.pendingAmount = posted.pendingAmount;
+          item.status = posted.pendingAmount > 0 ? "Partial" : "Received";
+        }
+      }
 
       // Apply new row actions once, in the same transaction as the settlement.
       const newRemovals = normalizedItems.filter((item) =>
@@ -21714,6 +22059,46 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         );
 
       let receiptNumberFloor;
+      const validatedHouseBanks = new Set();
+      const receiptProcessingStartedAt = timings && performance.now();
+      const newReceiptItems = receiptItems.filter(item =>
+        !(Number(previousSnapshotByBill.get(`${item.billSeries}|${item.billNo}`)?.receiptAmount || 0) > 0));
+      const rangeDate = newReceiptItems[0]?.receiptDate || settlementDate;
+      const rangeSeries = newReceiptItems[0]?.receiptSeries || "RC";
+      const useReceiptRange = newReceiptItems.length > 1 && Boolean(rangeDate) &&
+        newReceiptItems.every(item => (item.receiptDate || settlementDate) === rangeDate &&
+          (item.receiptSeries || "RC") === rangeSeries);
+      let receiptRange;
+      let nextReservedReceipt;
+      const hasReceiptPaymentDetails = item =>
+        Boolean(item.bankCash && (/^cash$/i.test(item.bankCash) || String(item.chequeNo || "").trim()));
+      // Submitted bill references are unique. Preload after cancellation work,
+      // before this loop writes one receipt per distinct reference.
+      const canonicalReferences = newReceiptItems.every(item =>
+        item.billSeries === newReceiptItems[0]?.billSeries && /^(0|[1-9][0-9]*)$/.test(item.billNo) &&
+        hasReceiptPaymentDetails(item));
+      const invoiceIds = newReceiptItems.map(item => {
+        const snapshot = loadSnapshotByBill.get(`${item.billSeries}|${item.billNo}`);
+        return String(snapshot?.SalesBillId || snapshot?.salesBillId || "").toLowerCase();
+      });
+      const invoicesById = canonicalReferences && invoiceIds.length > 1 &&
+        invoiceIds.every(id => /^[0-9a-f]{24}$/.test(id)) && new Set(invoiceIds).size === invoiceIds.length
+        ? await readLoadedSalesInvoices({ sales: SalesHeader, scope, load, ids: invoiceIds, session })
+        : new Map();
+      const historicalTotals = canonicalReferences && newReceiptItems.length > 1
+        ? await readSettlementReceiptTotals({ Receipt, scope, items: newReceiptItems, session })
+        : new Map();
+      const sales = mongoose.connection.collection("T_Sal_Header");
+      const allocations = invoicesById.size > 1 && invoicesById.size === newReceiptItems.length
+        ? await reserveSettlementAllocations({
+          sales, Receipt, scope, session, historicalTotals,
+          entries: newReceiptItems.map((item, index) => ({ item, invoice: invoicesById.get(invoiceIds[index]) })),
+        })
+        : new Map();
+      const receiptCounterValues = new Map();
+      const receiptJournals = [];
+      const pendingCheques = [];
+      const receiptAuditEvents = [];
       for (const item of receiptItems) {
         const reference = `${item.billSeries}|${item.billNo}`;
         const previous = previousSnapshotByBill.get(reference);
@@ -21722,16 +22107,70 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           item.status = previous.status;
           continue;
         }
-        if (!item.bankCash || (!/^cash$/i.test(item.bankCash) && !String(item.chequeNo || "").trim())) {
+        if (!hasReceiptPaymentDetails(item)) {
           throw Object.assign(new Error("Select cash or a bank account and enter a cheque number for bank receipts."), { statusCode: 400 });
         }
         const snapshot = loadSnapshotByBill.get(reference);
         if (!snapshot) throw Object.assign(new Error("The invoice is absent from the current load."), { statusCode: 409 });
-        const loadedInvoice = await resolveLoadedSalesInvoice({ sales: SalesHeader, scope, load, snapshot, session });
-        const { invoice, pending } = await reserveSettlementAllocation({
-          sales: mongoose.connection.collection("T_Sal_Header"), Receipt,
-          scope, item, session, invoiceId: loadedInvoice._id,
+        const loadedInvoice = invoicesById.get(String(snapshot.SalesBillId || snapshot.salesBillId || "").toLowerCase())
+          ?? await resolveLoadedSalesInvoice({ sales: SalesHeader, scope, load, snapshot, session, lean: true });
+        const { invoice, pending } = allocations.get(item) ?? await reserveSettlementAllocation({
+          sales, Receipt,
+          scope, item, session, invoiceId: loadedInvoice._id, loadedInvoice, historicalTotal: historicalTotals.get(item),
         });
+        const salesmanCode = String(
+          item.salesmanCode ||
+          invoice.SalesmanCode ||
+          invoice.salesmanCode ||
+          ""
+        ).trim();
+        let salesmanName = String(
+          item.salesmanName ||
+          invoice.SalesmanName ||
+          invoice.salesmanName ||
+          ""
+        ).trim();
+        if ((!salesmanName || salesmanName === salesmanCode) && salesmanCode) {
+          const salesmanMaster = await Salesman.findOne({
+            ...scope,
+            salesmanCode,
+          }).select("salesmanCode salesmanName").session(session).lean();
+          salesmanName = String(salesmanMaster?.salesmanName || salesmanName).trim();
+        }
+        const salesman = salesmanName || String(item.salesman || salesmanCode).trim();
+        const receiptBankCash = String(item.bankCash || item.bankName || "").trim();
+        const receiptMode = /^cash$/i.test(receiptBankCash)
+          ? "Cash"
+          : String(item.receiptMode || item.paymentMode || "Cheque").trim();
+        if (salesmanCode !== item.salesmanCode ||
+            salesmanName !== item.salesmanName ||
+            salesman !== item.salesman) {
+          const updatedSettlementBill = await SettleLoad.updateOne(
+            {
+              _id: settleLoad._id,
+              ...scope,
+              isActive: true,
+              bills: {
+                $elemMatch: {
+                  billSeries: item.billSeries,
+                  billNo: item.billNo,
+                },
+              },
+            },
+            {
+              $set: {
+                "bills.$.salesman": salesman,
+                "bills.$.salesmanCode": salesmanCode,
+                "bills.$.salesmanName": salesmanName,
+              },
+            },
+            { session }
+          );
+          if (updatedSettlementBill.matchedCount !== 1) {
+            throw Object.assign(new Error("The Settle Load bill changed while its receipt was being posted."), { statusCode: 409 });
+          }
+          Object.assign(item, { salesman, salesmanCode, salesmanName });
+        }
         item.SalesBillId = String(invoice._id);
         item.pendingAmount = pending;
         item.status = pending > 0 ? "Partial" : "Received";
@@ -21742,18 +22181,33 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           receiptNumberFloor = Number(lastReceipt?.rno || 0);
         }
         // Each insert becomes visible to later reads inside this transaction.
-        const receiptNumber = await nextDocumentNumber({ distributorId, firmId, documentType: "RECEIPT", series: item.receiptSeries || "RC", documentDate: item.receiptDate || settlementDate, session, minimumValue: receiptNumberFloor });
+        const counterOptions = {
+          distributorId, firmId, documentType: "RECEIPT", series: item.receiptSeries || "RC",
+          documentDate: item.receiptDate || settlementDate, session, minimumValue: receiptNumberFloor,
+          transactionValues: receiptCounterValues,
+        };
+        let receiptNumber;
+        if (useReceiptRange && !receiptRange) {
+          receiptRange = await reserveDocumentNumberRange(counterOptions, newReceiptItems.length);
+          receiptNumber = receiptRange.first;
+          nextReservedReceipt = receiptNumber + 1;
+        } else if (receiptRange && receiptRange.last > receiptRange.first && nextReservedReceipt <= receiptRange.last) {
+          receiptNumber = nextReservedReceipt++;
+        } else {
+          receiptNumber = await nextDocumentNumber(counterOptions);
+        }
         receiptNumberFloor = Math.max(receiptNumberFloor, receiptNumber);
         item.receiptNo = String(receiptNumber);
 
-        const savedReceipt = await Receipt.findOneAndUpdate(
+        const receiptWrite = await Receipt.findOneAndUpdate(
           {
             _id: new mongoose.Types.ObjectId(), distributorId, firmId,
           },
           {
             $set: {
               distributorId, firmId, status: "POSTED",
-              receiptMode: item.receiptMode,
+              receiptMode,
+              paymentMode: "",
               upiId: item.upiId,
               transactionNo: item.transactionNo,
               partyId: invoice.PartyCode || item.partyCode || "",
@@ -21782,7 +22236,12 @@ const saveLoadSettlement = (mode) => async (req, res) => {
                 item.partyName,
 
               salesman:
-                item.salesman,
+                salesman,
+
+              salesmanId:
+                salesmanCode,
+
+              salesmanName,
 
               narration:
                 item.receiptNarration ||
@@ -21791,10 +22250,9 @@ const saveLoadSettlement = (mode) => async (req, res) => {
               bankCode:
                 item.bankCode || "",
 
-              bankCash:
-                item.bankCash ||
-                item.bankName ||
-                "",
+              bankCash: receiptBankCash,
+              drawerBankId:
+                item.drawerBankId || "",
               drawerBankName:
                 item.drawerBank || "",
               loadSeries:
@@ -21868,21 +22326,37 @@ const saveLoadSettlement = (mode) => async (req, res) => {
             upsert: true,
             new: true,
             session,
+            includeResultMetadata: true,
           }
         );
-        await createHeldChequeInstrument(req, savedReceipt, session, req.body._desktopImport === true
-          ? { status: "LEGACY_UNVERIFIED", eventType: "IMPORTED" } : undefined);
-        await postBalancedJournal({
-          distributorId, firmId, sourceType: "RECEIPT", sourceId: String(savedReceipt._id),
+        const savedReceipt = receiptWrite.value;
+        const newlyInsertedReceipt = receiptWrite.lastErrorObject?.updatedExisting === false &&
+          String(receiptWrite.lastErrorObject.upserted) === String(savedReceipt._id);
+        if (!newlyInsertedReceipt) await flushNewReceiptCheques(pendingCheques, session);
+        await createHeldChequeInstrument(req, savedReceipt, session, {
+          validatedHouseBanks,
+          newlyInsertedReceipt,
+          pendingCheques,
+          ...(req.body._desktopImport === true ? { status: "LEGACY_UNVERIFIED", eventType: "IMPORTED" } : {}),
+        });
+        const postedAt = new Date();
+        receiptJournals.push({
+          sourceId: String(savedReceipt._id), createdAt: postedAt, updatedAt: postedAt,
           documentNo: String(receiptNumber), documentDate: item.receiptDate || settlementDate,
           createdBy: req.auth.userId,
           lines: [
             { accountCode: item.bankCash, debit: item.receiptAmount, credit: 0, narration: item.receiptNarration || "Receipt" },
             { accountCode: invoice.PartyCode || item.partyCode || item.partyName, debit: 0, credit: item.receiptAmount, narration: item.receiptNarration || "Receipt" },
           ],
-        }, session);
-        await writeAuditEvent(req, { entityType: "RECEIPT", entityId: String(savedReceipt._id), action: "CREATE", after: savedReceipt.toObject() }, session);
+        });
+        receiptAuditEvents.push(prepareAuditEvent(req, {
+          entityType: "RECEIPT", entityId: String(savedReceipt._id), action: "CREATE", after: savedReceipt.toObject(),
+        }));
       }
+      await flushNewReceiptCheques(pendingCheques, session);
+      await postSettlementReceiptJournals(scope, receiptJournals, session);
+      await insertAuditEvents(receiptAuditEvents, session);
+      if (timings) timings.receiptProcessingMs += performance.now() - receiptProcessingStartedAt;
 
       await SettleLoad.updateOne({ _id: settleLoad._id }, { $set: {
         bills: normalizedItems,
@@ -21968,28 +22442,27 @@ const saveLoadSettlement = (mode) => async (req, res) => {
       /*
       * Save F4 Bill Type changes only now.
       */
-      for (const item of normalizedItems) {
-        if (item.cancel === "Y" || item.transferToNextLoad === true || !item.SalesBillId) continue;
-        await SalesHeader.updateOne(
-          {
-            distributorId,
-            firmId,
-            isActive: true,
-            LoadSeries: cleanLoadSeries,
-            LoadNo: Number(cleanLoadNo),
-            _id: item.SalesBillId,
-          },
-          {
-            $set: {
-              BillType:
-                item.billType ||
-                "Credit",
+      const billTypeUpdates = normalizedItems
+        .filter((item) => item.cancel !== "Y" && item.transferToNextLoad !== true && item.SalesBillId)
+        .map((item) => ({
+          updateOne: {
+            filter: {
+              ...scope,
+              isActive: true,
+              LoadSeries: cleanLoadSeries,
+              LoadNo: Number(cleanLoadNo),
+              _id: item.SalesBillId,
             },
+            update: { $set: { BillType: item.billType || "Credit" } },
           },
-          {
-            session,
-          }
-        );
+        }));
+      if (billTypeUpdates.length > 0) {
+        const billTypeWritesStartedAt = timings && performance.now();
+        await SalesHeader.bulkWrite(billTypeUpdates, { ordered: true, session });
+        if (timings) {
+          timings.billTypeWritesMs += performance.now() - billTypeWritesStartedAt;
+          timings.billTypeUpdates += billTypeUpdates.length;
+        }
       }
 
       /*
@@ -22125,7 +22598,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         loadNo: /^\d{1,18}$/.test(String(req.body?.loadNo)) ? String(req.body.loadNo) : undefined,
         durationMs: Date.now() - startedAt,
         transactionMs: transactionStartedAt === undefined ? undefined : Date.now() - transactionStartedAt,
-        status, outcome, category, attempts,
+        status, outcome, category, attempts, timings,
       }));
     };
     try {
@@ -23100,6 +23573,7 @@ app.get("/api/receipt/next-no", ensureConnection, authorizeReadFor(
 
     const lastReceipt = await Receipt.findOne({ distributorId, firmId })
       .sort({ rno: -1 })
+      .select("rno")
       .lean();
 
     res.json({
@@ -23158,6 +23632,7 @@ const cancelSalesBill = async ({ req, session, bill, reason, settlementLoad, set
   const cancelReason = String(reason || "Cancelled by user").trim();
   const generalSetup = await loadFirmGeneralSetup({ distributorId, firmId, session });
   assertSalesDateAllowed({ setup: generalSetup, existingDate: bill.BillDate, action: "cancel" });
+  await checkInvoicePeriods(req, session, bill.BillDate);
   if (bill.IsBillCancelled || bill.BillStatus === "CANCELLED" || bill.isActive === false) {
     throw Object.assign(new Error("Bill is already cancelled"), { statusCode: 409 });
   }
@@ -23240,7 +23715,7 @@ const cancelSalesBill = async ({ req, session, bill, reason, settlementLoad, set
     distributorId, firmId, godown: bill.GDCode,
     items: restoredItems.map((item) => ({
       ...item, batchNo: item.salesStockKey.batchNo, mrp: item.salesStockKey.mrp,
-      quantity: item.qty ?? item.quantity ?? item.Qty ?? 0,
+      quantity: item.salesUnitBasis?.basicQuantity ?? item.qty ?? item.quantity ?? item.Qty ?? 0,
       free: item.free ?? item.Free ?? item.freeQty ?? 0,
     })),
     movementDate: businessDateIST(), sourceType: "SALES_CANCEL", sourceId: bill._id,
@@ -24955,46 +25430,27 @@ app.get(
           andConditions;
       }
 
-      const totalRecords =
-        await DebitNote
-          .countDocuments(
-            filter
-          );
-
-      const totalPages =
-        Math.max(
-          1,
-          Math.ceil(
-            totalRecords /
-            limit
-          )
-        );
-
-      const currentPage =
-        Math.min(
-          page,
-          totalPages
-        );
-
-      const skip =
-        (
-          currentPage -
-          1
-        ) *
-        limit;
-
-      const debitNotes =
-        await DebitNote.find(
-          filter
-        )
+      const loadDebitPage = (pageToLoad) =>
+        DebitNote.find(filter)
           .sort({
             VDate: -1,
             DebitNoteNo: -1,
             _id: -1,
           })
-          .skip(skip)
+          .skip((pageToLoad - 1) * limit)
           .limit(limit)
           .lean();
+
+      const [totalRecords, requestedDebitNotes] = await Promise.all([
+        DebitNote.countDocuments(filter),
+        loadDebitPage(page),
+      ]);
+      const totalPages = Math.max(1, Math.ceil(totalRecords / limit));
+      const currentPage = Math.min(page, totalPages);
+      const debitNotes =
+        currentPage === page
+          ? requestedDebitNotes
+          : await loadDebitPage(currentPage);
 
       return res.json({
         success: true,
@@ -25063,9 +25519,14 @@ const assertReturnQuantity = ({ originalItems, priorNotes, requestedItems, billT
   const quantity = (item) => Number(item.Qty ?? item.qty ?? item.quantity ?? 0)
     + Number(item.Free ?? item.free ?? 0);
   const remaining = new Map();
+  const convertedUnits = new Map();
   for (const item of originalItems) {
     const key = keyFor(item);
-    remaining.set(key, (remaining.get(key) || 0) + quantity(item));
+    const basis = billType === "sales" ? item.salesUnitBasis : item.purchaseUnitBasis;
+    if (basis) convertedUnits.set(key, String(basis.basicUnit).trim().toUpperCase());
+    const originalQuantity = billType === "sales" && basis
+      ? basis.basicQuantity + Number(item.free ?? item.Free ?? 0) : quantity(item);
+    remaining.set(key, (remaining.get(key) || 0) + originalQuantity);
   }
   for (const note of priorNotes) for (const item of note.items || []) {
     const key = keyFor(item);
@@ -25073,6 +25534,13 @@ const assertReturnQuantity = ({ originalItems, priorNotes, requestedItems, billT
   }
   for (const item of requestedItems) {
     const key = keyFor(item);
+    const basicUnit = convertedUnits.get(key);
+    if (billType === "sales" && basicUnit && isBoxLikeSalesUnit(basicUnit)) {
+      throw Object.assign(new Error("Returns for this packed basic unit require a verified rate basis."), { statusCode: 400 });
+    }
+    if (basicUnit && String(item.units ?? item.unit ?? item.Unit ?? item.unitId ?? "").trim().toUpperCase() !== basicUnit) {
+      throw Object.assign(new Error(`Return quantity must be entered in the original basic unit (${basicUnit}).`), { statusCode: 400 });
+    }
     const balance = (remaining.get(key) || 0) - quantity(item);
     if (balance < -0.0001) {
       throw Object.assign(new Error(`Return quantity exceeds the remaining quantity on the original ${billType} bill for product ${item.ProductCode || item.productCode}.`), { statusCode: 409 });
@@ -27705,49 +28173,6 @@ app.put(
 // Get Credit Notes list
 app.get(
   "/api/credit-note/list",
-  ensureConnection,
-  securityRouter.authorizeRequest("VOUCHERS", "CREDIT_NOTE", "view"),   // ADD THIS
-  async (req, res, next) => {
-  if (req.query.page !== undefined || req.query.limit !== undefined) {
-    return next();
-  }
-  try {
-    const { distributorId, firmId } = req.query;
-
-    if (!distributorId || !firmId) {
-      return res.status(400).json({
-        success: false,
-        message: "distributorId and firmId are required",
-      });
-    }
-
-    const creditNotes = await CreditNote.find({
-      distributorId,
-      firmId,
-      isActive: true,
-    })
-      .sort({ VDate: -1, CreditNoteNo: -1, _id: -1 })
-      .lean();
-
-    res.json({
-      success: true,
-      count: creditNotes.length,
-      creditNotes,
-    });
-  } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: "Failed to load credit notes",
-      error: error.message,
-    });
-  }
-});
-/* =========================================================
-  CREDIT NOTE LIST - BACKEND PAGINATION
-  ========================================================= */
-
-app.get(
-  "/api/credit-note/list",
   ensureConnection,                                                    // 1st
   securityRouter.authorizeRequest("VOUCHERS", "CREDIT_NOTE", "view"),  // 2nd
   async (req, res) => {
@@ -27759,6 +28184,8 @@ app.get(
       const firmId = String(
         req.query.firmId || ""
       ).trim();
+
+      const paginated = req.query.page !== undefined || req.query.limit !== undefined;
 
       const search = String(
         req.query.search || ""
@@ -27882,9 +28309,7 @@ app.get(
         distributorId,
         firmId,
 
-        isActive: {
-          $ne: false,
-        },
+        isActive: paginated ? { $ne: false } : true,
       };
 
       /*
@@ -28199,45 +28624,32 @@ app.get(
           andConditions;
       }
 
-      const totalRecords =
-        await CreditNote.countDocuments(
-          filter
-        );
+      if (!paginated) {
+        const creditNotes = await CreditNote.find(filter).sort({ VDate: -1, CreditNoteNo: -1, _id: -1 }).lean();
+        return res.json({ success: true, count: creditNotes.length, creditNotes });
+      }
 
-      const totalPages =
-        Math.max(
-          1,
-          Math.ceil(
-            totalRecords /
-            limit
-          )
-        );
-
-      const currentPage =
-        Math.min(
-          page,
-          totalPages
-        );
-
-      const skip =
-        (
-          currentPage -
-          1
-        ) *
-        limit;
-
-      const creditNotes =
-        await CreditNote.find(
-          filter
-        )
+      const loadCreditPage = (pageToLoad) =>
+        CreditNote.find(filter)
           .sort({
             VDate: -1,
             CreditNoteNo: -1,
             _id: -1,
           })
-          .skip(skip)
+          .skip((pageToLoad - 1) * limit)
           .limit(limit)
           .lean();
+
+      const [totalRecords, requestedCreditNotes] = await Promise.all([
+        CreditNote.countDocuments(filter),
+        loadCreditPage(page),
+      ]);
+      const totalPages = Math.max(1, Math.ceil(totalRecords / limit));
+      const currentPage = Math.min(page, totalPages);
+      const creditNotes =
+        currentPage === page
+          ? requestedCreditNotes
+          : await loadCreditPage(currentPage);
 
       return res.json({
         success: true,
@@ -30293,6 +30705,7 @@ app.delete(
 
     const purchaseSetup = await loadFirmGeneralSetup({ distributorId, firmId, session });
     assertSalesDateAllowed({ setup: purchaseSetup, existingDate: purchase.invoiceDate, action: "cancel" });
+    await checkInvoicePeriods(req, session, purchase.invoiceDate);
 
     const linkedPayment = await mongoose.connection.collection("T_Payment").findOne({
       distributorId, firmId, status: { $ne: "REVERSED" },
@@ -33239,91 +33652,7 @@ app.get(
 // GET /api/reports/product-sales/criteria
 // =========================================================
 
-app.get(
-  "/api/reports/product-sales/criteria",
-  ensureConnection,
-  async (req, res) => {
-    try {
-      const distributorId = String(
-        req.query.distributorId || ""
-      ).trim();
 
-      const firmId = String(
-        req.query.firmId || ""
-      ).trim();
-
-      const companyCode = String(
-        req.query.companyCode || ""
-      ).trim();
-
-      if (!distributorId || !firmId) {
-        return res.status(400).json({
-          success: false,
-          message: "distributorId and firmId are required.",
-        });
-      }
-
-      const baseFilter = {
-        distributorId,
-        firmId,
-        isActive: true,
-      };
-
-      // Get companies
-      const companies = await Company.find(baseFilter)
-        .select({
-          _id: 1,
-          companyCode: 1,
-          companyName: 1,
-        })
-        .sort({
-          companyName: 1,
-          companyCode: 1,
-        })
-        .lean();
-
-      // Get products - filter by company if provided
-      const productFilter = {
-        ...baseFilter,
-      };
-
-      if (companyCode) {
-        productFilter.$or = [
-          { companyCode: companyCode },
-          { companyId: companyCode },
-        ];
-      }
-
-      const products = await Product.find(productFilter)
-        .select({
-          _id: 1,
-          productCode: 1,
-          productName: 1,
-          group: 1,
-          category: 1,
-          brand: 1,
-        })
-        .sort({
-          productName: 1,
-          productCode: 1,
-        })
-        .lean();
-
-      return res.json({
-        success: true,
-        companies,
-        products,
-      });
-    } catch (error) {
-      console.error("Product sales criteria error:", error);
-      return res.status(500).json({
-        success: false,
-        message: "Failed to load product sales criteria.",
-        error: error.message,
-      });
-    }
-  }
-);
 // =========================================================
 // ALL PRODUCT WISE SALES REPORT
 // GET /api/reports/all-product-wise-sales

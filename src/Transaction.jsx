@@ -40,6 +40,15 @@ import {
   IndianRupee,
 } from "lucide-react";
 
+const notifyReceiptCommitted = () => {
+  window.dispatchEvent(new Event("erp:receipt-committed"));
+  if (typeof BroadcastChannel === "function") {
+    const channel = new BroadcastChannel("erp:receipt-committed");
+    channel.postMessage(null);
+    channel.close();
+  }
+};
+
 const Transaction = ({
   salesInvoices = [],
   salesmen = [],
@@ -588,6 +597,8 @@ if (menu === "PDC Docket") {
        * Our Bank/Cash account
        */
       bankCash: "",
+      receiptMode: "",
+      paymentMode: "",
 
       loadNo: "",
 
@@ -3130,6 +3141,34 @@ if (menu === "PDC Docket") {
         [name]: value
       };
 
+      if (name === "salesman") {
+        const normalizeValue = (candidate) =>
+          String(candidate || "").trim().toLowerCase();
+        const selectedSalesman = (salesmen || []).find((salesman) => {
+          const code = String(
+            salesman.salesmanCode ||
+            salesman.code ||
+            ""
+          ).trim();
+          const displayName = String(
+            salesman.name ||
+            salesman.salesmanName ||
+            code
+          ).trim();
+          return (
+            normalizeValue(code) === normalizeValue(value) ||
+            normalizeValue(displayName) === normalizeValue(value)
+          );
+        });
+        updatedData.salesman = selectedSalesman
+          ? selectedSalesman.salesmanName || selectedSalesman.name || value
+          : value;
+        updatedData.salesmanId = selectedSalesman
+          ? selectedSalesman.salesmanCode || selectedSalesman.code || ""
+          : "";
+        updatedData.salesmanName = updatedData.salesman;
+      }
+
       /*
        * Keep drawerBank and drawerBankName synchronized.
        */
@@ -3144,16 +3183,25 @@ if (menu === "PDC Docket") {
       /*
        * Keep Bank/Cash clean when Cash is selected.
        */
-      if (
-        name === "bankCash" &&
-        value === "Cash"
-      ) {
-        updatedData.chequeNo = "";
-        updatedData.chequeDate = "";
-        updatedData.drawerBank = "";
-        updatedData.drawerBankName = "";
-        updatedData.drawerBankId = "";
-        updatedData.micr = "";
+      if (name === "bankCash") {
+        const isCash = /^cash$/i.test(String(value || "").trim());
+        const existingMode = String(
+          previous.receiptMode || previous.paymentMode || ""
+        ).trim();
+        updatedData.receiptMode = isCash
+          ? "Cash"
+          : value
+            ? (/^cash$/i.test(existingMode) || !existingMode ? "Cheque" : existingMode)
+            : "";
+        updatedData.paymentMode = "";
+        if (isCash) {
+          updatedData.chequeNo = "";
+          updatedData.chequeDate = "";
+          updatedData.drawerBank = "";
+          updatedData.drawerBankName = "";
+          updatedData.drawerBankId = "";
+          updatedData.micr = "";
+        }
       }
 
       return updatedData;
@@ -3662,8 +3710,12 @@ const selectParty = (
         alert("Please select Cash or a Bank account before saving the receipt.");
         return;
       }
+      if (!isCashReceipt && !String(receiptFormData.receiptMode || receiptFormData.paymentMode || "").trim()) {
+        alert("Please select a payment mode for this bank receipt.");
+        return;
+      }
       if (!isCashReceipt && !String(receiptFormData.chequeNo || "").trim()) {
-        alert("Cheque number is required for a bank receipt.");
+        alert("Cheque or reference number is required for a bank receipt.");
         return;
       }
       if (!String(receiptFormData.partyId || receiptFormData.partyName || "").trim()) {
@@ -3822,6 +3874,7 @@ const selectParty = (
         );
       }
 
+      notifyReceiptCommitted();
       alert(
         isEditing
           ? "Receipt Updated Successfully"
@@ -3899,6 +3952,8 @@ const selectParty = (
     narration: "",
 
     bankCash: "",
+    receiptMode: "",
+    paymentMode: "",
     loadNo: "",
 
     receiptAmount: "",
@@ -3940,8 +3995,39 @@ const selectParty = (
   });
 };
   const editReceipt = (receipt) => {
-    const header =
-      receipt?.header || receipt || {};
+    const header = {
+      ...(receipt?.originalItem || receipt || {}),
+      ...(receipt?.header || {}),
+    };
+    const normalizeSalesmanValue = (value) =>
+      String(value || "").trim().toLowerCase();
+    const rawSalesmanValue = String(
+      header.salesmanName ||
+      header.salesman ||
+      header.salesmanId ||
+      ""
+    ).trim();
+    const matchedSalesman = (salesmen || []).find((salesman) => {
+      const code = String(
+        salesman.salesmanCode ||
+        salesman.code ||
+        ""
+      ).trim();
+      const name = String(
+        salesman.salesmanName ||
+        salesman.name ||
+        ""
+      ).trim();
+      return (
+        normalizeSalesmanValue(code) === normalizeSalesmanValue(header.salesmanId) ||
+        normalizeSalesmanValue(code) === normalizeSalesmanValue(rawSalesmanValue) ||
+        normalizeSalesmanValue(name) === normalizeSalesmanValue(rawSalesmanValue)
+      );
+    });
+    const salesmanName =
+      matchedSalesman?.salesmanName ||
+      matchedSalesman?.name ||
+      rawSalesmanValue;
 
     const receiptId =
       receipt?.id ||
@@ -3981,17 +4067,36 @@ const selectParty = (
         header.billNo || "",
 
       salesman:
-        header.salesmanName ||
-        header.salesman ||
-        "",
+        salesmanName,
 
       salesmanId:
-        header.salesmanId || "",
+        header.salesmanId ||
+        matchedSalesman?.salesmanCode ||
+        matchedSalesman?.code ||
+        "",
 
       salesmanName:
-        header.salesmanName ||
-        header.salesman ||
+        salesmanName,
+
+      receiptSource:
+        header.receiptSource || "",
+
+      receiptMode:
+        header.receiptMode ||
+        header.paymentMode ||
         "",
+
+      paymentMode:
+        header.paymentMode || "",
+
+      upiId:
+        header.upiId || "",
+
+      transactionNo:
+        header.transactionNo || "",
+
+      loadSeries:
+        header.loadSeries || "",
 
       partyId:
         header.partyId || "",
@@ -4254,6 +4359,7 @@ const selectParty = (
         );
       }
 
+      notifyReceiptCommitted();
       /*
        * Calculate the valid page after deletion.
        */
@@ -8545,6 +8651,23 @@ setTransactionFormMode((prev) => ({
                 receipt.salesman ||
                 "",
 
+              receiptSeries:
+                receipt.receiptSeries || "",
+
+              receiptMode:
+                receipt.receiptMode ||
+                receipt.paymentMode ||
+                "",
+
+              paymentMode:
+                receipt.paymentMode || "",
+
+              upiId:
+                receipt.upiId || "",
+
+              transactionNo:
+                receipt.transactionNo || "",
+
               bankCash:
                 receipt.bankCash || "",
 
@@ -8580,6 +8703,21 @@ setTransactionFormMode((prev) => ({
 
               narration:
                 receipt.narration || "",
+
+              receiptSource:
+                receipt.receiptSource || "",
+
+              loadSeries:
+                receipt.loadSeries || "",
+
+              loadNo:
+                receipt.loadNo || "",
+
+              rloadNo:
+                receipt.rloadNo || "",
+
+              docketNo:
+                receipt.docketNo || "",
 
               companyId:
                 receipt.companyId || "",
@@ -10708,9 +10846,24 @@ setTransactionFormMode((prev) => ({
             <select
               name="salesman"
               value={receiptFormData.salesman || ""}
+              disabled={receiptFormData.receiptSource === "SETTLE_LOAD"}
               onChange={handleReceiptInput}
             >
               <option value="">Select Salesman</option>
+              {receiptFormData.salesman && !(salesmen || []).some((salesman) =>
+                String(
+                  salesman.salesmanName ||
+                  salesman.name ||
+                  salesman.salesmanCode ||
+                  salesman.code ||
+                  ""
+                ).trim().toLowerCase() ===
+                String(receiptFormData.salesman).trim().toLowerCase()
+              ) && (
+                <option value={receiptFormData.salesman}>
+                  {receiptFormData.salesman}
+                </option>
+              )}
 
               {(salesmen || []).map((salesman, index) => {
                 const value =
@@ -10774,6 +10927,30 @@ setTransactionFormMode((prev) => ({
             </select>
           </div>
 
+          {!/^cash$/i.test(String(receiptFormData.bankCash || "").trim()) && receiptFormData.bankCash && (
+            <div className="receipt-field">
+              <label>
+                Payment Mode <span>*</span>
+              </label>
+
+              <select
+                name="receiptMode"
+                value={receiptFormData.receiptMode || ""}
+                onChange={handleReceiptInput}
+                required
+              >
+                <option value="">Select Payment Mode</option>
+                <option value="Cheque">Cheque</option>
+                <option value="UPI">UPI</option>
+                <option value="NEFT">NEFT</option>
+                <option value="RTGS">RTGS</option>
+                <option value="IMPS">IMPS</option>
+                <option value="Bank Transfer">Bank Transfer</option>
+                <option value="Other">Other</option>
+              </select>
+            </div>
+          )}
+
           <div className="receipt-field">
             <label>
               Receipt Amount <span>*</span>
@@ -10792,7 +10969,7 @@ setTransactionFormMode((prev) => ({
           </div>
 
           <div className="receipt-field">
-            <label>Cheque No</label>
+            <label>Cheque / Reference No</label>
 
             <input
               type="text"
@@ -18277,9 +18454,18 @@ setTransactionFormMode((prev) => ({
           <select
             name="salesman"
             value={receiptFormData.salesman}
+            disabled={receiptFormData.receiptSource === "SETTLE_LOAD"}
             onChange={handleReceiptInput}
           >
             <option value="">Select Salesman</option>
+            {receiptFormData.salesman && !salesmen.some((s) =>
+              String(s.name || s.salesmanName || s.code || "").trim().toLowerCase() ===
+              String(receiptFormData.salesman).trim().toLowerCase()
+            ) && (
+              <option value={receiptFormData.salesman}>
+                {receiptFormData.salesman}
+              </option>
+            )}
             {salesmen.map((s, i) => (
               <option key={i} value={s.name || s.salesmanName || s.code}>
                 {s.name || s.salesmanName || s.code}

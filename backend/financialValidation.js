@@ -1,4 +1,5 @@
-import { isBoxLikeSalesUnit } from "../shared/salesBillingRules.js";
+import { isBoxLikeSalesUnit, salesLineQuantities } from "../shared/salesBillingRules.js";
+import { purchaseUnitFactor } from "../shared/purchaseUnits.js";
 
 const number = (value, label, negative = false) => {
   const result = Number(value ?? 0);
@@ -23,16 +24,25 @@ const taxableBase = ({ gross, tpr, scheme, star, cash }, mode) => {
   }
 };
 
-export const calculateSalesFinancials = (body, rows, { vatMode = "GROSS_AMOUNT", allowZeroQuantityItems = false } = {}) => {
+export const calculateSalesFinancials = (body, rows, { vatMode = "GROSS_AMOUNT", allowZeroQuantityItems = false, salesUnitConversion = false } = {}) => {
   if (!Array.isArray(rows) || !rows.length) throw new Error("At least one product is required");
   const totals = { gross: 0, tpr: 0, scheme: 0, star: 0, cash: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0, qty: 0, free: 0 };
   const headerIgst = ["Y", "YES", "TRUE", "1", "IGST"].includes(String(body.isIgst || body.taxType || "").toUpperCase());
   const items = rows.map((row, index) => {
+    const { salesUnitBasis, ...line } = row;
+    const basis = salesUnitConversion ? salesUnitBasis : undefined;
     const qty = number(row.qty ?? row.quantity ?? row.Qty, `Item ${index + 1} quantity`);
     const free = number(row.free ?? row.Free ?? row.freeQty, `Item ${index + 1} free quantity`);
     const boxPack = number(row.boxPack ?? row.BoxPack ?? 1, `Item ${index + 1} box pack`);
-    const billedQty = isBoxLikeSalesUnit(row.units ?? row.unit) ? qty * (boxPack || 1) : qty;
-    const chargedQty = billedQty + free;
+    const quantities = basis ? salesLineQuantities(row, basis) : null;
+    const factor = quantities?.factor;
+    if (basis && !["BASIC", "SELECTED"].includes(basis.rateBasis)) {
+      throw Object.assign(new Error("Invalid sales rate basis."), { statusCode: 400 });
+    }
+    const basicQuantity = basis ? number(quantities.basic, `Item ${index + 1} basic quantity`)
+      : isBoxLikeSalesUnit(row.units ?? row.unit) ? qty * (boxPack || 1) : qty;
+    const billedQty = quantities?.billed ?? basicQuantity;
+    const chargedQty = basicQuantity + free;
     if (chargedQty <= 0 && !(allowZeroQuantityItems && chargedQty === 0)) throw new Error(`Item ${index + 1} quantity must be positive`);
     const rate = number(row.rate ?? row.salesRate ?? row.SRate, `Item ${index + 1} rate`);
     const gross = roundMoney(billedQty * rate);
@@ -56,7 +66,10 @@ export const calculateSalesFinancials = (body, rows, { vatMode = "GROSS_AMOUNT",
     const cgst = igstMode ? 0 : roundMoney(gst / 2), sgst = igstMode ? 0 : roundMoney(gst - cgst), igst = igstMode ? gst : 0;
     for (const [key, value] of Object.entries({ gross, tpr, scheme, star, cash, taxable, cgst, sgst, igst })) totals[key] = roundMoney(totals[key] + value);
     totals.qty += chargedQty; totals.free += free;
-    return { ...row, grossAmt: gross, tprAmt: tpr, schemeAmt: scheme, starAmt: star, cdAmt: cash, taxable, cgst, sgst, igst, commercialNet, amount: roundMoney(commercialNet + gst) };
+    return { ...line, ...(basis ? { salesUnitBasis: {
+      basicUnit: basis.basicUnit, rateBasis: basis.rateBasis, factor, basicQuantity,
+      basicRate: basis.rateBasis === "SELECTED" ? rate / factor : rate,
+    } } : {}), grossAmt: gross, tprAmt: tpr, schemeAmt: scheme, starAmt: star, cdAmt: cash, taxable, cgst, sgst, igst, commercialNet, amount: roundMoney(commercialNet + gst) };
   });
   const display = number(body.DisplayAmount || 0, "Display amount"), coupon = number(body.CouponAmount || 0, "Coupon amount");
   const addLess = number(body.AddLessAmount || 0, "Add/Less amount", true), creditNote = number(body.CreditNoteAmount || 0, "Credit note amount");
@@ -65,14 +78,25 @@ export const calculateSalesFinancials = (body, rows, { vatMode = "GROSS_AMOUNT",
   return { items, GrossAmount: totals.gross, TPRAmount: totals.tpr, SchemeAmount: totals.scheme, StarDiscountAmount: totals.star, CashDiscountAmount: totals.cash, TaxableValue: totals.taxable, CGSTAmount: totals.cgst, SGSTAmount: totals.sgst, IGSTAmount: totals.igst, OriginalNetAmount: originalNet, NetAmount: roundMoney(originalNet - creditNote), TotalQty: totals.qty, TotalFreeQty: totals.free, TotalItems: items.length };
 };
 
-export const calculatePurchaseFinancials = (body, rows) => {
+export const calculatePurchaseFinancials = (body, rows, { purchaseUnitConversion = false } = {}) => {
   if (!Array.isArray(rows) || !rows.length) throw new Error("At least one product is required");
   const igstMode = ["Y", "YES", "TRUE", "1"].includes(String(body.isIgst || "").toUpperCase());
   const totals = { mrp: 0, gross: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0, amount: 0 };
   const items = rows.map((row, index) => {
-    const qty = number(row.quantity ?? row.qty ?? row.Qty, `Item ${index + 1} quantity`), free = number(row.free ?? row.Free ?? 0, `Item ${index + 1} free quantity`);
+    const basis = purchaseUnitConversion && body._desktopImport !== true ? row.purchaseUnitBasis : null;
+    if (basis && [basis.enteredQuantity, basis.enteredRate].some((value) => value == null || value === "")) {
+      throw Object.assign(new Error("Purchase unit basis requires the original entered quantity and rate."), { statusCode: 400 });
+    }
+    const enteredQuantity = number(basis?.enteredQuantity ?? row.quantity ?? row.qty ?? row.Qty, `Item ${index + 1} quantity`);
+    const factor = basis ? purchaseUnitFactor(row.unitId ?? row.unit, basis.basicUnit, row) : 1;
+    if (basis && !["BASIC", "SELECTED"].includes(basis.rateBasis)) {
+      throw Object.assign(new Error("Invalid purchase rate basis."), { statusCode: 400 });
+    }
+    const qty = number(enteredQuantity * factor, `Item ${index + 1} basic quantity`);
+    const free = number(row.free ?? row.Free ?? 0, `Item ${index + 1} free quantity`);
     if (qty + free <= 0) throw new Error(`Item ${index + 1} quantity must be positive`);
-    const mrp = number(row.mrp ?? row.MRP, `Item ${index + 1} MRP`), rate = number(row.purRate ?? row.purchaseRate ?? row.PRate ?? row.pRate, `Item ${index + 1} Purchase Rate`);
+    const mrp = number(row.mrp ?? row.MRP, `Item ${index + 1} MRP`);
+    const rate = number(basis?.enteredRate ?? row.purRate ?? row.purchaseRate ?? row.PRate ?? row.pRate, `Item ${index + 1} Purchase Rate`);
     if (rate <= 0) throw new Error(`Item ${index + 1} Purchase Rate must be greater than zero`);
     const desktopImport = body._desktopImport === true;
     const submittedDesktopGross = desktopImport
@@ -81,7 +105,8 @@ export const calculatePurchaseFinancials = (body, rows) => {
     const desktopQuantity = desktopImport && String(row.unit ?? row.Unit ?? "").trim().toLowerCase() === "box"
       ? qty * (number(row.boxPack ?? row.BoxPack ?? 1, `Item ${index + 1} box pack`) || 1)
       : qty;
-    const gross = submittedDesktopGross > 0 ? roundMoney(submittedDesktopGross) : roundMoney(desktopQuantity * rate);
+    const billedQuantity = basis?.rateBasis === "SELECTED" ? enteredQuantity : desktopQuantity;
+    const gross = submittedDesktopGross > 0 ? roundMoney(submittedDesktopGross) : roundMoney(billedQuantity * rate);
     let taxable = gross;
     for (const key of ["disc1", "disc2", "disc3"]) {
       // Older generated desktop workbooks stored the BV discount amount in
@@ -99,11 +124,19 @@ export const calculatePurchaseFinancials = (body, rows) => {
     const gst = roundMoney(taxable * percent(row.tax ?? row.gst ?? row.gstPercent ?? 0, `Item ${index + 1} GST`) / 100);
     const cgst = igstMode ? 0 : roundMoney(gst / 2), sgst = igstMode ? 0 : roundMoney(gst - cgst), igst = igstMode ? gst : 0, amount = roundMoney(taxable + gst);
     totals.mrp = roundMoney(totals.mrp + (qty + free) * mrp); totals.gross = roundMoney(totals.gross + gross); totals.taxable = roundMoney(totals.taxable + taxable); totals.cgst = roundMoney(totals.cgst + cgst); totals.sgst = roundMoney(totals.sgst + sgst); totals.igst = roundMoney(totals.igst + igst); totals.amount = roundMoney(totals.amount + amount);
-    return { ...row, grossAmount: gross, taxable, cgst, sgst, igst, amount };
+    return {
+      ...row,
+      ...(basis ? {
+        quantity: qty,
+        purRate: basis.rateBasis === "SELECTED" ? rate / factor : rate,
+        purchaseUnitBasis: { basicUnit: basis.basicUnit, enteredQuantity, enteredRate: rate, rateBasis: basis.rateBasis, factor },
+      } : {}),
+      grossAmount: gross, taxable, cgst, sgst, igst, amount,
+    };
   });
   const di1 = number(body.diBc1 || 0, "DI/BC 1"), di2 = number(body.diBc2 || 0, "DI/BC 2"), di3 = number(body.diBc3 || 0, "DI/BC 3");
   const tcbAmount = roundMoney(totals.amount * percent(body.tcbPercent || 0, "TCB percent") / 100), qbtAmt = roundMoney(totals.amount - di1 - di2 + tcbAmount);
   return { items, mrpTotal: totals.mrp, grossAmount: totals.gross, taxableAmount: totals.taxable, cgstAmt: totals.cgst, sgstAmt: totals.sgst, igstAmt: totals.igst, tcbAmount, qbtAmt, netAmt: roundMoney(Math.max(0, qbtAmt - di3 + number(body.rounding || 0, "Rounding", true))) };
 };
 
-export const validateFinancialEnvelope = (body, items, options = {}) => options.type === "purchase" ? calculatePurchaseFinancials(body, items) : calculateSalesFinancials(body, items, options);
+export const validateFinancialEnvelope = (body, items, options = {}) => options.type === "purchase" ? calculatePurchaseFinancials(body, items, options) : calculateSalesFinancials(body, items, options);

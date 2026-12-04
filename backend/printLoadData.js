@@ -22,6 +22,7 @@ function itemLoadWeight(item, master, pack, includeFree) {
   const free = includeFree ? Number(pick(item, ["free", "Free", "freeQty", "FreeQty"], 0)) : 0;
   if (!Number.isFinite(weight) || weight <= 0 || !basicUnit || !unit ||
       !Number.isFinite(qty) || qty < 0 || !Number.isFinite(free) || free < 0) return null;
+  if (item.salesUnitBasis?.basicQuantity != null) return (item.salesUnitBasis.basicQuantity + free) * weight;
   if (unit === basicUnit) return (qty + free) * weight;
   if (basicUnit === "PCS" && isBoxLikeSalesUnit(unit) && Number.isFinite(pack) && pack > 0) {
     return (qty * pack + free) * weight;
@@ -30,8 +31,13 @@ function itemLoadWeight(item, master, pack, includeFree) {
 }
 export const loadBillKey = (item) => `${String(pick(item, ["BillSeries", "billSeries", "Series", "series"], "")).trim().toUpperCase()}:${String(pick(item, ["BillNo", "billNo"], "")).trim()}`;
 
+const loadProductMap = (products) => new Map(products.map((p) => [String(p.productCode || "").trim(), p]));
+
 export function buildPrintLoadProductRows(bills, products = [], includeFree = true) {
-  const masterByCode = new Map(products.map((p) => [String(p.productCode || "").trim(), p]));
+  return buildLoadProductRows(bills, loadProductMap(products), includeFree);
+}
+
+function buildLoadProductRows(bills, masterByCode, includeFree) {
   const rows = new Map();
   for (const bill of bills) for (const item of bill.items || []) {
     const code = String(pick(item, ["productCode", "ProdCode", "code"])).trim();
@@ -55,7 +61,7 @@ export function buildPrintLoadProductRows(bills, products = [], includeFree = tr
     const itemWeight = itemLoadWeight(item, weightBasis, pack, includeFree);
     if (itemWeight === null) row.unknownWeight = true;
     else row.physicalWeight += itemWeight;
-    const pieces = isBoxLikeSalesUnit(unit) ? (pack > 0 ? billed * pack : null) : billed;
+    const pieces = item.salesUnitBasis?.basicQuantity ?? (isBoxLikeSalesUnit(unit) ? (pack > 0 ? billed * pack : null) : billed);
     if (pieces === null) row.unknownQty = true;
     row.qty += pieces ?? 0;
     row.freeQty += free;
@@ -75,13 +81,25 @@ export function buildPrintLoadProductRows(bills, products = [], includeFree = tr
   }));
 }
 
+function calculateBillWeight(bill, masterByCode, includeFree) {
+  if (!Array.isArray(bill.items) || bill.items.length === 0) return null;
+  const rows = buildLoadProductRows([bill], masterByCode, includeFree);
+  if (rows.some((row) => row.weight === null)) return null;
+  return Number(rows.reduce((sum, row) => sum + row.weight, 0).toFixed(3));
+}
+
+export function calculateLoadBillWeights(bills, products = [], includeFree = true) {
+  const masterByCode = loadProductMap(products);
+  return bills.map((bill) => calculateBillWeight(bill, masterByCode, includeFree));
+}
+
 export function calculateLoadWeight(bills, products = [], includeFree = true) {
+  const masterByCode = loadProductMap(products);
   let total = 0;
   for (const bill of bills) {
-    if (!Array.isArray(bill.items) || bill.items.length === 0) return null;
-    const rows = buildPrintLoadProductRows([bill], products, includeFree);
-    if (rows.some((row) => row.weight === null)) return null;
-    total += Number(rows.reduce((sum, row) => sum + row.weight, 0).toFixed(3));
+    const weight = calculateBillWeight(bill, masterByCode, includeFree);
+    if (weight === null) return null;
+    total += weight;
   }
   return Number(total.toFixed(3));
 }

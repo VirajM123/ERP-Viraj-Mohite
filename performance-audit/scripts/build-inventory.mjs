@@ -230,6 +230,12 @@ const deduped = [...new Map(routes.map((route) => [`${route.method} ${route.path
   .sort((a, b) => `${a.path} ${a.method}`.localeCompare(`${b.path} ${b.method}`));
 
 const inventoryColumns = ["method", "path", "module", "handler", "auth_role", "tenant_scope", "frontend_consumers", "db_collections", "external_dependencies", "read_write", "test_scenario", "status"];
+if (process.argv.includes("--erp-inventory")) {
+  fs.mkdirSync(path.join(root, "ERP_PERFORMANCE_ENGINEERING"), { recursive: true });
+  writeCsv("../ERP_PERFORMANCE_ENGINEERING/ERP_MODULE_AND_API_INVENTORY.csv", deduped, inventoryColumns);
+  console.log(`Wrote ${deduped.length} static route entries.`);
+  process.exit(0);
+}
 writeCsv("API_INVENTORY.csv", deduped, inventoryColumns);
 
 const performanceRows = deduped.map((route) => ({

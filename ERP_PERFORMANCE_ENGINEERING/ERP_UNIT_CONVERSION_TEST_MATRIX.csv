@@ -1,0 +1,20 @@
+module,selected_unit,basic_unit,factor,rate_unit,entered_quantity,converted_quantity,expected_gross,actual_frontend_amount,actual_backend_amount,stock_result,accounting_result,report_result,status
+Purchase,PCS,PCS,1,PCS,10,10,120,,120,,,,Calculator passed
+Purchase,BOX,PCS,12,PCS,2,24,240,,240,25 with one free,226.80 supplier credit,,API passed
+Purchase,BOX,PCS,12,BOX,2,24,240,,240,,,,Calculator passed
+Purchase,BOX,PCS,12,BOX,2,24,220,,220,25 with one free,207.90 supplier credit,,API edit passed
+Purchase,INBOX,PCS,6,PCS,3,18,180,,180,,,,Calculator passed
+Purchase,INBOX,PCS,6,INBOX,3,18,180,,180,,,,Calculator passed
+Purchase,BAG,BAG,1,BAG,2,2,1000,,1000,,,,Calculator passed
+Purchase,KG,KG,1,KG,0.5,0.5,50,,50,,,,Calculator passed
+Purchase,LTR,LTR,1,LTR,0.5,0.5,40,,40,,,,Calculator passed
+Purchase,OUTER,,,,,,,,,,,Open - hierarchy unverified
+Purchase,BAG,KG,,,,,,,,,,Open - stock conversion missing
+Purchase,GM,KG,,,,,,,,,,Open - stock conversion missing
+Purchase,ML,LTR,,,,,,,,,,Open - stock conversion missing
+Sales,BOX,PCS,12,PCS,2,24,240,,240,25 including one free,240 customer debit,,API passed without GST fixture
+Sales,BOX,PCS,12,BOX,2,24,240,,240,25 including one free,240 customer debit,,API edit passed without GST fixture
+Sales,BOX,PCS,12,BOX,2,24,220,,220,,,,"Calculator passed with 10% discount and 5% GST"
+Credit Note,PCS,PCS,1,PCS,3,3,30,,30,3 PCS restored,30 customer credit,,Linked API passed
+Debit Note,PCS,PCS,1,PCS,3,3,30,,30,3 PCS removed and restored on cancellation,31.50 supplier debit,,Linked API passed
+Sales browser entry,BOX,PCS,12,PCS,2,24,240,,,,,,Entry opened in Chrome and shared arithmetic verified in isolated test; browser submission pending

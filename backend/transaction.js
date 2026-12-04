@@ -3,7 +3,7 @@ import express from "express";
 import mongoose from "mongoose";
 import { createHash } from "node:crypto";
 import { nextDocumentNumber } from "./counters.js";
-import { postBalancedJournal } from "./accounting.js";
+import { Journal, postBalancedJournal } from "./accounting.js";
 import { writeAuditEvent } from "./audit.js";
 import { openingOutstanding, openingBillRows, allocateOpening, releaseOpening, reverseOpeningAwareJournal } from './openingBalances.js';
 import { buildPdcDocketUpdate } from "./pdcDocketUpdate.js";
@@ -1535,6 +1535,14 @@ async function postReceipt(req, res, alternate = false) {
       const discountTotal = bills.reduce((sum, item) => sum + item.discAmt, 0);
       const bankCash = String(body.bankCash || "").trim();
       const isCashReceipt = /^cash$/i.test(bankCash);
+      const requestedReceiptMode = String(
+        body.receiptMode || body.paymentMode || ""
+      ).trim();
+      const receiptMode = isCashReceipt
+        ? "Cash"
+        : /^cash$/i.test(requestedReceiptMode) || !requestedReceiptMode
+          ? "Cheque"
+          : requestedReceiptMode;
       if (!bankCash) {
         return res.status(400).json({ success: false, message: "Cash or Bank account is required." });
       }
@@ -1723,6 +1731,11 @@ async function postReceipt(req, res, alternate = false) {
           firmId: req.auth.firmId,
           rno,
           bankCash,
+          receiptMode,
+          paymentMode: "",
+          salesman: body.salesmanName || body.salesman || "",
+          salesmanId: body.salesmanId || "",
+          salesmanName: body.salesmanName || body.salesman || "",
           receiptAmount,
           unadjustedAmount,
           receiptBills: bills,
@@ -1752,6 +1765,11 @@ async function postReceipt(req, res, alternate = false) {
         const existing = await Receipt.findOne(tenantFilter(req, { idempotencyKey })).lean();
         if (existing) return sendReceipt(200, existing);
         if (alternate) return res.status(409).json({ success: false, message: "Receipt already exists" });
+        const { keyPattern, keyValue } = error;
+        if (keyPattern?.distributorId === 1 && keyPattern?.firmId === 1 &&
+            keyPattern?.billSeries === 1 && keyPattern?.rno === 1 && keyValue?.billSeries === null) {
+          return res.status(409).json({ success: false, message: "A receipt with this number already exists without a bill series." });
+        }
       }
       return res.status(error.statusCode || 500).json({ success: false, message: error.statusCode ? error.message : "Receipt could not be posted." });
     } finally {
@@ -2474,6 +2492,14 @@ router.put(
       const discountTotal = adjustedBills.reduce((sum, bill) => sum + Number(bill.discAmt || 0), 0);
       const bankCash = String(body.bankCash || "").trim();
       const isCashReceipt = /^cash$/i.test(bankCash);
+      const requestedReceiptMode = String(
+        body.receiptMode || body.paymentMode || ""
+      ).trim();
+      const receiptMode = isCashReceipt
+        ? "Cash"
+        : /^cash$/i.test(requestedReceiptMode) || !requestedReceiptMode
+          ? "Cheque"
+          : requestedReceiptMode;
       if (!bankCash) {
         return res.status(400).json({ success: false, message: "Cash or Bank account is required." });
       }
@@ -2514,6 +2540,11 @@ router.put(
 
         salesmanId:
           body.salesmanId || "",
+
+        salesman:
+          body.salesmanName ||
+          body.salesman ||
+          "",
 
         salesmanName:
           body.salesmanName ||
@@ -2611,14 +2642,17 @@ drawerBankName:
 
         const before = currentReceipt.toObject();
         const previousHadCheque = receiptHasCheque(currentReceipt);
-        const chequeInstrument = previousHadCheque || String(currentReceipt.chequeNo || "").trim()
+        const existingChequeInstrument = previousHadCheque || String(currentReceipt.chequeNo || "").trim()
           ? await ChequeInstrument.findOne(
             tenantFilter(req, { sourceReceiptId: currentReceipt._id })
           ).session(session)
           : null;
-        if (chequeInstrument && chequeInstrument.status !== "HELD") {
+        const correctedToNonCheque =
+          existingChequeInstrument?.status === "CANCELLED" && !previousHadCheque;
+        if (existingChequeInstrument && existingChequeInstrument.status !== "HELD" && !correctedToNonCheque) {
           throw reversalError("This receipt's cheque has progressed beyond receipt. Correct it through the cheque/PDC workflow instead.");
         }
+        const chequeInstrument = correctedToNonCheque ? null : existingChequeInstrument;
         if (chequeInstrument?.accountingMode === "PDC_CLEARING") {
           throw reversalError("A clearing-account receipt must be corrected through the cheque workflow.");
         }
@@ -2627,6 +2661,15 @@ drawerBankName:
         }
         const isSettlementReceipt =
           currentReceipt.receiptSource === "SETTLE_LOAD";
+        const settlementLink = isSettlementReceipt
+          ? {
+              loadSeries: currentReceipt.loadSeries,
+              loadNo: currentReceipt.loadNo,
+              salesman: currentReceipt.salesman,
+              salesmanId: currentReceipt.salesmanId,
+              salesmanName: currentReceipt.salesmanName,
+            }
+          : {};
 
         /*
          * A settlement receipt may have its payment details corrected from
@@ -2676,20 +2719,43 @@ drawerBankName:
           await releaseReceiptAllocationsForReversal(req, currentReceipt, session);
         }
 
-        await reverseOpeningAwareJournal(
-          {
+        const originalDiscountTotal = (currentReceipt.receiptBills || [])
+          .reduce((sum, bill) => sum + Number(bill.discAmt || 0), 0);
+        const journalPostingUnchanged =
+          isSettlementReceipt &&
+          String(currentReceipt.bankCash || "").trim() === bankCash &&
+          Math.abs(Number(currentReceipt.receiptAmount || 0) - receiptAmount) <= 0.01 &&
+          Math.abs(originalDiscountTotal - discountTotal) <= 0.01;
+
+        if (journalPostingUnchanged) {
+          const currentJournal = await Journal.findOne({
             distributorId,
             firmId,
             sourceType: "RECEIPT",
             sourceId: String(currentReceipt._id),
-            createdBy: req.auth.userId,
-            documentDate: body.receiptDate || currentReceipt.receiptDate,
-            reason: body.reason || "Receipt edit reversal",
-            requirePostedJournal: true,
-          },
-          currentReceipt.receiptBills,
-          session
-        );
+          }).sort({ postingVersion: -1 }).session(session).lean();
+          if (!currentJournal || currentJournal.status !== "POSTED" || currentJournal.reversalOf) {
+            throw Object.assign(
+              new Error("The original posted journal is missing or has already been reversed. Reconcile this document before changing it."),
+              { statusCode: 409 }
+            );
+          }
+        } else {
+          await reverseOpeningAwareJournal(
+            {
+              distributorId,
+              firmId,
+              sourceType: "RECEIPT",
+              sourceId: String(currentReceipt._id),
+              createdBy: req.auth.userId,
+              documentDate: body.receiptDate || currentReceipt.receiptDate,
+              reason: body.reason || "Receipt edit reversal",
+              requirePostedJournal: true,
+            },
+            currentReceipt.receiptBills,
+            session
+          );
+        }
 
         const originalsByReference = new Map((currentReceipt.receiptBills || [])
           .filter((bill) => bill.salesInvoiceId)
@@ -2793,6 +2859,8 @@ drawerBankName:
 
         Object.assign(currentReceipt, {
           ...updateData,
+          receiptDate: String(body.receiptDate || currentReceipt.receiptDate || "").trim(),
+          ...settlementLink,
           receiptBills: adjustedBills,
           status: "POSTED",
           reversedAt: null,
@@ -2800,15 +2868,8 @@ drawerBankName:
           reversalReason: "",
           editUser: req.auth.userId || updateData.editUser || "",
         });
-        if (/^cash$/i.test(currentReceipt.bankCash)) {
-          currentReceipt.receiptMode = "Cash";
-          currentReceipt.paymentMode = "";
-        } else if (body.receiptMode !== undefined || body.paymentMode !== undefined) {
-          currentReceipt.receiptMode = String(body.receiptMode || body.paymentMode || "").trim();
-          currentReceipt.paymentMode = "";
-        } else if (/^cash$/i.test(String(before.bankCash || ""))) {
-          currentReceipt.receiptMode = "";
-        }
+        currentReceipt.receiptMode = receiptMode;
+        currentReceipt.paymentMode = "";
         if (body.upiId !== undefined) currentReceipt.upiId = String(body.upiId || "").trim();
         if (body.transactionNo !== undefined) currentReceipt.transactionNo = String(body.transactionNo || "").trim();
         updatedReceipt = await currentReceipt.save({ session });
@@ -2856,39 +2917,74 @@ drawerBankName:
           }
 
           const receiptIsCash = /^cash$/i.test(bankCash);
-          const settlementUpdate = await mongoose.connection
-            .collection("T_SettleLoad")
-            .updateOne(
-              {
-                distributorId,
-                firmId,
-                loadSeries,
-                loadNo,
-                isActive: true,
-                bills: {
-                  $elemMatch: {
-                    billSeries: String(settlementBill.trnSeries || "").trim(),
-                    billNo: String(settlementBill.trnNo || "").trim(),
-                  },
-                },
+          const settlementCollection = mongoose.connection.collection("T_SettleLoad");
+          const settlementFilter = {
+            distributorId,
+            firmId,
+            loadSeries,
+            loadNo,
+            isActive: true,
+            bills: {
+              $elemMatch: {
+                billSeries: String(settlementBill.trnSeries || "").trim(),
+                billNo: String(settlementBill.trnNo || "").trim(),
               },
-              {
-                $set: {
-                  "bills.$.receiptDate": currentReceipt.receiptDate || "",
-                  "bills.$.receiptMode": receiptIsCash ? "Cash" : currentReceipt.receiptMode ||
-                    currentReceipt.paymentMode || (revisedHasCheque ? "Cheque" : ""),
-                  "bills.$.bankCode": receiptIsCash ? "CASH" : bankCash,
-                  "bills.$.bankCash": bankCash,
-                  "bills.$.bankName": bankCash,
-                  "bills.$.drawerBank": currentReceipt.drawerBankName || "",
-                  "bills.$.chequeNo": currentReceipt.chequeNo || "",
-                  "bills.$.chequeDate": currentReceipt.chequeDate || "",
-                  "bills.$.micr": currentReceipt.micr || "",
-                  "bills.$.receiptNarration": currentReceipt.narration || "",
-                },
-              },
-              { session }
+            },
+          };
+          const settlementMatches = await settlementCollection.find(settlementFilter, {
+            session,
+            projection: { _id: 1, "bills.billSeries": 1, "bills.billNo": 1 },
+          }).limit(2).toArray();
+          if (settlementMatches.length === 0) {
+            throw Object.assign(
+              new Error("The active Settle Load linked to this receipt was not found."),
+              { statusCode: 409 }
             );
+          }
+          if (settlementMatches.length > 1) {
+            throw Object.assign(
+              new Error("Multiple active Settle Loads match this receipt. Reconcile the settlement link before editing it."),
+              { statusCode: 409 }
+            );
+          }
+          const targetBillSeries = String(settlementBill.trnSeries || "").trim();
+          const targetBillNo = String(settlementBill.trnNo || "").trim();
+          const matchingSettlementBills = (settlementMatches[0].bills || []).filter(
+            bill => String(bill.billSeries || "").trim() === targetBillSeries &&
+              String(bill.billNo || "").trim() === targetBillNo
+          );
+          if (matchingSettlementBills.length !== 1) {
+            throw Object.assign(
+              new Error("The Settle Load bill reference is ambiguous for this receipt."),
+              { statusCode: 409 }
+            );
+          }
+
+          const settlementUpdate = await settlementCollection.updateOne(
+            {
+              ...settlementFilter,
+              _id: settlementMatches[0]._id,
+            },
+            {
+              $set: {
+                "bills.$.receiptDate": currentReceipt.receiptDate || "",
+                "bills.$.receiptMode": receiptIsCash ? "Cash" : currentReceipt.receiptMode ||
+                  currentReceipt.paymentMode || (revisedHasCheque ? "Cheque" : ""),
+                "bills.$.bankCode": receiptIsCash ? "CASH" : bankCash,
+                "bills.$.bankCash": bankCash,
+                "bills.$.bankName": bankCash,
+                "bills.$.drawerBankId": currentReceipt.drawerBankId || "",
+                "bills.$.drawerBank": currentReceipt.drawerBankName || "",
+                "bills.$.upiId": currentReceipt.upiId || "",
+                "bills.$.transactionNo": currentReceipt.transactionNo || "",
+                "bills.$.chequeNo": currentReceipt.chequeNo || "",
+                "bills.$.chequeDate": currentReceipt.chequeDate || "",
+                "bills.$.micr": currentReceipt.micr || "",
+                "bills.$.receiptNarration": currentReceipt.narration || "",
+              },
+            },
+            { session }
+          );
 
           if (settlementUpdate.matchedCount !== 1) {
             throw Object.assign(
@@ -2898,7 +2994,8 @@ drawerBankName:
           }
         }
 
-        await postBalancedJournal(
+        if (!journalPostingUnchanged) {
+          await postBalancedJournal(
           {
             distributorId,
             firmId,
@@ -2937,13 +3034,14 @@ drawerBankName:
             ],
           },
           session
-        );
+          );
+        }
         await writeAuditEvent(
           req,
           {
             entityType: "RECEIPT",
             entityId: String(currentReceipt._id),
-            action: "EDIT_REPOST",
+            action: journalPostingUnchanged ? "EDIT" : "EDIT_REPOST",
             reason: body.reason || "Receipt corrected",
             before,
             after: updatedReceipt.toObject(),

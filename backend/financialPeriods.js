@@ -128,12 +128,13 @@ export function createPeriodService(security) {
 
 // Integration contract: call inside the SAME transaction as the financial mutation.
 // Existing journal/handler integration is deliberately pending; no caller-supplied validation flag is trusted.
-export async function validateFinancialOperation(req, { distributorId, firmId, dates }, session) {
+export async function validateFinancialOperation(req, { distributorId, firmId, dates, allowUnconfigured = false }, session) {
   const tenant = scope(req);
   transaction(session);
   if (tenant.distributorId !== distributorId || tenant.firmId !== firmId) fail("PERIOD_TENANT_MISMATCH", 403);
   if (!Array.isArray(dates) || !dates.length) fail("PERIOD_DATES_REQUIRED", 400);
   const control = await PeriodControl.findOne(tenant).session(session).lean();
+  if (!control && allowUnconfigured) return;
   if (!assessConfiguration(control).configured) fail("PERIOD_CONFIGURATION_REQUIRED");
   for (const date of dates) {
     civilDate(date);

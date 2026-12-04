@@ -5,6 +5,7 @@ import vm from "node:vm";
 import { findPurchaseSupplier, purchaseSupplierValue } from "../../src/utils/purchaseSupplier.js";
 import { purchaseSupplierFilter } from "../purchaseSupplier.js";
 import { validateFinancialEnvelope } from "../financialValidation.js";
+import { runRetryableTransaction } from "../transactionCommit.js";
 import { assertSalesDateAllowed } from "../generalSetupDatePolicy.js";
 
 const supplier = { _id: "aaaaaaaaaaaaaaaaaaaaaaaa", accountCode: "SUP-1", accountName: "Supplier & Co.", isActive: true };
@@ -77,7 +78,7 @@ for (const method of ["post", "put"]) {
     let handler, committed = 0, aborted = 0, ended = 0, saved, journal, supplierQuery;
     const movements = [];
     const session = { startTransaction() {}, inTransaction: () => true,
-      async abortTransaction() { aborted++; }, endSession() { ended++; } };
+      async abortTransaction() { aborted++; }, async commitTransaction() { committed++; }, endSession() { ended++; } };
     const old = { _id: "purchase-id", vouNo: 1, items: [], toObject: () => ({}) };
     const query = (value) => ({ session() { return this; }, sort() { return this; }, lean: async () => value,
       then(resolve, reject) { return Promise.resolve(value).then(resolve, reject); } });
@@ -86,7 +87,8 @@ for (const method of ["post", "put"]) {
       ensureConnection() {}, securityRouter: { authorizeRequest() {} },
       mongoose: { startSession: async () => session }, purchaseSupplierFilter, validateFinancialEnvelope,
       applyProductMasterTaxRates: async () => {}, nextDocumentNumber: async () => 1,
-      loadFirmGeneralSetup: async () => ({}), assertSalesDateAllowed,
+      loadFirmGeneralSetup: async () => ({}), assertSalesDateAllowed, runRetryableTransaction,
+      checkInvoicePeriods: async (_req, transaction) => { assert.equal(transaction, session); },
       OtherAccount: { findOne(filter) { supplierQuery = filter; return query(duplicateName); } },
       Company: { findOne: () => query({ companyCode: "C1", companyName: "Company" }) },
       GodownModel: { findOne: () => query({ godownCode: "G1" }) },
@@ -95,7 +97,14 @@ for (const method of ["post", "put"]) {
         async create([value], options) { assert.equal(options.session, session); saved = value; return [{ ...value, ...old }]; },
         async findOneAndUpdate(filter, update, options) { assert.equal(options.session, session); saved = update.$set; return { ...saved, ...old }; },
       },
-      Stock: { async findOneAndUpdate(filter, update, options) { assert.equal(options.session, session); movements.push(update.$inc.Qty); } },
+      Stock: {
+        async validate() {},
+        async bulkWrite(operations, options) {
+          assert.equal(options.session, session);
+          movements.push(...operations.map(({ updateOne }) => updateOne.update.$inc.Qty));
+          return { matchedCount: 0, upsertedCount: operations.length };
+        },
+      },
       async applyPurchaseStockMovement(args) { assert.equal(args.session, session); movements.push(args.direction); },
       async assertPurchaseStockOutcome(args) { assert.equal(args.session, session); },
       async recordStockMovements(args) { assert.equal(args.session, session); },

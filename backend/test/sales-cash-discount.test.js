@@ -13,7 +13,7 @@ for (const mode of ['ITEM_WISE_GROSS', 'ITEM_WISE_GROSS_SCHEME']) {
     const context = vm.createContext({
       cloneInvoiceDraftValue: value => structuredClone(value),
       getInvoiceCashDiscountMode: () => mode,
-      getSalesItemTotalQty: row => Number(row.qty),
+      getSalesItemBillableQty: row => Number(row.qty),
       invoiceRound: value => Math.round((value + Number.EPSILON) * 100) / 100,
       calculateInvoiceRowTax: (row, discount) => {
         const net = Number(row.grossAmt) - Number(row.schemeAmt) - discount;
@@ -37,7 +37,7 @@ test('a manual amount overrides bill-wide percentages and remains on later recal
   const context = vm.createContext({
     cloneInvoiceDraftValue: value => structuredClone(value),
     getInvoiceCashDiscountMode: () => 'BILL_GROSS_AMOUNT',
-    getSalesItemTotalQty: row => Number(row.qty),
+    getSalesItemBillableQty: row => Number(row.qty),
     invoiceRound: value => Math.round((value + Number.EPSILON) * 100) / 100,
     calculateInvoiceRowTax: (row, discount) => {
       const net = Number(row.grossAmt) - Number(row.schemeAmt) - discount;
