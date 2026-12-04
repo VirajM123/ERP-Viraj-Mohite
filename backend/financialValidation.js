@@ -42,7 +42,8 @@ export const calculateSalesFinancials = (body, rows, { vatMode = "GROSS_AMOUNT",
     const basicQuantity = basis ? number(quantities.basic, `Item ${index + 1} basic quantity`)
       : isBoxLikeSalesUnit(row.units ?? row.unit) ? qty * (boxPack || 1) : qty;
     const billedQty = quantities?.billed ?? basicQuantity;
-    const chargedQty = basicQuantity + free;
+    const freeBasicQuantity = basis ? number(quantities.freeBasic, `Item ${index + 1} free quantity`) : free;
+    const chargedQty = basicQuantity + freeBasicQuantity;
     if (chargedQty <= 0 && !(allowZeroQuantityItems && chargedQty === 0)) throw new Error(`Item ${index + 1} quantity must be positive`);
     const rate = number(row.rate ?? row.salesRate ?? row.SRate, `Item ${index + 1} rate`);
     const gross = roundMoney(billedQty * rate);
@@ -69,6 +70,7 @@ export const calculateSalesFinancials = (body, rows, { vatMode = "GROSS_AMOUNT",
     return { ...line, ...(basis ? { salesUnitBasis: {
       basicUnit: basis.basicUnit, rateBasis: basis.rateBasis, factor, basicQuantity,
       basicRate: basis.rateBasis === "SELECTED" ? rate / factor : rate,
+      freeBasicQuantity,
     } } : {}), grossAmt: gross, tprAmt: tpr, schemeAmt: scheme, starAmt: star, cdAmt: cash, taxable, cgst, sgst, igst, commercialNet, amount: roundMoney(commercialNet + gst) };
   });
   const display = number(body.DisplayAmount || 0, "Display amount"), coupon = number(body.CouponAmount || 0, "Coupon amount");
@@ -93,7 +95,8 @@ export const calculatePurchaseFinancials = (body, rows, { purchaseUnitConversion
       throw Object.assign(new Error("Invalid purchase rate basis."), { statusCode: 400 });
     }
     const qty = number(enteredQuantity * factor, `Item ${index + 1} basic quantity`);
-    const free = number(row.free ?? row.Free ?? 0, `Item ${index + 1} free quantity`);
+    const freeEntered = number(basis?.enteredFreeQuantity ?? row.free ?? row.Free ?? 0, `Item ${index + 1} free quantity`);
+    const free = basis ? number(freeEntered * factor, `Item ${index + 1} basic free quantity`) : freeEntered;
     if (qty + free <= 0) throw new Error(`Item ${index + 1} quantity must be positive`);
     const mrp = number(row.mrp ?? row.MRP, `Item ${index + 1} MRP`);
     const rate = number(basis?.enteredRate ?? row.purRate ?? row.purchaseRate ?? row.PRate ?? row.pRate, `Item ${index + 1} Purchase Rate`);
@@ -129,7 +132,18 @@ export const calculatePurchaseFinancials = (body, rows, { purchaseUnitConversion
       ...(basis ? {
         quantity: qty,
         purRate: basis.rateBasis === "SELECTED" ? rate / factor : rate,
-        purchaseUnitBasis: { basicUnit: basis.basicUnit, enteredQuantity, enteredRate: rate, rateBasis: basis.rateBasis, factor },
+        free,
+        purchaseUnitBasis: {
+          basicUnit: basis.basicUnit,
+          enteredQuantity,
+          enteredFreeQuantity: freeEntered,
+          enteredRate: rate,
+          rateBasis: basis.rateBasis,
+          factor,
+          basicQuantity: qty,
+          freeBasicQuantity: free,
+          basicRate: basis.rateBasis === "SELECTED" ? rate / factor : rate,
+        },
       } : {}),
       grossAmount: gross, taxable, cgst, sgst, igst, amount,
     };

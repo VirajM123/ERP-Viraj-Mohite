@@ -38,8 +38,8 @@ test("Purchase browser Save commits stock, purchase and supplier journal", { tim
     await db.collection("Mas_Godown").insertOne({ ...scope, godownCode: "G1", gdCode: "G1", code: "G1", godownName: "Main Godown", name: "Main Godown", isActive: true });
     await db.collection("Mas_Company").insertOne({ ...scope, companyCode: "C1", code: "C1", companyName: "Purchase Company", name: "Purchase Company", isActive: true });
     await db.collection("Mas_OtherAccount").insertOne({ ...scope, accountCode: "SUP-1", accountName: "Synthetic Supplier", accountGroup: "SUNDRY CREDITORS", isActive: true });
-    await db.collection("Mas_Product").insertOne({ ...scope, productCode: "P-1", ProdCode: "P-1", productName: "Synthetic Product", ProdName: "Synthetic Product", companyId: "C1", companyCode: "C1", companyName: "Purchase Company", basicUnit: "PCS", boxPack: 12, inboxPack: 12, gst: 18, hsn: "1234", srateSelection: "MRP", salesRate: 120, purchaseRate: 90, mrp: 120, Rate_Per_Unit: 90, isActive: true, active: true });
-    await db.collection("Mas_Stock").insertOne({ ...scope, GDCode: "G1", ProdCode: "P-1", Batch: "BATCH-1", MRP: 120, PRate: 90, SRate: 120, Qty: 100, BoxPack: 12, InBoxPack: 12, IsLocked: "N" });
+    await db.collection("Mas_Product").insertOne({ ...scope, productCode: "P-1", ProdCode: "P-1", productName: "Synthetic Product", ProdName: "Synthetic Product", companyId: "C1", companyCode: "C1", companyName: "Purchase Company", basicUnit: "PCS", defaultUnit: "BAG", boxPack: 30, inboxPack: 1, gst: 18, hsn: "1234", srateSelection: "MRP", salesRate: 30, purchaseRate: 28.0334444, mrp: 900, Rate_Per_Unit: 28.0334444, isActive: true, active: true });
+    await db.collection("Mas_Stock").insertOne({ ...scope, GDCode: "G1", ProdCode: "P-1", Batch: "BATCH-1", MRP: 900, PRate: 28.0334444, SRate: 30, Qty: 100, BoxPack: 30, InBoxPack: 1, IsLocked: "N" });
     await db.collection("Sys_DocumentCounter").insertOne({ ...scope, documentType: "PURCHASE", series: "PUR", value: 0 });
     await mongoose.disconnect();
 
@@ -55,9 +55,15 @@ test("Purchase browser Save commits stock, purchase and supplier journal", { tim
     socket = new WebSocket(target.webSocketDebuggerUrl);
     await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
     let id = 0;
+    const observedRequests = [];
     const pending = new Map();
     socket.onmessage = ({ data }) => {
       const message = JSON.parse(data);
+      if (message.method === "Network.requestWillBeSent" &&
+        message.params.request.url.includes("/api/purchase") &&
+        message.params.request.method === "POST") {
+        observedRequests.push(message.params.request.postData || "");
+      }
       if (message.id && pending.has(message.id)) {
         const promise = pending.get(message.id);
         pending.delete(message.id);
@@ -106,20 +112,73 @@ test("Purchase browser Save commits stock, purchase and supplier journal", { tim
     await waitFor(() => evalJS('!!document.querySelector("[data-purchase-dropdown-row=\'0\']")'), "Purchase product dropdown");
     await evalJS(`document.querySelector("[data-purchase-dropdown-row='0']").dispatchEvent(new MouseEvent('mousedown',{bubbles:true}))`);
     await waitFor(() => evalJS('!!document.querySelector(\'[data-purchase-field="quantity"][data-purchase-index="0"]\')'), "Purchase product selected");
-    for (const [field, value] of [["quantity", "5"], ["free", "1"], ["purRate", "90"]]) {
+    const beforeSave = await evalJS(`(() => ({
+      unit: document.querySelector('[data-purchase-field="unitId"][data-purchase-index="0"]')?.value,
+      rate: document.querySelector('[data-purchase-field="purRate"][data-purchase-index="0"]')?.value,
+      gross: document.querySelector('[data-purchase-field="grossAmount"][data-purchase-index="0"]')?.value
+    }))()`);
+    assert.equal(beforeSave.unit, "BAG");
+    assert.ok(Math.abs(Number(beforeSave.rate) - 841.003332) < 0.000001, `Displayed BAG purchase rate: ${beforeSave.rate}`);
+
+    const changeUnit = async unit => {
+      await evalJS(`(() => {
+        const e = document.querySelector('[data-purchase-field="unitId"][data-purchase-index="0"]');
+        if (!e) throw new Error("Purchase unit selector missing");
+        e.value = ${JSON.stringify(unit)};
+        e.dispatchEvent(new Event("change", { bubbles: true }));
+      })()`);
+    };
+    await changeUnit("PCS");
+    const pcsRate = await waitFor(async () => {
+      const current = await evalJS(`(() => ({
+        unit: document.querySelector('[data-purchase-field="unitId"][data-purchase-index="0"]')?.value,
+        rate: document.querySelector('[data-purchase-field="purRate"][data-purchase-index="0"]')?.value
+      }))()`);
+      return current.unit === "PCS" && Math.abs(Number(current.rate) - 28.0334444) < 0.000001 ? current : null;
+    }, "PCS purchase rate");
+    assert.ok(Math.abs(Number(pcsRate.rate) - 28.0334444) < 0.000001);
+    await changeUnit("BAG");
+    await waitFor(async () => {
+      const current = await evalJS(`(() => ({
+        unit: document.querySelector('[data-purchase-field="unitId"][data-purchase-index="0"]')?.value,
+        rate: document.querySelector('[data-purchase-field="purRate"][data-purchase-index="0"]')?.value
+      }))()`);
+      return current.unit === "BAG" && Math.abs(Number(current.rate) - 841.003332) < 0.000001;
+    }, "restored BAG purchase rate");
+
+    for (const [field, value] of [["quantity", "1"], ["free", "0"]]) {
       await evalJS(`(() => { const e=document.querySelector('[data-purchase-field="${field}"][data-purchase-index="0"]'); if(!e) throw new Error("Missing ${field}"); e.focus(); e.select(); })()`);
       await call("Input.insertText", { text: value });
       await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
       await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 });
     }
+    const afterEntry = await evalJS(`(() => ({
+      unit: document.querySelector('[data-purchase-field="unitId"][data-purchase-index="0"]')?.value,
+      rate: document.querySelector('[data-purchase-field="purRate"][data-purchase-index="0"]')?.value,
+      gross: document.querySelector('[data-purchase-field="grossAmount"][data-purchase-index="0"]')?.value
+    }))()`);
+    assert.equal(afterEntry.unit, "BAG");
+    assert.ok(Math.abs(Number(afterEntry.rate) - 841.003332) < 0.000001);
+    assert.equal(Number(afterEntry.gross), 841);
     await evalJS(`(() => { const el=[...document.querySelectorAll("button")].find(e=>/Save Purchase/.test(e.textContent?.trim())); if(!el) throw new Error("Purchase Save button missing"); el.click(); })()`);
     await sleep(5000);
     await mongoose.connect(mongoUri);
     assert.equal(await mongoose.connection.db.collection("T_Pur_Header").countDocuments({ ...scope }), 1);
     const purchase = await mongoose.connection.db.collection("T_Pur_Header").findOne({ ...scope });
-    const stock = await mongoose.connection.db.collection("Mas_Stock").findOne({ ...scope, ProdCode: "P-1", GDCode: "G1", Batch: "BATCH-1", MRP: 120 });
+    const stock = await mongoose.connection.db.collection("Mas_Stock").findOne({ ...scope, ProdCode: "P-1", GDCode: "G1", Batch: "BATCH-1", MRP: 900 });
     assert.equal(purchase.purchaseUnitVersion, 1);
-    assert.equal(Number(stock.Qty), 105);
+    assert.equal(purchase.items[0].purchaseUnitBasis.rateBasis, "SELECTED");
+    assert.equal(purchase.items[0].purchaseUnitBasis.factor, 30);
+    assert.equal(purchase.items[0].purchaseUnitBasis.enteredQuantity, 1);
+    assert.ok(Math.abs(purchase.items[0].purchaseUnitBasis.enteredRate - 841.003332) < 0.000001);
+    assert.equal(Number(purchase.items[0].quantity), 30);
+    assert.ok(Math.abs(Number(purchase.items[0].purRate) - 28.0334444) < 0.000001);
+    assert.equal(Number(purchase.grossAmount), 841);
+    assert.equal(Number(stock.Qty), 130);
+    const purchasePayload = JSON.parse(observedRequests[0]);
+    assert.equal(purchasePayload.items[0].unitId, "BAG");
+    assert.equal(purchasePayload.items[0].purchaseUnitBasis.rateBasis, "SELECTED");
+    assert.equal(purchasePayload.items[0].purchaseUnitBasis.enteredRate, 841.003332);
     await mongoose.disconnect();
   } finally {
     socket?.close();

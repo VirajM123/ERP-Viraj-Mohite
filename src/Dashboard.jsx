@@ -1,7 +1,7 @@
 // Dashboard.jsx
 import React, { lazy, Suspense, useState, useRef, useEffect, useCallback } from 'react';
 import { isBoxLikeSalesUnit, salesBillingHeaderError, salesLineQuantities } from "../shared/salesBillingRules.js";
-import { purchaseUnitFactor } from "../shared/purchaseUnits.js";
+import { convertTransactionRate, purchaseUnitFactor } from "../shared/purchaseUnits.js";
 import { calculatePurchaseFinancials } from "../backend/financialValidation.js";
 import { salesLoadStatus } from "../shared/salesLoadStatus.js";
 import { createPortal } from "react-dom";
@@ -414,20 +414,21 @@ const getReportCatalogCategory = (report) => {
 const purchaseUsesUnitBasis = (unit, basicUnit) => {
   const selected = String(unit || "").trim().toUpperCase();
   const basic = String(basicUnit || "").trim().toUpperCase();
-  return Boolean(basic && (selected === basic || ["BOX", "INBOX", "INNER"].includes(selected)));
+  return Boolean(basic && (selected === basic || ["BOX", "BAG", "CASE", "INBOX", "INNER"].includes(selected)));
 };
 
 const purchaseFormUnitBasis = (item, basicUnit) => ({
   basicUnit,
   enteredQuantity: Number(item.quantity || item.qty || 0),
+  enteredFreeQuantity: Number(item.free || item.Free || 0),
   enteredRate: Number(item.purRate || item.purchaseRate || item.rate || 0),
-  rateBasis: item.purchaseUnitBasis?.rateBasis || "BASIC",
+  rateBasis: item.purchaseUnitBasis?.rateBasis ||
+    (String((item.unitId ?? item.unit) || "").trim().toUpperCase() === String(basicUnit || "").trim().toUpperCase() ? "BASIC" : "SELECTED"),
 });
 
 const purchaseBillingQuantity = (item) => {
   const quantity = Number(item.quantity ?? item.qty ?? 0) || 0;
-  if (!purchaseUsesUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit) ||
-    item.purchaseUnitBasis?.rateBasis === "SELECTED") return quantity;
+  if (!purchaseUsesUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit)) return quantity;
   try {
     return quantity * purchaseUnitFactor(item.unitId ?? item.unit, item.purchaseBasicUnit, item);
   } catch {
@@ -14238,6 +14239,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     description: '',
     gst: '0',
     basicUnit: 'PCS',
+    defaultUnit: '',
     boxPack: '1',
     inboxPack: '1',
     retailerMargin: '0',
@@ -21671,7 +21673,13 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     if (item.salesUnitBasis) return item.salesUnitBasis;
     if (activeSubMenu === "Quotation" || !item.salesProductBasicUnit) return undefined;
     if (editingInvoiceId && !editingConvertedSale) return undefined;
-    return { basicUnit: item.salesProductBasicUnit, rateBasis: "BASIC" };
+    const basicUnit = String(item.salesProductBasicUnit).trim();
+    const unit = String(item.units || item.unit || basicUnit).trim();
+    return {
+      basicUnit,
+      rateBasis: unit.toUpperCase() === basicUnit.toUpperCase() ? "BASIC" : "SELECTED",
+      basicRate: Number(item.rate || 0),
+    };
   };
 
   const getSalesFormQuantities = (item) => {
@@ -22764,6 +22772,61 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     ) {
       return;
     }
+    let salesUnitRateUpdate = {};
+    const sourceItem = invoiceItems[index];
+    if (sourceItem?.salesProductBasicUnit && (field === "units" || field === "rate")) {
+      const basis = getSalesFormBasis(sourceItem);
+      if (basis) {
+        const basicUnit = basis.basicUnit || sourceItem.salesProductBasicUnit;
+        try {
+          if (field === "units") {
+            const converted = Number.isFinite(Number(basis.basicRate))
+              ? convertTransactionRate(
+                basis.basicRate,
+                basicUnit,
+                value,
+                basicUnit,
+                sourceItem,
+                "BASIC"
+              )
+              : convertTransactionRate(
+                sourceItem.rate,
+                sourceItem.units || sourceItem.unit || basicUnit,
+                value,
+                basicUnit,
+                sourceItem,
+                basis.rateBasis || "BASIC"
+              );
+            salesUnitRateUpdate = {
+              rate: converted.rate,
+              salesUnitBasis: {
+                basicUnit,
+                rateBasis: converted.rateBasis,
+                basicRate: converted.basicRate,
+              },
+            };
+          } else {
+            const factor = purchaseUnitFactor(
+              sourceItem.units || sourceItem.unit || basicUnit,
+              basicUnit,
+              sourceItem
+            );
+            salesUnitRateUpdate = {
+              salesUnitBasis: {
+                ...basis,
+                basicUnit,
+                basicRate: basis.rateBasis === "SELECTED"
+                  ? Number(value || 0) / factor
+                  : Number(value || 0),
+              },
+            };
+          }
+        } catch (error) {
+          alert(error.message);
+          return;
+        }
+      }
+    }
     setInvoiceItems((previousItems) => {
       const updatedItems =
         previousItems.map(
@@ -22779,6 +22842,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
             const updatedItem = {
               ...existingItem,
               [field]: value,
+              ...salesUnitRateUpdate,
             };
 
             const customerAccount =
@@ -24766,6 +24830,54 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     const itemName =
       getProductName(product);
 
+    const basicUnit = String(
+      product.basicUnit || product.BasicUnit || product.unit || ""
+    ).trim();
+    const defaultUnit = String(
+      activeSubMenu === "Quotation"
+        ? basicUnit || "PCS"
+        : product.defaultUnit || product.DefaultUnit || basicUnit || "PCS"
+    ).trim();
+    const boxPack = Number(
+      product.boxPack ?? product.BoxPack ?? selectedBatch?.boxPack ?? selectedBatch?.BoxPack ?? 1
+    ) || 1;
+    const inboxPack = Number(
+      product.inboxPack ?? product.InBoxPack ?? selectedBatch?.inboxPack ?? selectedBatch?.InBoxPack ?? 1
+    ) || 1;
+    const weight = Number(product.weight ?? product.Weight ?? selectedBatch?.weight ?? selectedBatch?.Weight ?? 0);
+    const basicSalesRate = Number(
+      selectedBatch?.salesRate ??
+      selectedBatch?.sRate ??
+      selectedBatch?.SRate ??
+      product.salesRate ??
+      product.sRate ??
+      product.SRate ??
+      0
+    );
+    let selectedSalesRate = basicSalesRate;
+    let salesUnitBasis;
+    if (basicUnit && activeSubMenu !== "Quotation") {
+      try {
+        const convertedRate = convertTransactionRate(
+          basicSalesRate,
+          basicUnit,
+          defaultUnit,
+          basicUnit,
+          { boxPack, inboxPack, weight },
+          "BASIC"
+        );
+        selectedSalesRate = convertedRate.rate;
+        salesUnitBasis = {
+          basicUnit,
+          rateBasis: convertedRate.rateBasis,
+          basicRate: convertedRate.basicRate,
+        };
+      } catch (error) {
+        alert(error.message);
+        return;
+      }
+    }
+
     /*
     * Deep-copy rows so row objects are not
     * shared between Billing and Quotation.
@@ -24845,13 +24957,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         "",
 
       rate:
-        selectedBatch?.salesRate ??
-        selectedBatch?.sRate ??
-        selectedBatch?.SRate ??
-        product.salesRate ??
-        product.sRate ??
-        product.SRate ??
-        "",
+        selectedSalesRate,
 
       purchaseRate: Number(
         selectedBatch?.purchaseRate ??
@@ -24888,15 +24994,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       ),
 
       rateGst: invoiceRound(
-        Number(
-          selectedBatch?.salesRate ??
-          selectedBatch?.sRate ??
-          selectedBatch?.SRate ??
-          product.salesRate ??
-          product.sRate ??
-          product.SRate ??
-          0
-        ) *
+        selectedSalesRate *
         (
           1 +
           Number(
@@ -24914,27 +25012,14 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       ).toFixed(2),
 
       units:
-        product.basicUnit ||
-        product.BasicUnit ||
-        "PCS",
-      salesProductBasicUnit: product.basicUnit || product.BasicUnit || "",
-      salesUnitBasis: undefined,
+        defaultUnit,
+      salesProductBasicUnit: basicUnit,
+      salesUnitBasis,
 
-      boxPack: Number(
-        product.boxPack ||
-        product.BoxPack ||
-        selectedBatch?.boxPack ||
-        selectedBatch?.BoxPack ||
-        1
-      ),
+      boxPack,
 
-      inboxPack: Number(
-        product.inboxPack ||
-        product.InBoxPack ||
-        selectedBatch?.inboxPack ||
-        selectedBatch?.InBoxPack ||
-        1
-      ),
+      inboxPack,
+      weight,
 
       selectedBatch: {
         ...cloneInvoiceDraftValue(
@@ -28399,10 +28484,71 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
     value
   ) => {
     const newItems = [...purchaseItems];
+    const currentItem = newItems[index] || {};
+    let unitRateUpdate = {};
+    if (field === "unitId" && currentItem.purchaseBasicUnit) {
+      try {
+        const currentBasis = currentItem.purchaseUnitBasis;
+        const converted = Number.isFinite(Number(currentBasis?.basicRate))
+          ? convertTransactionRate(
+            currentBasis.basicRate,
+            currentItem.purchaseBasicUnit,
+            value,
+            currentItem.purchaseBasicUnit,
+            currentItem,
+            "BASIC"
+          )
+          : convertTransactionRate(
+            currentItem.purRate || currentItem.purchaseRate || currentItem.rate || 0,
+            currentItem.unitId || currentItem.unit || currentItem.purchaseBasicUnit,
+            value,
+            currentItem.purchaseBasicUnit,
+            currentItem,
+            currentBasis?.rateBasis || "BASIC"
+          );
+        unitRateUpdate = {
+          purRate: String(converted.rate),
+          purchaseUnitBasis: {
+            basicUnit: currentItem.purchaseBasicUnit,
+            rateBasis: converted.rateBasis,
+            basicRate: converted.basicRate,
+          },
+        };
+      } catch (error) {
+        alert(error.message);
+        return;
+      }
+    } else if (field === "purRate" && currentItem.purchaseBasicUnit) {
+      const currentBasis = currentItem.purchaseUnitBasis;
+      try {
+        const factor = purchaseUnitFactor(
+          currentItem.unitId || currentItem.unit || currentItem.purchaseBasicUnit,
+          currentItem.purchaseBasicUnit,
+          currentItem
+        );
+        unitRateUpdate = {
+          purchaseUnitBasis: {
+            ...(currentBasis || {}),
+            basicUnit: currentItem.purchaseBasicUnit,
+            rateBasis: currentBasis?.rateBasis ||
+              (String(currentItem.unitId || currentItem.unit || "").trim().toUpperCase() === String(currentItem.purchaseBasicUnit).trim().toUpperCase()
+                ? "BASIC"
+                : "SELECTED"),
+            basicRate: currentBasis?.rateBasis === "SELECTED"
+              ? Number(value || 0) / factor
+              : Number(value || 0),
+          },
+        };
+      } catch (error) {
+        alert(error.message);
+        return;
+      }
+    }
 
     newItems[index] = {
-      ...newItems[index],
+      ...currentItem,
       [field]: value,
+      ...unitRateUpdate,
     };
 
     /*
@@ -28471,8 +28617,11 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         taxOn === "MRP"
           ? mrp
           : effectivePurchaseRate;
+      const grossQuantity = item.purchaseUnitBasis?.rateBasis === "SELECTED"
+        ? parseFloat(item.quantity) || 0
+        : qty;
       const calculatedGrossAmount =
-        qty * baseRate;
+        grossQuantity * baseRate;
 
       const canUseManualGross =
         runtimeGeneralSetup
@@ -28688,8 +28837,11 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
               ? mrp
               : effectivePurchaseRate;
 
+          const grossQuantity = item.purchaseUnitBasis?.rateBasis === "SELECTED"
+            ? Number(item.quantity ?? item.qty ?? 0) || 0
+            : qty;
           const calculatedGrossAmount =
-            qty * baseRate;
+            grossQuantity * baseRate;
 
           const enteredGrossAmount =
             Number(item.grossAmount);
@@ -29253,9 +29405,48 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
 
     const boxPack = getPackValue(product, ["boxPack", "BoxPack", "BOXPACK", "box_pack"], 1);
     const inboxPack = getPackValue(product, ["inboxPack", "InBoxPack", "INBOXPACK", "inBoxPack", "inbox_pack"], 1);
+    const weight = Number(product.weight ?? product.Weight ?? 0);
 
     const mrpValue = product.mrp || product.MRP || "";
     const marginRates = calcRatesFromMargins(mrpValue, product);
+    const purchaseBasicUnit = String(
+      product.basicUnit || product.BasicUnit || product.unit || product.Unit || ""
+    ).trim();
+    const purchaseDefaultUnit = String(
+      product.defaultUnit || product.DefaultUnit || purchaseBasicUnit || "PCS"
+    ).trim();
+    const basicPurchaseRate = Number(
+      product.purchaseRate ??
+      product.PRate ??
+      product.pRate ??
+      product.PurchaseRate ??
+      marginRates.purchaseRate ??
+      product.Rate_Per_Unit ??
+      0
+    );
+    let selectedPurchaseRate = basicPurchaseRate;
+    let purchaseUnitBasis;
+    if (purchaseBasicUnit) {
+      try {
+        const convertedRate = convertTransactionRate(
+          basicPurchaseRate,
+          purchaseBasicUnit,
+          purchaseDefaultUnit,
+          purchaseBasicUnit,
+          { boxPack, inboxPack, weight },
+          "BASIC"
+        );
+        selectedPurchaseRate = convertedRate.rate;
+        purchaseUnitBasis = {
+          basicUnit: purchaseBasicUnit,
+          rateBasis: convertedRate.rateBasis,
+          basicRate: convertedRate.basicRate,
+        };
+      } catch (error) {
+        alert(error.message);
+        return;
+      }
+    }
 
     const updatedItems = [...purchaseItems];
 
@@ -29281,13 +29472,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         "",
 
       purRate:
-        product.purchaseRate ??
-        product.PRate ??
-        product.pRate ??
-        product.PurchaseRate ??
-        marginRates.purchaseRate ??
-        product.Rate_Per_Unit ??
-        "",
+        selectedPurchaseRate > 0 ? String(selectedPurchaseRate) : "",
 
       tax:
         product.gst ??
@@ -29296,12 +29481,9 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         "",
 
       unitId:
-        product.basicUnit ||
-        product.unit ||
-        product.Unit ||
-        "PCS",
-      purchaseBasicUnit: product.basicUnit || "",
-      purchaseUnitBasis: undefined,
+        purchaseDefaultUnit,
+      purchaseBasicUnit,
+      purchaseUnitBasis,
 
       salesRate:
         product.salesRate ??
@@ -29312,6 +29494,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
 
       boxPack,
       inboxPack,
+      weight,
 
       selectedBatch:
         selectedBatchNo
@@ -29578,6 +29761,31 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         currentItem.salesRate ??
         0
       ) || 0;
+    const boxPack = Number(batch.BoxPack ?? batch.boxPack ?? currentItem.boxPack ?? 1) || 1;
+    const inboxPack = Number(batch.InBoxPack ?? batch.inBoxPack ?? batch.inboxPack ?? currentItem.inboxPack ?? 1) || 1;
+    let displayedPurchaseRate = purchaseRate;
+    let purchaseUnitBasis = currentItem.purchaseUnitBasis;
+    if (currentItem.purchaseBasicUnit) {
+      try {
+        const convertedRate = convertTransactionRate(
+          purchaseRate,
+          currentItem.purchaseBasicUnit,
+          currentItem.unitId || currentItem.unit || currentItem.purchaseBasicUnit,
+          currentItem.purchaseBasicUnit,
+          { ...currentItem, boxPack, inboxPack },
+          "BASIC"
+        );
+        displayedPurchaseRate = convertedRate.rate;
+        purchaseUnitBasis = {
+          basicUnit: currentItem.purchaseBasicUnit,
+          rateBasis: convertedRate.rateBasis,
+          basicRate: convertedRate.basicRate,
+        };
+      } catch (error) {
+        alert(error.message);
+        return;
+      }
+    }
 
     const updatedItems =
       purchaseItems.map(
@@ -29615,10 +29823,12 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
               String(mrp),
 
             purRate:
-              String(purchaseRate),
+              String(displayedPurchaseRate),
 
             purchaseRate:
-              String(purchaseRate),
+              String(displayedPurchaseRate),
+
+            purchaseUnitBasis,
 
             salesRate:
               String(salesRate),
@@ -29633,21 +29843,10 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
               ),
 
             boxPack:
-              Number(
-                batch.BoxPack ??
-                batch.boxPack ??
-                item.boxPack ??
-                1
-              ) || 1,
+              boxPack,
 
             inboxPack:
-              Number(
-                batch.InBoxPack ??
-                batch.inBoxPack ??
-                batch.inboxPack ??
-                item.inboxPack ??
-                1
-              ) || 1,
+              inboxPack,
 
             isLocked:
               batch.IsLocked ??
@@ -29824,19 +30023,47 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
   ]);
   const selectPurchaseBatch = (batch) => {
     const updatedItems = [...purchaseItems];
+    const currentItem = updatedItems[currentBatchRow] || {};
+    const boxPack = Number(batch.BoxPack ?? batch.boxPack ?? currentItem.boxPack ?? 1) || 1;
+    const inboxPack = Number(batch.InBoxPack ?? batch.inBoxPack ?? currentItem.inboxPack ?? 1) || 1;
+    const basicPurchaseRate = Number(batch.PRate ?? batch.pRate ?? 0);
+    let displayedPurchaseRate = basicPurchaseRate;
+    let purchaseUnitBasis = currentItem.purchaseUnitBasis;
+    if (currentItem.purchaseBasicUnit) {
+      try {
+        const convertedRate = convertTransactionRate(
+          basicPurchaseRate,
+          currentItem.purchaseBasicUnit,
+          currentItem.unitId || currentItem.unit || currentItem.purchaseBasicUnit,
+          currentItem.purchaseBasicUnit,
+          { ...currentItem, boxPack, inboxPack },
+          "BASIC"
+        );
+        displayedPurchaseRate = convertedRate.rate;
+        purchaseUnitBasis = {
+          basicUnit: currentItem.purchaseBasicUnit,
+          rateBasis: convertedRate.rateBasis,
+          basicRate: convertedRate.basicRate,
+        };
+      } catch (error) {
+        alert(error.message);
+        return;
+      }
+    }
 
     updatedItems[currentBatchRow] = {
-      ...updatedItems[currentBatchRow],
+      ...currentItem,
       selectedBatch: batch,
       batchNo: batch.Batch || ".",
       expDate: batch.ExpDt || "",
       mfgDate: batch.MfgDt || "",
       mrp: batch.MRP || 0,
-      purRate: batch.PRate || 0,
+      purRate: String(displayedPurchaseRate),
+      purchaseUnitBasis,
       salesRate: batch.SRate || 0,
       stockQty: batch.Qty || 0,
-      boxPack: batch.BoxPack || 1,
-      inBoxPack: batch.InBoxPack || 1,
+      boxPack,
+      inboxPack,
       isLocked: batch.IsLocked || "N",
     };
 
@@ -44663,6 +44890,7 @@ if (item === "Import Data") {
         description: '',
         gst: '0',
         basicUnit: 'PCS',
+        defaultUnit: '',
         boxPack: '1',
         inboxPack: '1',
         retailerMargin: '0',
@@ -47215,6 +47443,7 @@ else if (item === 'Import Data From Desktop') {
       description: product.description || "",
       gst: product.gst || "0",
       basicUnit: product.basicUnit || "PCS",
+      defaultUnit: product.defaultUnit || product.DefaultUnit || "",
       boxPack: product.boxPack || "0",
       inboxPack: product.inboxPack || "0",
       retailerMargin: product.retailerMargin || "0",
@@ -48213,6 +48442,7 @@ else if (item === 'Import Data From Desktop') {
         description: '',
         gst: '0',
         basicUnit: 'PCS',
+        defaultUnit: '',
         boxPack: '1',
         inboxPack: '1',
         retailerMargin: '0',
@@ -61220,6 +61450,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
           ...(purchaseItem.purchaseUnitBasis ? {
             purchaseBasicUnit: purchaseItem.purchaseUnitBasis.basicUnit,
             quantity: purchaseItem.purchaseUnitBasis.enteredQuantity,
+            free: purchaseItem.purchaseUnitBasis.enteredFreeQuantity ?? purchaseItem.free,
             purRate: purchaseItem.purchaseUnitBasis.enteredRate,
           } : {}),
           id: purchaseItem.id || purchaseItem._id || `purchase-edit-${index}`,
@@ -73413,6 +73644,20 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                     </div>
 
                     <div className="compact-field">
+                      <label>Default Transaction Unit</label>
+                      <select name="defaultUnit" value={productForm.defaultUnit} onChange={handleProductInput}>
+                        <option value="">Use Basic Unit</option>
+                        <option value="PCS">PCS</option>
+                        <option value="BOX">BOX</option>
+                        <option value="BAG">BAG</option>
+                        <option value="CASE">CASE</option>
+                        <option value="INBOX">INBOX</option>
+                        <option value="KG">KG</option>
+                        <option value="LTR">LTR</option>
+                      </select>
+                    </div>
+
+                    <div className="compact-field">
                       <label>Inbox Pack</label>
                       <input
                         name="inboxPack"
@@ -73713,7 +73958,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                         setEditProductId(null);
                         setProductForm({
                           code: '', name: '', companyId: '', group: '', category: '',
-                          description: '', gst: '0', basicUnit: 'PCS', boxPack: '1',
+                          description: '', gst: '0', basicUnit: 'PCS', defaultUnit: '', boxPack: '1',
                           inboxPack: '1', retailerMargin: '0', distributorMargin: '0',
                           hsn: '', weight: '0', eanCode: '', Rate_Per_Unit: '1',
                           srateSelection: 'MRP', Reorder_Level: '0', Min_Stock_Holding: '0',
@@ -73876,7 +74121,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                       setEditProductId(null);
                                       setProductForm({
                                         code: '', name: '', companyId: '', group: '', category: '',
-                                        description: '', gst: '0', basicUnit: 'PCS', boxPack: '1',
+                                        description: '', gst: '0', basicUnit: 'PCS', defaultUnit: '', boxPack: '1',
                                         inboxPack: '1', retailerMargin: '0', distributorMargin: '0',
                                         hsn: '', weight: '0', eanCode: '', Rate_Per_Unit: '1',
                                         srateSelection: 'MRP', Reorder_Level: '0', Min_Stock_Holding: '0',

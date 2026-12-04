@@ -1265,6 +1265,7 @@ const productSchema = new mongoose.Schema(
     LocalProdName: String,
     gst: Number,
     basicUnit: String,
+    defaultUnit: String,
     boxPack: Number,
     inboxPack: Number,
     retailerMargin: Number,
@@ -2325,6 +2326,10 @@ const purchaseHeaderSchema = new mongoose.Schema(
     historicalSnapshot: { type: mongoose.Schema.Types.Mixed, default: null },
     paymentAllocated: { type: Number, default: 0 },
     isActive: { type: Boolean, default: true },
+    status: String,
+    cancelledAt: Date,
+    cancelledBy: String,
+    cancellationReason: String,
   },
   { timestamps: true, collection: "T_Pur_Header" }
 );
@@ -2445,7 +2450,11 @@ const enforceTrustedSalesRates = async ({ req, items, distributorId, firmId, gdC
       }
       const unit = item.units ?? item.unit;
       const factor = purchaseUnitFactor(unit, basicUnit, item);
-      const packing = { boxPack: stock?.BoxPack ?? product?.boxPack, inboxPack: stock?.InBoxPack ?? product?.inboxPack };
+      const packing = {
+        boxPack: product?.boxPack ?? product?.BoxPack ?? stock?.BoxPack,
+        inboxPack: product?.inboxPack ?? product?.InBoxPack ?? stock?.InBoxPack,
+        weight: product?.weight ?? product?.Weight,
+      };
       if (!historicalFactors.get(`${key}\u0000${normalize(unit).toUpperCase()}`)?.has(factor) &&
         factor !== purchaseUnitFactor(unit, basicUnit, packing)) {
         throw Object.assign(new Error(`Sales packing does not match the selected stock or product master for ${code}.`), { statusCode: 400 });
@@ -6060,7 +6069,7 @@ app.get("/api/products/lookup", ensureConnection, securityRouter.authorizeReques
       filter.$and = [{ $or: [{ companyId: code }, { companyName: code }] }];
     }
     const products = await Product.find(filter)
-      .select("productCode productName companyId companyName group category description gst basicUnit boxPack inboxPack retailerMargin distributorMargin hsn weight eanCode Rate_Per_Unit srateSelection Reorder_Level Min_Stock_Holding cess cessAmt ExpDays create active locked isDrug allowFraction")
+      .select("productCode productName companyId companyName group category description gst basicUnit defaultUnit boxPack inboxPack retailerMargin distributorMargin hsn weight eanCode Rate_Per_Unit srateSelection Reorder_Level Min_Stock_Holding cess cessAmt ExpDays create active locked isDrug allowFraction")
       .sort({ productName: 1, _id: 1 }).limit(limit).lean();
     return res.json({ success: true, products });
   } catch (error) {
@@ -11185,8 +11194,8 @@ const applyPurchaseStockMovement = async ({
     const mrp = purchaseStockMrp(item);
 
     const qty =
-      Number(item.quantity ?? item.qty ?? item.Qty ?? 0) +
-      Number(item.free ?? item.Free ?? 0);
+      Number(item.purchaseUnitBasis?.basicQuantity ?? item.quantity ?? item.qty ?? item.Qty ?? 0) +
+      Number(item.purchaseUnitBasis?.freeBasicQuantity ?? item.free ?? item.Free ?? 0);
 
     if (!prodCode) {
       throw new Error("Product code is missing in Purchase item.");
@@ -12580,6 +12589,7 @@ const applySalesStockMovement = async ({
     );
 
     const freeQty = Number(
+      item.salesUnitBasis?.freeBasicQuantity ??
       item.free ??
       item.Free ??
       item.freeQty ??
@@ -23716,7 +23726,7 @@ const cancelSalesBill = async ({ req, session, bill, reason, settlementLoad, set
     items: restoredItems.map((item) => ({
       ...item, batchNo: item.salesStockKey.batchNo, mrp: item.salesStockKey.mrp,
       quantity: item.salesUnitBasis?.basicQuantity ?? item.qty ?? item.quantity ?? item.Qty ?? 0,
-      free: item.free ?? item.Free ?? item.freeQty ?? 0,
+      free: item.salesUnitBasis?.freeBasicQuantity ?? item.free ?? item.Free ?? item.freeQty ?? 0,
     })),
     movementDate: businessDateIST(), sourceType: "SALES_CANCEL", sourceId: bill._id,
     documentNo: `${bill.BillSeries || ""}${bill.BillNo}`, direction: 1, userId: req.auth.userId, session,

@@ -104,7 +104,17 @@ const itemCode = (item) => String(item.productCode || item.ProductCode || item.c
 const itemName = (item) => String(item.productName || item.ProductName || item.name || "").trim();
 const itemBatch = (item) => String(item.batchNo || item.Batch || item.batch || item.selectedBatch?.Batch || ".").trim() || ".";
 const itemMrp = (item) => number(item.mrp ?? item.MRP ?? item.selectedBatch?.MRP);
-const itemQty = (item) => number(item.quantity ?? item.qty ?? item.Qty) + number(item.free ?? item.Free);
+const itemQty = (item) => {
+  const basicQuantity = number(item.purchaseUnitBasis?.basicQuantity);
+  const freeBasicQuantity = item.purchaseUnitBasis?.freeBasicQuantity;
+  const quantity = basicQuantity > 0
+    ? basicQuantity
+    : number(item.quantity ?? item.qty ?? item.Qty);
+  const free = freeBasicQuantity !== undefined && freeBasicQuantity !== null
+    ? number(freeBasicQuantity)
+    : number(item.free ?? item.Free);
+  return quantity + free;
+};
 
 const returnMovementTypes = new Set(["CREDIT_NOTE", "DEBIT_NOTE", "CREDIT_NOTE_CANCEL", "DEBIT_NOTE_CANCEL"]);
 export const isDamageReturnMovement = (sourceType) => String(sourceType || "").endsWith("_DAMAGE_RETURN");
@@ -198,7 +208,8 @@ export const recordStockMovements = async ({ distributorId, firmId, godown, item
     const salesMovement = sourceType === "SALES";
     const stockKey = salesMovement ? item.salesStockKey : null;
     const qty = salesMovement
-      ? number(item.salesUnitBasis?.basicQuantity ?? item.qty ?? item.quantity ?? item.Qty) + number(item.free ?? item.Free ?? item.freeQty)
+      ? number(item.salesUnitBasis?.basicQuantity ?? item.qty ?? item.quantity ?? item.Qty)
+        + number(item.salesUnitBasis?.freeBasicQuantity ?? item.free ?? item.Free ?? item.freeQty)
       : itemQty(item);
     const damaged = isReturn && String(item.TRN || item.trn || "").trim().toUpperCase() === "DGR";
     return {

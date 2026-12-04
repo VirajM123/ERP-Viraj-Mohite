@@ -17,5 +17,6 @@ export const salesLineQuantities = (item, basis) => {
   const free = Number(item.free ?? item.Free ?? item.freeQty ?? 0);
   const factor = purchaseUnitFactor(item.units ?? item.unit, basis.basicUnit, item);
   const basic = entered * factor;
-  return { factor, basic, stock: basic + free, billed: basis.rateBasis === "SELECTED" ? entered : basic };
+  const freeBasic = free * factor;
+  return { factor, basic, freeBasic, stock: basic + freeBasic, billed: basis.rateBasis === "SELECTED" ? entered : basic };
 };
