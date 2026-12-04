@@ -5312,13 +5312,13 @@ app.get(
           startRecord:
             totalRecords === 0
               ? 0
-              : skip + 1,
+              : (currentPage - 1) * limit + 1,
 
           endRecord:
             totalRecords === 0
               ? 0
               : Math.min(
-                skip + companies.length,
+                (currentPage - 1) * limit + companies.length,
                 totalRecords
               ),
         },
@@ -5698,13 +5698,13 @@ app.get(
           startRecord:
             totalRecords === 0
               ? 0
-              : skip + 1,
+              : (currentPage - 1) * limit + 1,
 
           endRecord:
             totalRecords === 0
               ? 0
               : Math.min(
-                skip + groups.length,
+                (currentPage - 1) * limit + groups.length,
                 totalRecords
               ),
         },
@@ -5927,13 +5927,13 @@ app.get(
           startRecord:
             totalRecords === 0
               ? 0
-              : skip + 1,
+              : (currentPage - 1) * limit + 1,
 
           endRecord:
             totalRecords === 0
               ? 0
               : Math.min(
-                skip + categories.length,
+                (currentPage - 1) * limit + categories.length,
                 totalRecords
               ),
         },
@@ -6365,13 +6365,13 @@ app.get(
           startRecord:
             totalRecords === 0
               ? 0
-              : skip + 1,
+              : (currentPage - 1) * limit + 1,
 
           endRecord:
             totalRecords === 0
               ? 0
               : Math.min(
-                skip + products.length,
+                (currentPage - 1) * limit + products.length,
                 totalRecords
               ),
         },

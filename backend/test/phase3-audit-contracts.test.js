@@ -106,3 +106,20 @@ test("company group and category master lists load count and page concurrently",
   }
 });
 
+test("master list pagination metadata uses the clamped page offset", async () => {
+  const server = await readFile(new URL("../server.js", import.meta.url), "utf8");
+  for (const [endpoint, rows] of [
+    ['"/api/companies/list"', "companies"],
+    ['"/api/groups/list"', "groups"],
+    ['"/api/categories/list"', "categories"],
+    ['"/api/products/list"', "products"],
+  ]) {
+    const start = server.indexOf(endpoint);
+    const end = server.indexOf("app.get(", start + 20);
+    const route = server.slice(start, end);
+    assert.match(route, /startRecord:[\s\S]*?\(currentPage - 1\) \* limit \+ 1/);
+    assert.match(route, new RegExp(`\\(currentPage - 1\\) \\* limit \\+ ${rows}\\.length`));
+    assert.doesNotMatch(route, /\bskip\s*\+/);
+  }
+});
+
