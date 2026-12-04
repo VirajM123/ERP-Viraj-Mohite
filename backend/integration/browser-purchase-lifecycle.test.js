@@ -19,7 +19,7 @@ async function waitFor(fn, label, timeoutMs = 30000) {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-test("Purchase browser Save commits stock, purchase and supplier journal", { timeout: 180000 }, async () => {
+test("Purchase browser save, quantity edits and cancellation commit stock and accounting", { timeout: 300000 }, async () => {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
   const backend = path.join(root, "backend");
   const replica = await MongoMemoryReplSet.create({ replSet: { count: 1, name: "erpPurchaseBrowserLifecycle", storageEngine: "wiredTiger" } });
@@ -37,16 +37,23 @@ test("Purchase browser Save commits stock, purchase and supplier journal", { tim
     await db.collection("Mas_Register").insertOne({ userName: fixture, password: await hashPassword("SyntheticBrowser1!"), ...scope, firmCode: "PUR-FIRM", firmName: "Purchase Synthetic Firm", role: "DISTRIBUTOR_ADMIN", isActive: true });
     await db.collection("Mas_Godown").insertOne({ ...scope, godownCode: "G1", gdCode: "G1", code: "G1", godownName: "Main Godown", name: "Main Godown", isActive: true });
     await db.collection("Mas_Company").insertOne({ ...scope, companyCode: "C1", code: "C1", companyName: "Purchase Company", name: "Purchase Company", isActive: true });
-    await db.collection("Mas_OtherAccount").insertOne({ ...scope, accountCode: "SUP-1", accountName: "Synthetic Supplier", accountGroup: "SUNDRY CREDITORS", isActive: true });
+    const { insertedId: supplierId } = await db.collection("Mas_OtherAccount").insertOne({ ...scope, accountCode: "SUP-1", accountName: "Synthetic Supplier", accountGroup: "SUNDRY CREDITORS", isActive: true });
     await db.collection("Mas_Product").insertOne({ ...scope, productCode: "P-1", ProdCode: "P-1", productName: "Synthetic Product", ProdName: "Synthetic Product", companyId: "C1", companyCode: "C1", companyName: "Purchase Company", basicUnit: "PCS", defaultUnit: "BAG", boxPack: 30, inboxPack: 1, gst: 18, hsn: "1234", srateSelection: "MRP", salesRate: 30, purchaseRate: 28.0334444, mrp: 900, Rate_Per_Unit: 28.0334444, isActive: true, active: true });
     await db.collection("Mas_Stock").insertOne({ ...scope, GDCode: "G1", ProdCode: "P-1", Batch: "BATCH-1", MRP: 900, PRate: 28.0334444, SRate: 30, Qty: 100, BoxPack: 30, InBoxPack: 1, IsLocked: "N" });
     await db.collection("Sys_DocumentCounter").insertOne({ ...scope, documentType: "PURCHASE", series: "PUR", value: 0 });
     await mongoose.disconnect();
-
-    apiProcess = spawn(process.execPath, ["server.js"], { cwd: backend, env: { ...process.env, MONGODB_URI: mongoUri, JWT_SECRET: "synthetic-local-only-secret-at-least-32-characters", CORS_ORIGINS: frontend, PORT: String(apiPort), BCRYPT_ONLY: "true" }, stdio: "inherit", windowsHide: true });
+    let apiLogs = "";
+    apiProcess = spawn(process.execPath, ["server.js"], { cwd: backend, env: { ...process.env, MONGODB_URI: mongoUri, JWT_SECRET: "synthetic-local-only-secret-at-least-32-characters", CORS_ORIGINS: frontend, PORT: String(apiPort), BCRYPT_ONLY: "true" }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    apiProcess.stdout.on("data", chunk => { apiLogs = (apiLogs + chunk).slice(-6000); });
+    apiProcess.stderr.on("data", chunk => { apiLogs = (apiLogs + chunk).slice(-6000); });
+    apiProcess.on("error", error => { apiLogs = `${apiLogs}\n${error.stack || error.message}`.slice(-6000); });
     viteProcess = spawn(process.execPath, ["node_modules/vite/bin/vite.js", "--host", "127.0.0.1", "--port", String(vitePort), "--strictPort"], { cwd: root, env: { ...process.env, VITE_API_ROOT: api }, stdio: "ignore", windowsHide: true });
     apiProcess.once("exit", code => console.log(`[purchase-browser] API child exited code=${code}`));
-    await waitFor(async () => { try { return (await fetch(`${api}/health/live`)).ok; } catch { return false; } }, "API");
+    try {
+      await waitFor(async () => { try { return (await fetch(`${api}/health/ready`)).ok; } catch { return false; } }, "API/MongoDB", 120000);
+    } catch (error) {
+      throw new Error(`${error.message}; apiExit=${apiProcess.exitCode}; apiLogs=${apiLogs}`);
+    }
     await waitFor(async () => { try { return (await fetch(frontend)).ok; } catch { return false; } }, "Vite");
 
     profile = await mkdtemp(path.join(tmpdir(), "erp-purchase-browser-"));
@@ -56,9 +63,26 @@ test("Purchase browser Save commits stock, purchase and supplier journal", { tim
     await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
     let id = 0;
     const observedRequests = [];
+    const browserErrors = [];
     const pending = new Map();
     socket.onmessage = ({ data }) => {
       const message = JSON.parse(data);
+      if (message.method === "Runtime.exceptionThrown") {
+        browserErrors.push(message.params.exceptionDetails.text);
+      }
+      if (message.method === "Runtime.consoleAPICalled" && message.params.type === "error") {
+        browserErrors.push(message.params.args.map(argument => argument.value || argument.description || "").join(" "));
+      }
+      if (message.method === "Network.loadingFailed") {
+        browserErrors.push(`${message.params.errorText}: ${message.params.requestId}`);
+      }
+      if (message.method === "Network.responseReceived" && message.params.response.status >= 400) {
+        browserErrors.push(`${message.params.response.status} ${message.params.response.url}`);
+      }
+      if (message.method === "Page.javascriptDialogOpening" &&
+          message.params.type === "confirm" && message.params.message.includes("delete this Purchase")) {
+        void call("Page.handleJavaScriptDialog", { accept: true });
+      }
       if (message.method === "Network.requestWillBeSent" &&
         message.params.request.url.includes("/api/purchase") &&
         message.params.request.method === "POST") {
@@ -70,7 +94,22 @@ test("Purchase browser Save commits stock, purchase and supplier journal", { tim
         message.error ? promise.reject(new Error(message.error.message)) : promise.resolve(message.result);
       }
     };
-    const call = (method, params = {}) => new Promise((resolve, reject) => { const callId = ++id; pending.set(callId, { resolve, reject }); socket.send(JSON.stringify({ id: callId, method, params })); });
+    socket.onclose = () => {
+      for (const { reject } of pending.values()) reject(new Error("Chrome DevTools connection closed."));
+      pending.clear();
+    };
+    const call = (method, params = {}) => new Promise((resolve, reject) => {
+      const callId = ++id;
+      const timer = setTimeout(() => {
+        pending.delete(callId);
+        reject(new Error(`Chrome DevTools call timed out: ${method}`));
+      }, 15000);
+      pending.set(callId, {
+        resolve: value => { clearTimeout(timer); resolve(value); },
+        reject: error => { clearTimeout(timer); reject(error); },
+      });
+      socket.send(JSON.stringify({ id: callId, method, params }));
+    });
     const evalJS = async expression => {
       const result = await call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
       if (result.exceptionDetails) throw new Error(result.exceptionDetails.text);
@@ -80,7 +119,12 @@ test("Purchase browser Save commits stock, purchase and supplier journal", { tim
     await call("Runtime.enable");
     await call("Network.enable");
     await call("Page.navigate", { url: frontend });
-    await waitFor(() => evalJS('!!document.querySelector(".landing-login")'), "landing login");
+    try {
+      await waitFor(() => evalJS('!!document.querySelector(".landing-login")'), "landing login");
+    } catch (error) {
+      const state = await evalJS(`JSON.stringify({url:location.href,title:document.title,body:document.body?.innerText?.slice(0,1000),html:document.body?.innerHTML?.slice(0,2000)})`).catch(() => "unavailable");
+      throw new Error(`${error.message}; page=${state}; browserErrors=${JSON.stringify(browserErrors)}`);
+    }
     await evalJS(`document.querySelector(".landing-login").click()`);
     await waitFor(() => evalJS('!!document.querySelector("input[name=userName]")'), "login form");
     await evalJS(`document.querySelector('input[name=userName]').focus()`);
@@ -88,11 +132,31 @@ test("Purchase browser Save commits stock, purchase and supplier journal", { tim
     await evalJS(`document.querySelector('input[name=password]').focus()`);
     await call("Input.insertText", { text: "SyntheticBrowser1!" });
     await evalJS(`document.querySelector('input[name=password]').blur()`);
-    await waitFor(() => evalJS('document.querySelectorAll("select[name=firmId] option").length > 1'), "firm options");
+    try {
+      await waitFor(() => evalJS('document.querySelectorAll("select[name=firmId] option").length > 1'), "firm options");
+    } catch (error) {
+      const state = await evalJS(`JSON.stringify({
+        body: document.body?.innerText?.slice(0, 1200),
+        userName: document.querySelector('input[name="userName"]')?.value,
+        firmOptions: [...document.querySelectorAll('select[name="firmId"] option')].map(option => ({ value: option.value, text: option.textContent.trim() })),
+        loading: document.querySelector('select[name="firmId"]')?.disabled
+      })`).catch(() => "unavailable");
+      const firms = await evalJS(`fetch(${JSON.stringify(`${api}/api/login/firms`)}, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userName: ${JSON.stringify(fixture)}, password: "SyntheticBrowser1!" })
+      }).then(async response => ({ status: response.status, body: await response.json() }))`).catch(error => error.message);
+      throw new Error(`${error.message}; page=${state}; directFirmsResponse=${JSON.stringify(firms)}; browserErrors=${JSON.stringify(browserErrors)}; apiLogs=${apiLogs}`);
+    }
     await evalJS(`(() => { const e=document.querySelector('select[name=firmId]'); e.value='PURCHASE-FIRM'; e.dispatchEvent(new Event('change',{bubbles:true})); document.querySelector('form').requestSubmit(); })()`);
     await waitFor(() => evalJS('!document.querySelector("input[name=userName]")'), "dashboard");
 
-    await waitFor(() => evalJS(`[...document.querySelectorAll("button,a,[role=button],div,span")].some(e=>e.textContent?.trim()==='Purchase' && e.offsetParent)`), "Purchase quick action");
+    try {
+      await waitFor(() => evalJS(`[...document.querySelectorAll("button,a,[role=button],div,span")].some(e=>e.textContent?.trim()==='Purchase' && e.offsetParent)`), "Purchase quick action", 90000);
+    } catch (error) {
+      const state = await evalJS(`JSON.stringify({url:location.href,title:document.title,body:document.body?.innerText?.slice(0,2000),buttons:[...document.querySelectorAll("button,a,[role=button]")].filter(e=>e.offsetParent).map(e=>e.textContent.trim()).slice(0,80)})`).catch(() => "unavailable");
+      throw new Error(`${error.message}; page=${state}; browserErrors=${JSON.stringify(browserErrors)}; apiLogs=${apiLogs}`);
+    }
     await evalJS(`[...document.querySelectorAll("button,a,[role=button],div,span")].find(e=>e.textContent?.trim()==='Purchase'&&e.offsetParent)?.click()`);
     await sleep(1000);
     await evalJS(`(() => { const el=[...document.querySelectorAll("button,a,[role=button],div,span")].find(e=>/New Purchase|Add Purchase/i.test(e.textContent?.trim())&&e.offsetParent); if(el)el.click(); })()`);
@@ -103,7 +167,7 @@ test("Purchase browser Save commits stock, purchase and supplier journal", { tim
     await call("Input.insertText", { text: "Synthetic Supplier" });
     await waitFor(() => evalJS(`[...document.querySelectorAll('[role="option"]')].some(e=>e.textContent.includes("Synthetic Supplier"))`), "Supplier option");
     await evalJS(`[...document.querySelectorAll('[role="option"]')].find(e=>e.textContent.includes("Synthetic Supplier"))?.click()`);
-    await waitFor(() => evalJS(`document.querySelector('input[type="hidden"][name="supplier"]')?.value === 'SUP-1'`), "supplier selected");
+    await waitFor(() => evalJS(`document.querySelector('input[type="hidden"][name="supplier"]')?.value === ${JSON.stringify(String(supplierId))}`), "supplier selected");
 
     await evalJS(`(() => { const e=document.querySelector('[data-purchase-product-index="0"]'); if(!e) throw new Error("Purchase product input missing"); e.focus(); e.select(); })()`);
     await call("Input.insertText", { text: "Synthetic Product" });
@@ -111,6 +175,10 @@ test("Purchase browser Save commits stock, purchase and supplier journal", { tim
     await call("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 });
     await waitFor(() => evalJS('!!document.querySelector("[data-purchase-dropdown-row=\'0\']")'), "Purchase product dropdown");
     await evalJS(`document.querySelector("[data-purchase-dropdown-row='0']").dispatchEvent(new MouseEvent('mousedown',{bubbles:true}))`);
+    const batchRow = `[...document.querySelectorAll('tr')].find(row => [...row.cells].some(cell => cell.textContent.trim() === 'BATCH-1'))`;
+    await waitFor(() => evalJS(`!!(${batchRow})`), "existing Purchase batch");
+    await evalJS(`(${batchRow}).dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))`);
+    await waitFor(() => evalJS(`Number(document.querySelector('[data-purchase-field="mrp"][data-purchase-index="0"]')?.value) === 900`), "Purchase batch MRP");
     await waitFor(() => evalJS('!!document.querySelector(\'[data-purchase-field="quantity"][data-purchase-index="0"]\')'), "Purchase product selected");
     const beforeSave = await evalJS(`(() => ({
       unit: document.querySelector('[data-purchase-field="unitId"][data-purchase-index="0"]')?.value,
@@ -165,8 +233,59 @@ test("Purchase browser Save commits stock, purchase and supplier journal", { tim
     await mongoose.connect(mongoUri);
     assert.equal(await mongoose.connection.db.collection("T_Pur_Header").countDocuments({ ...scope }), 1);
     const purchase = await mongoose.connection.db.collection("T_Pur_Header").findOne({ ...scope });
+    const verifyPurchaseReports = async ({ quantity, active }) => {
+      const gross = active ? Math.round(841.003332 * quantity / 30 * 100) / 100 : 0;
+      const tax = active ? Math.round(gross * 0.18 * 100) / 100 : 0;
+      const base = {
+        distributorId: scope.distributorId,
+        firmId: scope.firmId,
+        fromDate: purchase.invoiceDate,
+        toDate: purchase.invoiceDate,
+        companyCode: "C1",
+      };
+      const companyParams = new URLSearchParams({
+        ...base, reportLevel: "details", selectedSupplierCodes: "SUP-1",
+        productWise: "no", withCreditNote: "no", includeTax: "yes", includeDiscount: "yes",
+        actualInvoice: "no", discountDetails: "no",
+      });
+      const voucherParams = new URLSearchParams({
+        ...base, actualInvoice: "no", reportLevel: "all", reportWith: "category",
+        orderBy: "voucher", discountDetails: "no",
+      });
+      const productParams = new URLSearchParams({
+        ...base, actualInvoice: "no", reportLevel: "all", reportWith: "company",
+        orderBy: "productName", discountDetails: "no",
+      });
+      const fetchReport = async (path) => {
+        const result = await evalJS(`fetch(${JSON.stringify(`${api}${path}`)}, {
+          credentials: "include",
+          signal: AbortSignal.timeout(15000)
+        }).then(async response => ({ status: response.status, body: await response.json() })).catch(error => ({ fetchError: error.message }))`);
+        assert.equal(result.fetchError, undefined, `${path}: ${JSON.stringify(result)}`);
+        assert.equal(result.status, 200, `${path}: ${JSON.stringify(result.body)}`);
+        assert.equal(result.body.success, true, `${path}: ${JSON.stringify(result.body)}`);
+        return result.body.data || [];
+      };
+      const companyRows = await fetchReport(`/api/reports/company-wise-purchase?${companyParams}`);
+      const voucherRows = await fetchReport(`/api/reports/purchase-analysis?${voucherParams}`);
+      const productRows = await fetchReport(`/api/reports/purchase-analysis?${productParams}`);
+      for (const [reportId, rows, quantityKey, grossKey, taxKey, amountKey, seriesKey, numberKey] of [
+        ["SP006", companyRows, "Qty", "GrossAmount", "TaxAmount", "NetAmount", "BillSeries", "BillNo"],
+        ["SP007", voucherRows, "Qty", "Gross", "VatAmt", "Amount", "VouSeries", "VouNo"],
+        ["SP008", productRows, "Qty", "Gross", "VatAmt", "Amount", "VouSeries", "VouNo"],
+      ]) {
+        assert.equal(rows.length, active ? 1 : 0, `${reportId}: ${JSON.stringify(rows)}`);
+        if (!active) continue;
+        assert.equal(String(rows[0][seriesKey]), String(purchase.vouSer), `${reportId}: ${JSON.stringify(rows[0])}`);
+        assert.equal(Number(rows[0][numberKey]), Number(purchase.vouNo), `${reportId}: ${JSON.stringify(rows[0])}`);
+        assert.equal(rows.reduce((sum, row) => sum + Number(row[quantityKey] || 0), 0), quantity, `${reportId}: ${JSON.stringify(rows)}`);
+        assert.equal(rows.reduce((sum, row) => sum + Number(row[grossKey] || 0), 0), gross, `${reportId}: ${JSON.stringify(rows)}`);
+        assert.equal(rows.reduce((sum, row) => sum + Number(row[taxKey] || 0), 0), tax, `${reportId}: ${JSON.stringify(rows)}`);
+        const expectedAmount = gross + tax;
+        assert.equal(rows.reduce((sum, row) => sum + Number(row[amountKey] || 0), 0), expectedAmount, `${reportId}: ${JSON.stringify(rows)}`);
+      }
+    };
     const stock = await mongoose.connection.db.collection("Mas_Stock").findOne({ ...scope, ProdCode: "P-1", GDCode: "G1", Batch: "BATCH-1", MRP: 900 });
-    assert.equal(purchase.purchaseUnitVersion, 1);
     assert.equal(purchase.items[0].purchaseUnitBasis.rateBasis, "SELECTED");
     assert.equal(purchase.items[0].purchaseUnitBasis.factor, 30);
     assert.equal(purchase.items[0].purchaseUnitBasis.enteredQuantity, 1);
@@ -174,11 +293,47 @@ test("Purchase browser Save commits stock, purchase and supplier journal", { tim
     assert.equal(Number(purchase.items[0].quantity), 30);
     assert.ok(Math.abs(Number(purchase.items[0].purRate) - 28.0334444) < 0.000001);
     assert.equal(Number(purchase.grossAmount), 841);
+    await verifyPurchaseReports({ quantity: 30, active: true });
     assert.equal(Number(stock.Qty), 130);
     const purchasePayload = JSON.parse(observedRequests[0]);
+    assert.equal(purchasePayload.purchaseUnitVersion, 1);
     assert.equal(purchasePayload.items[0].unitId, "BAG");
     assert.equal(purchasePayload.items[0].purchaseUnitBasis.rateBasis, "SELECTED");
     assert.equal(purchasePayload.items[0].purchaseUnitBasis.enteredRate, 841.003332);
+    const posting = { ...scope, sourceType: "PURCHASE", sourceId: String(purchase._id) };
+    const movement = await mongoose.connection.db.collection("Inv_StockMovement").findOne(posting);
+    const journal = await mongoose.connection.db.collection("Acc_Journal").findOne(posting);
+    assert.equal(movement.quantityIn, 30);
+    assert.equal(journal.lines.find(({ accountCode }) => accountCode === "SUP-1").credit, purchase.netAmt);
+
+    const editButton = `document.querySelector('.is-purchase tbody button[title="Edit"]')`;
+    const quantityInput = `document.querySelector('[data-purchase-field="quantity"][data-purchase-index="0"]')`;
+    for (const [originalQuantity, enteredQuantity, closing] of [[1, 2, 160], [2, 1, 130]]) {
+      await evalJS(`document.querySelector('.purchase-header-close')?.click()`);
+      await waitFor(() => evalJS(`!!(${editButton})`), "saved Purchase edit action");
+      await evalJS(`(${editButton}).click()`);
+      await waitFor(() => evalJS(`Number((${quantityInput})?.value) === ${originalQuantity}`), "saved Purchase quantity on reopen");
+      await evalJS(`(${quantityInput}).focus(); (${quantityInput}).select()`);
+      await call("Input.insertText", { text: String(enteredQuantity) });
+      await evalJS(`[...document.querySelectorAll('button')].find(button => /Save Purchase|Update Purchase/.test(button.textContent)).click()`);
+      await waitFor(async () => (await mongoose.connection.db.collection("Mas_Stock").findOne({ _id: stock._id })).Qty === closing, `persisted stock ${closing}`);
+      const edited = await mongoose.connection.db.collection("T_Pur_Header").findOne({ _id: purchase._id });
+      assert.equal(edited.items[0].purchaseUnitBasis.enteredQuantity, enteredQuantity);
+      assert.equal((await mongoose.connection.db.collection("Inv_StockMovement").findOne(posting)).quantityIn, enteredQuantity * 30);
+      await verifyPurchaseReports({
+        quantity: enteredQuantity * 30,
+        active: true,
+      });
+    }
+    await evalJS(`document.querySelector('.purchase-header-close')?.click()`);
+    const deleteButton = `document.querySelector('.is-purchase tbody button[title="Delete"]')`;
+    await waitFor(() => evalJS(`!!(${deleteButton})`), "saved Purchase cancellation action");
+    await evalJS(`setTimeout(() => (${deleteButton}).click(), 0)`);
+    await waitFor(async () => (await mongoose.connection.db.collection("Mas_Stock").findOne({ _id: stock._id })).Qty === 100, "persisted cancellation stock");
+    const cancellation = await mongoose.connection.db.collection("Inv_StockMovement").findOne({ ...posting, sourceType: "PURCHASE_CANCEL" });
+    assert.equal(cancellation.quantityOut, 30);
+    assert.equal((await mongoose.connection.db.collection("T_Pur_Header").findOne({ _id: purchase._id })).isActive, false);
+    await verifyPurchaseReports({ quantity: 0, active: false });
     await mongoose.disconnect();
   } finally {
     socket?.close();

@@ -72,7 +72,7 @@ const itemPipeline = (match, selectedProductCodes) => [
 ];
 
 const grossExpression = numericValue(
-  ["grossAmount", "GrossAmount", "grossAmt", "GrossAmt"],
+  ["grossAmount", "GrossAmount", "grossAmt", "GrossAmt", "amount", "Amount", "AMT"],
   { $multiply: [
     numericValue(["qty", "Qty", "quantity", "Quantity", "saleQty", "SaleQty"]),
     numericValue(["salesRate", "SalesRate", "saleRate", "SaleRate", "sRate", "SRate", "rate", "Rate"],
@@ -94,13 +94,12 @@ export const buildProductSalesSummaryPipeline = (match, selectedProductCodes, or
       firstBillNo: { $first: "$BillNo" },
       firstBillId: { $first: "$_id" },
       firstItemIndex: { $first: "$itemIndex" },
-      qty: { $sum: numericValue(["qty", "Qty", "quantity", "Quantity", "saleQty", "SaleQty"]) },
+      qty: { $sum: numericValue(["salesUnitBasis.basicQuantity", "qty", "Qty", "quantity", "Quantity", "saleQty", "SaleQty"]) },
       amt: { $sum: grossExpression },
       tprAmt: { $sum: numericValue(["tprAmount", "TPRAmount", "tprAmt", "TPRAmt"]) },
       cdAmt: { $sum: numericValue(["cashDiscountAmount", "CashDiscountAmount", "cashDiscountAmt", "cdAmount", "cdAmt", "CDAmount"]) },
     } },
     { $sort: { firstBillDate: 1, firstBillSeries: 1, firstBillNo: 1, firstBillId: 1, firstItemIndex: 1 } },
-    { $setWindowFields: { sortBy: { firstBillDate: 1, firstBillSeries: 1, firstBillNo: 1, firstBillId: 1, firstItemIndex: 1 }, output: { srNo: { $documentNumber: {} } } } },
     { $set: { productCode: "$_id" } },
     { $lookup: { from: "Mas_Product", let: { code: "$productCode" }, pipeline: [
       { $match: { distributorId: match.distributorId, firmId: match.firmId } },
@@ -110,7 +109,7 @@ export const buildProductSalesSummaryPipeline = (match, selectedProductCodes, or
     { $set: { productName: { $let: { vars: { current: { $ifNull: [{ $arrayElemAt: ["$master.productName", -1] }, ""] } }, in: { $cond: [{ $ne: ["$$current", ""] }, "$$current", "$productName"] } } } } },
     { $set: { sortText: { $toLower: { $trim: { input: { $convert: { input: `$${sortField}`, to: "string", onError: "", onNull: "" } } } } } } },
     { $sort: { [sortDirection < 0 ? sortField : "sortText"]: sortDirection, firstBillDate: 1, firstBillSeries: 1, firstBillNo: 1, firstBillId: 1, firstItemIndex: 1 } },
-    { $project: { _id: 0, rowId: "$productCode", srNo: 1, productCode: 1, productName: 1, qty: 1, amt: 1, tprAmt: 1, cdAmt: 1,
+    { $project: { _id: 0, rowId: "$productCode", productCode: 1, productName: 1, qty: 1, amt: 1, tprAmt: 1, cdAmt: 1,
       weight: { $literal: 0 }, disc: { $literal: 0 }, cdPercent: { $literal: 0 },
       partyCode: { $literal: "" }, partyName: { $literal: "" }, branchName: { $literal: "" }, address: { $literal: "" } } },
   ];
@@ -192,86 +191,12 @@ const createProductSalesReportRouter = (securityRouter) => {
     return batch || ".";
   };
 
-  // GET /api/reports/product-sales/criteria
-  // Loads: companies, products, areas, salesmen
-  router.get(
-    "/api/reports/product-sales/criteria",
-    ensureConnection,
-    async (req, res) => {
-      try {
-        await initializeModels();
-
-        const distributorId = String(req.query.distributorId || "").trim();
-        const firmId = String(req.query.firmId || "").trim();
-        const companyCode = String(req.query.companyCode || "").trim();
-
-        if (!distributorId || !firmId) {
-          return res.status(400).json({
-            success: false,
-            message: "distributorId and firmId are required.",
-          });
-        }
-
-        const baseFilter = {
-          distributorId,
-          firmId,
-          isActive: true,
-        };
-
-        // Load companies
-        const companies = await Product.find(baseFilter)
-          .select({ companyId: 1, companyName: 1 })
-          .distinct("companyName")
-          .then(names => names.map((name, idx) => ({
-            _id: `company-${idx}`,
-            companyCode: name,
-            companyName: name
-          })))
-          .catch(() => []);
-
-        // Load products
-        const products = companyCode 
-          ? await Product.find({ ...baseFilter, companyName: companyCode })
-              .select({ _id: 1, productCode: 1, productName: 1, group: 1, category: 1, brand: 1 })
-              .sort({ productName: 1 })
-              .lean()
-          : [];
-
-        // Load areas
-        const areas = await Area.find(baseFilter)
-          .select({ _id: 1, areaCode: 1, areaName: 1 })
-          .sort({ areaName: 1 })
-          .lean();
-
-        // Load salesmen
-        const salesmen = await Salesman.find(baseFilter)
-          .select({ _id: 1, salesmanCode: 1, salesmanName: 1 })
-          .sort({ salesmanName: 1 })
-          .lean();
-
-        return res.json({
-          success: true,
-          companies,
-          products,
-          areas,
-          salesmen,
-        });
-      } catch (error) {
-        console.error("Product sales criteria error:", error);
-        return res.status(500).json({
-          success: false,
-          message: "Failed to load product sales criteria.",
-          error: error.message,
-        });
-      }
-    }
-  );
-
   // GET /api/reports/product-sales
   // Generates product-wise sales report
   router.get(
-    "/api/reports/product-sales",
+    "/product-sales",
     ensureConnection,
+    securityRouter.authorizeRequest("REPORTS", "PRODUCT_WISE_SALES", "view"),
     async (req, res) => {
       try {
         await initializeModels();
@@ -359,6 +284,7 @@ const createProductSalesReportRouter = (securityRouter) => {
             const field = orderBy === "productCode" ? "productCode" : orderBy === "billDate" ? "billDate" : "productName";
             return sortText(first[field]).localeCompare(sortText(second[field]));
           });
+          rows.forEach((row, index) => { row.srNo = index + 1; });
           return res.json({ success: true, count: rows.length, reportLevel, scope, rows, columns: getProductColumns(reportLevel) });
         }
 
@@ -379,7 +305,6 @@ const createProductSalesReportRouter = (securityRouter) => {
         if (paginated) {
           const originalOrder = { BillDate: 1, BillSeries: 1, BillNo: 1, _id: 1, itemIndex: 1 };
           detailPipeline.push(
-            { $setWindowFields: { sortBy: originalOrder, output: { originalSrNo: { $documentNumber: {} } } } },
             { $lookup: { from: "Mas_Product", let: { code: "$productCode" }, pipeline: [
               { $match: { distributorId, firmId } },
               { $match: { $expr: { $eq: ["$productCode", "$$code"] } } },
@@ -400,7 +325,7 @@ const createProductSalesReportRouter = (securityRouter) => {
         } else {
           detailPipeline.push({ $sort: { BillDate: 1, BillSeries: 1, BillNo: 1, _id: 1, itemIndex: 1 } });
         }
-        detailPipeline.push({ $project: { _id: 1, BillDate: 1, BillSeries: 1, BillNo: 1, PartyCode: 1, PartyName: 1, CompanyName: 1, CreditNoteAmount: 1, itemIndex: 1, originalSrNo: 1, ...detailProjection } });
+        detailPipeline.push({ $project: { _id: 1, BillDate: 1, BillSeries: 1, BillNo: 1, PartyCode: 1, PartyName: 1, CompanyName: 1, CreditNoteAmount: 1, itemIndex: 1, ...detailProjection } });
         const bills = await SalesHeader.aggregate(detailPipeline).allowDiskUse(true);
         const hasMore = paginated && bills.length > limit;
         if (hasMore) bills.pop();
@@ -498,7 +423,7 @@ const createProductSalesReportRouter = (securityRouter) => {
 
             const row = {
               rowId: `${bill._id}-${bill.itemIndex}`,
-              srNo: paginated ? bill.originalSrNo : detailRows.length + 1,
+              srNo: paginated ? offset + detailRows.length + 1 : detailRows.length + 1,
               trn: "SALES",
               billDate: bill.BillDate || "",
               billSeries: bill.BillSeries || "",

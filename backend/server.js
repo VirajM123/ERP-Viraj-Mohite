@@ -61,7 +61,7 @@ import {
   groupPartySalesDetailRows,
 } from "./partySalesReportData.js";
 import { aggregateAllProductSalesRows } from "./allProductSalesReportData.js";
-import { reverseLaterStockMovement } from "./stockAndSalesReportData.js";
+import { reverseLaterStockMovement, stockReportLineQuantities } from "./stockAndSalesReportData.js";
 dotenv.config();
 
 assertSecurityConfiguration();
@@ -28656,6 +28656,7 @@ app.get(
       ]);
       const totalPages = Math.max(1, Math.ceil(totalRecords / limit));
       const currentPage = Math.min(page, totalPages);
+      const skip = (currentPage - 1) * limit;
       const creditNotes =
         currentPage === page
           ? requestedCreditNotes
@@ -28713,8 +28714,6 @@ app.get(
         success: false,
         message:
           "Failed to load Credit Notes",
-        error:
-          error.message,
       });
     }
   }
@@ -29948,7 +29947,7 @@ app.delete(
   const session = await mongoose.startSession();
 
   try {
-    session.startTransaction();
+    const cancellation = await runRetryableTransaction(session, async () => {
 
     const { id } = req.params;
     const distributorId = req.auth.distributorId;
@@ -29964,13 +29963,13 @@ app.delete(
 
     if (!salesBill) throw Object.assign(new Error("Sales bill not found"), { statusCode: 404 });
     const cancelled = await cancelSalesBill({ req, session, bill: salesBill, reason: req.body.reason || "Cancelled from sales list" });
-
-    await commitTransactionReliably(session);
+    return { salesBill, cancelled };
+    });
 
     res.json({
       success: true,
-      message: `Sales bill ${salesBill.BillSeries}-${salesBill.BillNo} cancelled and reversed`,
-      data: cancelled
+      message: `Sales bill ${cancellation.salesBill.BillSeries}-${cancellation.salesBill.BillNo} cancelled and reversed`,
+      data: cancellation.cancelled
     });
   } catch (error) {
     if (session.inTransaction()) await session.abortTransaction();
@@ -30687,7 +30686,7 @@ app.delete(
   const session = await mongoose.startSession();
 
   try {
-    session.startTransaction();
+    const cancellation = await runRetryableTransaction(session, async () => {
 
     const { id } = req.params;
     const { distributorId, firmId } = req.body;
@@ -30748,14 +30747,15 @@ app.delete(
     });
     await writeAuditEvent(req, { entityType: "PURCHASE", entityId: String(id), action: "CANCEL", reason: req.body.reason || "Deleted by user", before: purchase.toObject(), after: cancelledPurchase.toObject() }, session);
 
-    await commitTransactionReliably(session);
+    return { purchase };
+    });
 
     res.json({
       success: true,
-      message: `Purchase bill ${purchase.vouSer}-${purchase.vouNo} cancelled and reversed`
+      message: `Purchase bill ${cancellation.purchase.vouSer}-${cancellation.purchase.vouNo} cancelled and reversed`
     });
   } catch (error) {
-    await session.abortTransaction();
+    if (session.inTransaction()) await session.abortTransaction();
     console.error("Delete purchase error:", error);
     res.status(error.statusCode || 500).json({
       success: false,
@@ -33990,7 +33990,7 @@ app.get(
           );
 
           const grossAmount = toNumber(
-            getItemValue(item, "grossAmount", "GrossAmount", "grossAmt", "GrossAmt", "AMT"),
+            getItemValue(item, "grossAmount", "GrossAmount", "grossAmt", "GrossAmt", "amount", "Amount", "AMT"),
             qty * rate
           );
 
@@ -34080,7 +34080,7 @@ app.get(
             SrNo: srNo,
             ProductName: productName,
             ProductCode: productCode,
-            Unit: String(getItemValue(item, "unit", "Unit", "basicUnit") || productMaster.basicUnit || ""),
+            Unit: String(getItemValue(item, "unit", "Unit", "units", "Units", "basicUnit") || productMaster.basicUnit || ""),
             LocalProduct: productMaster.localProduct || productMaster.LocalProduct || "",
             Batch: batch || ".",
             MRP: mrp,
@@ -34739,6 +34739,12 @@ app.get("/api/reports/product-ledger", ensureConnection, securityRouter.authoriz
       toDate ? StockAdjustment.find({ ...tenantFilter, Status: "COMPLETED", AdjustmentType: { $in: ["IN", "OUT"] }, ...(godownCode ? { GDCode: godownCode } : {}), ...adjustmentProductFilter, VoucherDate: { $gt: toDate } }).select("ProdCode ProductName Batch AdjustmentType TotalQty Qty").lean() : [],
     ]);
     const entries = [];
+    const ledgerLineQuantities = (item) => item.salesUnitBasis || item.purchaseUnitBasis
+      ? stockReportLineQuantities(item)
+      : {
+        paid: stockReportItemQty(item),
+        free: stockReportNumber(stockReportPick(item, "free", "Free", "freeQty", "FreeQty")),
+      };
     const pushEntry = ({ date, series, no, invDate = "", invNo = "", trn, partyCode = "", partyName = "", item, addQty = 0, lessQty = 0, mrp = 0, batch = ".", sRate = 0, pRate = 0, qty = 0, freeQty = 0, boxPack = 1, inBoxPack = 1 }) => {
       const code = stockReportItemCode(item) || String(item?.ProdCode || "");
       const product = masters.productsByCode.get(code) || {};
@@ -34755,14 +34761,14 @@ app.get("/api/reports/product-ledger", ensureConnection, securityRouter.authoriz
         BoxPack: boxPack || 1, InBoxPack: inBoxPack || 1, BoxQty: boxes, InBoxQty: inBoxes, UnitQty: Number((remainder - inBoxes * (inBoxPack || 1)).toFixed(3)) });
     };
     purchases.forEach((bill) => (bill.items || []).forEach((item) => {
-      const qty = stockReportItemQty(item), free = stockReportNumber(stockReportPick(item, "free", "Free", "freeQty", "FreeQty"));
+      const { paid: qty, free } = ledgerLineQuantities(item);
       pushEntry({ date: bill.invoiceDate, series: bill.vouSer, no: bill.vouNo, invDate: bill.actualInvoiceDate || bill.invDate || bill.invoiceDate, invNo: bill.invoiceNumber, trn: "PURCHASE", partyCode: bill.supplierCode, partyName: bill.supplierName, item,
         addQty: qty + free, mrp: stockReportNumber(stockReportPick(item, "mrp", "MRP"), item.selectedBatch?.MRP), batch: stockReportPick(item, "batchNo", "batch", "Batch") || item.selectedBatch?.Batch,
         sRate: stockReportNumber(stockReportPick(item, "salesRate", "SRate", "rate")), pRate: stockReportNumber(stockReportPick(item, "purRate", "purchaseRate", "PRate", "rate", "Rate")), qty, freeQty: free,
         boxPack: stockReportNumber(stockReportPick(item, "boxPack", "BoxPack"), item.selectedBatch?.BoxPack, 1), inBoxPack: stockReportNumber(stockReportPick(item, "inBoxPack", "InBoxPack"), item.selectedBatch?.InBoxPack, 1) });
     }));
     sales.forEach((bill) => (bill.items || []).forEach((item) => {
-      const qty = stockReportItemQty(item), free = stockReportNumber(stockReportPick(item, "free", "Free", "freeQty", "FreeQty"));
+      const { paid: qty, free } = ledgerLineQuantities(item);
       pushEntry({ date: bill.BillDate, series: bill.BillSeries, no: bill.BillNo, invDate: bill.BillDate, invNo: `${bill.BillSeries || ""}${bill.BillNo || ""}`, trn: "SALE", partyCode: bill.PartyCode, partyName: bill.PartyName, item,
         lessQty: qty + free, mrp: stockReportNumber(stockReportPick(item, "mrp", "MRP"), item.selectedBatch?.MRP), batch: stockReportPick(item, "batchNo", "batch", "Batch") || item.selectedBatch?.Batch,
         sRate: stockReportNumber(stockReportPick(item, "rate", "Rate", "salesRate", "SRate")), pRate: stockReportNumber(stockReportPick(item, "purchaseRate", "PRate")), qty, freeQty: free,
@@ -34788,12 +34794,13 @@ app.get("/api/reports/product-ledger", ensureConnection, securityRouter.authoriz
       if (!stockReportMatchesCompany(product, companyCode, masters)) return;
       futureByProduct.set(code, (futureByProduct.get(code) || 0) + delta);
     };
-    futurePurchases.forEach((bill) => (bill.items || []).forEach((item) => addFutureMovement(item,
-      stockReportItemQty(item) + stockReportNumber(stockReportPick(item, "free", "Free", "freeQty", "FreeQty")),
-      stockReportPick(item, "batchNo", "batch", "Batch") || item.selectedBatch?.Batch)));
-    futureSales.forEach((bill) => (bill.items || []).forEach((item) => addFutureMovement(item,
-      -stockReportItemQty(item) - stockReportNumber(stockReportPick(item, "free", "Free", "freeQty", "FreeQty")),
-      stockReportPick(item, "batchNo", "batch", "Batch") || item.selectedBatch?.Batch)));
+    const addFutureInvoiceMovements = (bills, direction) => bills.forEach((bill) => (bill.items || []).forEach((item) => {
+      const { paid, free } = ledgerLineQuantities(item);
+      const batch = stockReportPick(item, "batchNo", "batch", "Batch") || item.selectedBatch?.Batch;
+      addFutureMovement(item, direction * (paid + free), batch);
+    }));
+    addFutureInvoiceMovements(futurePurchases, 1);
+    addFutureInvoiceMovements(futureSales, -1);
     futureAdjustments.forEach((row) => addFutureMovement(row,
       (row.AdjustmentType === "IN" ? 1 : -1) * stockReportNumber(row.TotalQty, row.Qty), row.Batch));
     const currentByProduct = new Map();
@@ -34855,6 +34862,7 @@ app.get('/api/reports/company-wise-purchase', securityRouter.authorizeRequest("R
       reportLevel = 'summary',
       includeTax = 'yes',
       includeDiscount = 'yes',
+      actualInvoice = 'no',
     } = req.query;
 
     // Validate required parameters
@@ -34872,45 +34880,95 @@ app.get('/api/reports/company-wise-purchase', securityRouter.authorizeRequest("R
       });
     }
 
-    // Build query conditions
-    const conditions = {
-      distributorId,
-      firmId,
-      billDate: {
-        $gte: new Date(fromDate),
-        $lte: new Date(toDate)
-      }
+    const tenantFilter = { distributorId, firmId };
+    const selectedCompany = companyCode
+      ? await Company.findOne({ ...tenantFilter, companyCode }).select("companyCode companyName").lean()
+      : null;
+    const purchaseFilter = {
+      ...tenantFilter,
+      isActive: { $ne: false },
+      invoiceDate: { $gte: fromDate, $lte: toDate },
     };
-
-    // Company filter
-    if (companyCode && companyCode !== '') {
-      conditions.companyCode = companyCode;
+    if (companyCode) {
+      purchaseFilter.$or = [
+        { company: companyCode },
+        { company: selectedCompany?.companyName || companyCode },
+        { companyCode },
+      ];
+    }
+    if (selectedSupplierCodes) {
+      const supplierCodes = String(selectedSupplierCodes).split(",").map((code) => code.trim()).filter(Boolean);
+      if (supplierCodes.length) purchaseFilter.supplierCode = { $in: supplierCodes };
+    }
+    if (selectedGodownCodes) {
+      const godownCodes = String(selectedGodownCodes).split(",").map((code) => code.trim()).filter(Boolean);
+      if (godownCodes.length) purchaseFilter.gdCode = { $in: godownCodes };
+    }
+    if (String(actualInvoice).toLowerCase() === "yes") {
+      purchaseFilter.invoiceNumber = { $exists: true, $nin: ["", null] };
     }
 
-    // Supplier filter
-    if (selectedSupplierCodes && selectedSupplierCodes.length > 0) {
-      const supplierCodes = selectedSupplierCodes.split(',');
-      conditions.supplierCode = { $in: supplierCodes };
-    }
-
-    // Godown filter
-    if (selectedGodownCodes && selectedGodownCodes.length > 0) {
-      const godownCodes = selectedGodownCodes.split(',');
-      conditions.godownCode = { $in: godownCodes };
-    }
-
-    // Credit Note filter
-    if (withCreditNote === 'no') {
-      conditions.trn = { $ne: 'CRN' };
-    }
-
-    // Fetch purchase data from database
-    // This is a sample query - adjust according to your database schema
-    let purchaseData = await PurchaseBill.find(conditions)
-      .populate('supplierId', 'accountCode accountName town mobileNo')
-      .populate('companyId', 'companyName companyCode')
-      .populate('godownId', 'godownName godownCode')
-      .sort({ billDate: -1 });
+    const purchaseBills = await PurchaseHeader.find(purchaseFilter)
+      .sort({ invoiceDate: -1, vouSer: 1, vouNo: 1 })
+      .lean();
+    const supplierCodes = [...new Set(purchaseBills.map((bill) => String(bill.supplierCode || "").trim()).filter(Boolean))];
+    const [companies, suppliers, godowns] = await Promise.all([
+      Company.find(tenantFilter).select("companyCode companyName").lean(),
+      supplierCodes.length ? Account.find({ ...tenantFilter, accountCode: { $in: supplierCodes } }).select("accountCode accountName name").lean() : [],
+      GodownModel.find(tenantFilter).select("godownCode godownName").lean(),
+    ]);
+    const companyNames = new Map(companies.map((company) => [String(company.companyCode || ""), String(company.companyName || "")]));
+    const companyCodes = new Map(companies.map((company) => [String(company.companyName || "").trim().toLowerCase(), String(company.companyCode || "")]));
+    const supplierNames = new Map(suppliers.map((supplier) => [String(supplier.accountCode || ""), String(supplier.accountName || supplier.name || "")]));
+    const godownNames = new Map(godowns.map((godown) => [String(godown.godownCode || ""), String(godown.godownName || "")]));
+    const purchaseData = purchaseBills.map((bill) => {
+      const items = Array.isArray(bill.items) ? bill.items : [];
+      const lines = items.map((item) => {
+        const quantity = Number(item.quantity ?? item.qty ?? item.Qty ?? 0) || 0;
+        const freeQty = Number(item.free ?? item.Free ?? item.freeQty ?? item.FreeQty ?? 0) || 0;
+        const purchaseRate = Number(item.purRate ?? item.purchaseRate ?? item.PRate ?? item.rate ?? item.Rate ?? 0) || 0;
+        const grossAmount = Number(item.grossAmount ?? item.GrossAmount ?? item.amount ?? item.Amount ?? quantity * purchaseRate) || 0;
+        const taxAmount = Number(item.gstAmount ?? item.GSTAmount ?? item.vatAmt ?? item.VatAmt ?? 0) ||
+          Number(item.cgst ?? item.CGST ?? 0) + Number(item.sgst ?? item.SGST ?? 0) + Number(item.igst ?? item.IGST ?? 0);
+        return {
+          ...item,
+          qty: quantity,
+          freeQty,
+          purchaseRate,
+          grossAmount,
+          discount: Number(item.discount ?? item.Discount ?? item.discountAmount ?? item.DiscountAmount ?? 0) || 0,
+          discountPercent: Number(item.discountPercent ?? item.DiscountPercent ?? 0) || 0,
+          taxableAmount: Number(item.taxableAmount ?? item.TaxableAmount ?? item.taxable ?? item.Taxable ?? grossAmount) || 0,
+          taxAmount,
+          taxPercent: Number(item.gst ?? item.GST ?? item.gstPercent ?? item.GSTPercent ?? 0) || 0,
+          netAmount: Number(item.netAmount ?? item.NetAmount ?? item.amount ?? item.Amount ?? grossAmount + taxAmount) || 0,
+        };
+      });
+      const billCompany = String(bill.companyCode || bill.company || "").trim();
+      const resolvedCompanyCode = companyNames.has(billCompany)
+        ? billCompany
+        : companyCodes.get(billCompany.toLowerCase()) || billCompany;
+      const grossAmount = Number(bill.grossAmount ?? bill.groBsAmt ?? 0) || lines.reduce((total, line) => total + line.grossAmount, 0);
+      const netAmount = Number(bill.netAmt ?? bill.netAmount ?? 0) || lines.reduce((total, line) => total + line.netAmount, 0);
+      return {
+        ...bill,
+        billDate: bill.invoiceDate,
+        billSeries: bill.vouSer || "",
+        billNo: bill.vouNo ?? "",
+        companyCode: resolvedCompanyCode,
+        companyId: { companyName: companyNames.get(resolvedCompanyCode) || bill.company || "" },
+        supplierId: { accountName: supplierNames.get(String(bill.supplierCode || "")) || bill.supplierName || "" },
+        godownId: { godownName: godownNames.get(String(bill.gdCode || "")) || bill.godownName || "" },
+        lines,
+        totalQty: lines.reduce((total, line) => total + line.qty, 0),
+        totalFreeQty: lines.reduce((total, line) => total + line.freeQty, 0),
+        grossAmount,
+        discount: Number(bill.discount ?? bill.discountAmount ?? 0) || lines.reduce((total, line) => total + line.discount, 0),
+        taxableAmount: Number(bill.taxableAmount ?? 0) || lines.reduce((total, line) => total + line.taxableAmount, 0),
+        taxAmount: Number(bill.taxAmount ?? 0) || lines.reduce((total, line) => total + line.taxAmount, 0),
+        netAmount,
+      };
+    });
 
     // Process data based on report level
     let rows = [];
@@ -35310,12 +35368,7 @@ app.get(
         }
         return "";
       };
-      const movementQty = (item = {}) => {
-        const explicitTotal = itemValue(item, "totalQty", "TotalQty");
-        if (explicitTotal !== "") return numberFrom(explicitTotal);
-        return numberFrom(itemValue(item, "qty", "Qty", "quantity", "Quantity")) +
-          numberFrom(itemValue(item, "free", "Free", "freeQty", "FreeQty"));
-      };
+      const movementQty = (item) => stockReportLineQuantities(item).total;
       const lastPurchaseByProduct = new Map();
       for (const purchase of purchaseBills) {
         for (const item of Array.isArray(purchase.items) ? purchase.items : []) {
@@ -35424,12 +35477,12 @@ app.get(
           const product = resolveProductByCode(productCode, rowCompanyCode);
           const resolvedCompanyCode = rowCompanyCode || resolveProductCompanyCode(product);
           if (companyCode && resolvedCompanyCode !== companyCode) continue;
-          const qty = numberFrom(itemValue(item, "qty", "Qty", "quantity", "Quantity"));
-          const freeQty = numberFrom(itemValue(item, "free", "Free", "freeQty", "FreeQty"));
+          const enteredQty = numberFrom(itemValue(item, "qty", "Qty", "quantity", "Quantity"));
+          const { paid, free } = stockReportLineQuantities(item);
           const rate = numberFrom(itemValue(item, "rate", "Rate", "salesRate", "SalesRate", "sRate", "SRate"));
           const amount = numberFrom(
             itemValue(item, "netAmount", "NetAmount", "amount", "Amount", "AMT", "grossAmount", "GrossAmount"),
-            qty * rate
+            enteredQty * rate
           );
           const row = ensureRow({
             rowCompanyCode: resolvedCompanyCode,
@@ -35440,8 +35493,8 @@ app.get(
             rowGodownCode: String(bill.GDCode || bill.Godown || "").trim(),
             product,
           });
-          row.SalesQty += qty;
-          row.FreeQty += freeQty;
+          row.SalesQty += paid;
+          row.FreeQty += free;
           row.SalesAmount += amount;
         }
       }
