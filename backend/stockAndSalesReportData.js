@@ -9,6 +9,23 @@ const laterMovementStockEffect = {
   DAMAGE_OUT: 1,
 };
 
+export const stockReportLineQuantities = (item = {}) => {
+  const basis = item.salesUnitBasis ?? item.purchaseUnitBasis;
+  const paid = Number(basis?.basicQuantity ?? item.qty ?? item.Qty ?? item.quantity ?? item.Quantity);
+  const free = Number(basis?.freeBasicQuantity ?? item.free ?? item.Free ?? item.freeQty ?? item.FreeQty);
+  const explicitTotal = item.totalQty ?? item.TotalQty;
+  const paidQuantity = Number.isFinite(paid) ? paid : 0;
+  const freeQuantity = Number.isFinite(free) ? free : 0;
+  const legacyTotal = Number(explicitTotal);
+  return {
+    paid: paidQuantity,
+    free: freeQuantity,
+    total: !basis && explicitTotal != null && explicitTotal !== ""
+      ? (Number.isFinite(legacyTotal) ? legacyTotal : 0)
+      : paidQuantity + freeQuantity,
+  };
+};
+
 export const reverseLaterStockMovement = (currentQuantity, movementType, quantity) => {
   const effect = laterMovementStockEffect[String(movementType || "").toUpperCase()];
   if (effect === undefined) {

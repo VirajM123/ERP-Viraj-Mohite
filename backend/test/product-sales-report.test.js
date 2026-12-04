@@ -110,7 +110,7 @@ test("summary aggregation matches the previous product calculation", () => {
   assert.ok(pipeline.find((stage) => stage.$unwind));
   assert.ok(pipeline.find((stage) => stage.$match?.productCode));
   assert.ok(pipeline.findIndex((stage) => stage.$match?.productCode) < pipeline.findIndex((stage) => stage.$group));
-  assert.ok(pipeline.some((stage) => stage.$setWindowFields?.output?.srNo));
+  assert.ok(!pipeline.some((stage) => stage.$setWindowFields?.output?.srNo));
   const group = pipeline.find((stage) => stage.$group).$group;
   const actual = new Map();
   for (const bill of bills) for (const item of bill.items) {

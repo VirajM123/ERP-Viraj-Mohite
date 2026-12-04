@@ -45966,6 +45966,9 @@ else if (item === 'Import Data From Desktop') {
     if (openFormFor === "Billing") {
       setShowSalesList(true);
     }
+    if (openFormFor === "Purchase") {
+      setShowPurchaseList(true);
+    }
 
     setEditGstId(null);
     setEditSalesmanId(null);
