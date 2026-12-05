@@ -3597,14 +3597,12 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       const storedGrossAmount = Number(
         getInvoiceValue(
           item,
-          item.salesUnitBasis ? ["grossAmt", "grossAmount", "GrossAmount", "gross"] : ["grossAmount", "GrossAmount", "gross"],
+          ["grossAmt", "grossAmount", "GrossAmount", "gross"],
           rateQuantity * rate
         )
       );
 
-      const grossAmount = boxLikeUnit && !item.salesUnitBasis
-        ? rateQuantity * rate
-        : storedGrossAmount;
+      const grossAmount = storedGrossAmount;
 
       const storedTaxableAmount = Number(
         getInvoiceValue(
@@ -3614,9 +3612,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         )
       );
 
-      const taxableAmount = boxLikeUnit && !item.salesUnitBasis
-        ? grossAmount - schemeAmount - cashDiscountAmount
-        : storedTaxableAmount;
+      const taxableAmount = storedTaxableAmount;
 
       let cgstAmount = Number(
         getInvoiceValue(
@@ -3673,20 +3669,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         cgstAmount = Number(item.cgst ?? cgstAmount);
         sgstAmount = Number(item.sgst ?? sgstAmount);
         igstAmount = Number(item.igst ?? igstAmount);
-      } else if (boxLikeUnit) {
-        const gstPercent = Number(
-          getInvoiceValue(
-            item,
-            ["gst", "gstPercent", "GSTPercent"],
-            Number(getInvoiceValue(item, ["igstPercent", "IGSTPercent"], 0)) ||
-            Number(getInvoiceValue(item, ["cgstPercent", "CGSTPercent"], 0)) +
-            Number(getInvoiceValue(item, ["sgstPercent", "SGSTPercent"], 0))
-          )
-        );
-        const usesIgst = igstAmount > 0 && cgstAmount === 0 && sgstAmount === 0;
-        igstAmount = usesIgst ? taxableAmount * gstPercent / 100 : 0;
-        cgstAmount = usesIgst ? 0 : taxableAmount * gstPercent / 200;
-        sgstAmount = usesIgst ? 0 : taxableAmount * gstPercent / 200;
+
       }
 
       return {
@@ -3823,9 +3806,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
         igstAmount,
 
-        netAmount: boxLikeUnit && !item.salesUnitBasis
-          ? taxableAmount + cgstAmount + sgstAmount + igstAmount
-          : Number(
+        netAmount: Number(
             getInvoiceValue(
               item,
               item.salesUnitBasis ? ["amount", "netAmount", "NetAmount"] :
