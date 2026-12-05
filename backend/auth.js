@@ -2,6 +2,7 @@ import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import mongoose from "mongoose";
 import { readBrowserSession, validBrowserCsrf } from "./browserSessions.js";
+import { assertMfaConfiguration, mfaMandatory } from "./mfa.js";
 
 const BCRYPT_ROUNDS = 12;
 const SESSION_MAX_AGE_SECONDS = 8 * 60 * 60;
@@ -9,6 +10,9 @@ const PUBLIC_API_PATHS = new Set([
   "/login",
   "/login/firms",
   "/register",
+  "/mfa/enroll",
+  "/mfa/enroll/confirm",
+  "/mfa/verify",
   "/connection-status",
   "/bill-print/health",
 ]);
@@ -71,6 +75,7 @@ export const assertSecurityConfiguration = () => {
       error.code = "CORS_ORIGINS_INVALID";
       throw error;
     }
+    assertMfaConfiguration();
   }
 };
 
@@ -84,7 +89,7 @@ export const requireRoles = (...roles) => {
   };
 };
 
-export const issueAccessToken = (user, source) =>
+export const issueAccessToken = (user, source, assurance = {}) =>
   jwt.sign(
     {
       sub: String(user._id),
@@ -92,6 +97,7 @@ export const issueAccessToken = (user, source) =>
       firmId: String(user.firmId || ""),
       distributorId: String(user.distributorId || ""),
       ver: Number(user.sessionVersion || 0),
+      amr: assurance.mfaVerified ? ["pwd", "mfa"] : ["pwd"],
     },
     jwtSecret(),
     { issuer: "fmcg-erp", audience: "fmcg-erp-web", expiresIn: SESSION_MAX_AGE_SECONDS }
@@ -110,6 +116,8 @@ const resolvePrincipal = async (payload) => {
     String(record.distributorId || "") !== String(payload.distributorId || "") ||
     Number(record.sessionVersion || 0) !== Number(payload.ver || 0)
   ) return null;
+  const assurance = Array.isArray(payload.amr) ? payload.amr : [];
+  if (mfaMandatory(record.role) && !assurance.includes("mfa")) return null;
   return {
     id: String(record._id),
     userId: String(record.userId || record.userName || ""),
@@ -182,7 +190,10 @@ export const createRateLimiter = ({ windowMs, max, paths = null }) => {
   return async (req, res, next) => {
     if (paths && !paths.has(req.path)) return next();
     const now = Date.now();
-    const key = `${req.ip}:${req.path}`;
+    const accountKey = paths
+      ? String(req.body?.userName || req.body?.firmCode || "").trim().toLowerCase()
+      : "";
+    const key = `${req.ip}:${req.path}:${accountKey}`;
     if (paths && process.env.NODE_ENV === "production" && mongoose.connection.readyState !== 1) {
       return res.status(503).json({ success: false, message: "Authentication protection is temporarily unavailable." });
     }
@@ -195,7 +206,7 @@ export const createRateLimiter = ({ windowMs, max, paths = null }) => {
         }
         const windowStart = Math.floor(now / windowMs) * windowMs;
         const distributed = await collection.findOneAndUpdate(
-          { _id: `${req.path}:${req.ip}:${windowStart}` },
+          { _id: `${req.path}:${req.ip}:${accountKey}:${windowStart}` },
           { $inc: { count: 1 }, $setOnInsert: { expiresAt: new Date(windowStart + windowMs) } },
           { upsert: true, returnDocument: "after" }
         );

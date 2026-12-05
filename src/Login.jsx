@@ -116,6 +116,11 @@ const emptyForm = {
 const Login = ({ onLoginSuccess }) => {
   const [mode, setMode] = useState("login");
   const [showPassword, setShowPassword] = useState(false);
+  const [mfaChallenge, setMfaChallenge] = useState("");
+  const [mfaSetupRequired, setMfaSetupRequired] = useState(false);
+  const [mfaQr, setMfaQr] = useState("");
+  const [mfaCode, setMfaCode] = useState("");
+  const [mfaRecoveryCodes, setMfaRecoveryCodes] = useState([]);
   const [registeredFirms, setRegisteredFirms] = useState([]);
   const [firmsLoaded, setFirmsLoaded] = useState(false);
   const [loadingFirms, setLoadingFirms] = useState(false);
@@ -401,6 +406,22 @@ const Login = ({ onLoginSuccess }) => {
         return;
       }
 
+      if (result.mfaRequired) {
+        setMfaChallenge(result.challenge);
+        setMfaSetupRequired(Boolean(result.mfaSetupRequired));
+        if (result.mfaSetupRequired) {
+          const setupResponse = await fetch(`${API_URL}/mfa/enroll`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ challenge: result.challenge }),
+          });
+          const setup = await setupResponse.json();
+          if (!setupResponse.ok) throw new Error(setup.message || "MFA enrollment failed");
+          setMfaQr(setup.qr || "");
+        }
+        return;
+      }
+
       setCsrfToken(result.csrf);
       localStorage.setItem("distributorId", result.user.distributorId);
       localStorage.setItem("firmId", result.user.firmId);
@@ -495,6 +516,59 @@ await loadMyPermissions(
     }
   };
 
+  const submitMfa = async () => {
+    if (!mfaChallenge || !mfaCode.trim()) return;
+    setIsLoggingIn(true);
+    try {
+      if (mfaSetupRequired) {
+        const response = await fetch(`${API_URL}/mfa/enroll/confirm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-ERP-Browser": "1" },
+          credentials: "include",
+          body: JSON.stringify({ challenge: mfaChallenge, code: mfaCode.trim() }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.message || "MFA confirmation failed");
+        setMfaRecoveryCodes(result.recoveryCodes || []);
+        setCsrfToken(result.csrf);
+        localStorage.setItem("distributorId", result.user.distributorId);
+        localStorage.setItem("firmId", result.user.firmId);
+        localStorage.setItem("firmName", result.user.firmName);
+        localStorage.setItem("userName", result.user.userName);
+        localStorage.setItem("role", String(result.user.role || "").toUpperCase());
+        localStorage.setItem("userSource", result.user.userSource || "");
+        localStorage.setItem("userId", result.user.userId || result.user.userName);
+        setMfaChallenge("");
+        setMfaCode("");
+        onLoginSuccess();
+        return;
+      }
+      const response = await fetch(`${API_URL}/mfa/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-ERP-Browser": "1" },
+        credentials: "include",
+        body: JSON.stringify({ challenge: mfaChallenge, code: mfaCode.trim() }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.message || "MFA verification failed");
+      setCsrfToken(result.csrf);
+      localStorage.setItem("distributorId", result.user.distributorId);
+      localStorage.setItem("firmId", result.user.firmId);
+      localStorage.setItem("firmName", result.user.firmName);
+      localStorage.setItem("userName", result.user.userName);
+      localStorage.setItem("role", String(result.user.role || "").toUpperCase());
+      localStorage.setItem("userSource", result.user.userSource || "");
+      localStorage.setItem("userId", result.user.userId || result.user.userName);
+      setMfaChallenge("");
+      setMfaCode("");
+      onLoginSuccess();
+    } catch (error) {
+      alert(error.message || "MFA verification failed");
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
   const switchMode = () => {
     setShowPassword(false);
 
@@ -533,7 +607,39 @@ await loadMyPermissions(
                 : "Create your distributor ERP account"}
             </p>
 
-            <form onSubmit={handleSubmit}>
+            <form onSubmit={(event) => mfaChallenge ? (event.preventDefault(), submitMfa()) : handleSubmit(event)}>
+              {mfaChallenge && (
+                <div className="form-group">
+                  {mfaSetupRequired && mfaQr && (
+                    <div style={{ textAlign: "center", marginBottom: "12px" }}>
+                      <img src={mfaQr} alt="Authenticator setup QR code" style={{ width: "180px", height: "180px" }} />
+                    </div>
+                  )}
+                  {mfaSetupRequired
+                    ? <label>Scan the QR code, then enter the 6-digit authenticator code</label>
+                    : <label>Enter your authenticator code or recovery code</label>}
+                  <div className="input-box">
+                    <LockKeyhole className="input-icon" />
+                    <input
+                      type="text"
+                      name="mfaCode"
+                      value={mfaCode}
+                      onChange={(event) => setMfaCode(event.target.value)}
+                      placeholder="000000"
+                      autoComplete="one-time-code"
+                      required
+                    />
+                  </div>
+                  {mfaRecoveryCodes.length > 0 && (
+                    <div style={{ marginTop: "12px" }}>
+                      <strong>Save these recovery codes</strong>
+                      <div style={{ fontFamily: "monospace", wordBreak: "break-all" }}>
+                        {mfaRecoveryCodes.join("  ")}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
               {mode === "register" && (
                 <>
                   <h3 className="register-section register-section-firm">Firm Details</h3>

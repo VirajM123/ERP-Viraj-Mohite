@@ -8,8 +8,14 @@
     "start": "node server.js",
     "dev": "node server.js",
     "test": "node --import ./test/phase1-isolation.mjs --test test/*.test.js",
-    "test:purchase-save-integration": "node --test integration/purchase-save.test.js",
+    "test:purchase-save-integration": "node integration/run-disposable-workflows.js",
     "test:workflow-integration": "node integration/run-disposable-workflows.js",
+    "test:sales-save-idempotency-integration": "node integration/sales-save-idempotency.integration.js",
+    "test:sales-save-concurrency-integration": "node integration/sales-save-concurrency.integration.js",
+    "test:settle-load-receipt-batch-integration": "node integration/settle-load-receipt-batch.integration.js",
+    "test:tenant-first-milestone": "node integration/tenant-first-milestone.integration.mjs",
+    "test:master-tenant-authorization": "node integration/master-tenant-authorization.integration.mjs",
+    "test:inventory-api-lifecycle": "node integration/inventory-api-lifecycle.integration.js",
     "security:audit": "npm audit --omit=dev"
   },
   "dependencies": {
@@ -19,8 +25,10 @@
     "exceljs": "^4.4.0",
     "express": "^5.2.1",
     "jsonwebtoken": "^9.0.2",
-    "mongoose": "9.12.1",
+    "mongoose": "9.13.2",
     "multer": "2.5.0",
+    "otplib": "13.6.0",
+    "qrcode": "1.5.4",
     "unzipper": "^0.10.14",
     "xlsx": "npm:@e965/xlsx@0.20.3"
   },

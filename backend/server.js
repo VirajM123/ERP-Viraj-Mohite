@@ -1,3 +1,4 @@
+import { verifyLoadSelection } from "./loadSelection.js";
 import express from "express";
 import crypto from "node:crypto";
 import { validateOpeningTransactions } from "../shared/openingTransactions.js";
@@ -50,6 +51,7 @@ import { assertMasterNotUsed } from "./masterUsageGuard.js";
 import { apiErrorHandler } from "./apiError.js";
 import { buildAllowedOrigins, corsOriginAllowed } from "./corsOrigins.js";
 import { commitTransactionReliably, runRetryableTransaction } from "./transactionCommit.js";
+import { createMfaRouter, issueMfaChallenge, mfaMandatory } from "./mfa.js";
 import { purchaseSupplierFilter } from "./purchaseSupplier.js";
 import { saveEInvoiceJson } from "./einvoiceJsonFiles.js";
 import { observeRequest } from "./observability.js";
@@ -145,6 +147,7 @@ app.get("/api/session", (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   return res.json({ success: true, user: req.auth, csrf: req.browserSession.csrf });
 });
+app.use("/api/mfa", createMfaRouter({ issueAccessToken, createBrowserSession }));
 // Feature routers that require operation-level authorization are mounted after
 // the security policy router is created below.
 
@@ -172,15 +175,15 @@ const connectDB = async () => {
       family: 4,
     });
 
-    console.log("✅ MongoDB connected successfully");
-    console.log("📊 Connected to Database:", mongoose.connection.name);
+    console.log("mongodb connected succesfully");
+    console.log(`DB name: ${mongoose.connection.name}`);
   } catch (error) {
     console.error("MongoDB connection failed.");
     process.exit(1);
   }
 };
 
-connectDB().then(() => {
+if (process.env.ERP_SKIP_SERVER_START !== "1") connectDB().then(() => {
   const server = app.listen(PORT, () => {
     console.log(`🚀 Server running on port ${PORT}`);
   });
@@ -253,6 +256,12 @@ const userSchema = new mongoose.Schema(
     salesmanCode: { type: String, default: "", trim: true },
     isActive: { type: Boolean, default: true },
     sessionVersion: { type: Number, default: 0 },
+    mfa: {
+      enabled: { type: Boolean, default: false },
+      encryptedSecret: { type: mongoose.Schema.Types.Mixed, default: null },
+      recoveryCodeHashes: { type: [String], default: [] },
+      version: { type: Number, default: 0 },
+    },
   },
   { timestamps: true, collection: "Mas_User" }
 );
@@ -390,6 +399,13 @@ const registerSchema = new mongoose.Schema(
       uppercase: true,
     },
     isActive: { type: Boolean, default: true },
+    sessionVersion: { type: Number, default: 0 },
+    mfa: {
+      enabled: { type: Boolean, default: false },
+      encryptedSecret: { type: mongoose.Schema.Types.Mixed, default: null },
+      recoveryCodeHashes: { type: [String], default: [] },
+      version: { type: Number, default: 0 },
+    },
   },
   {
     timestamps: true,
@@ -595,7 +611,7 @@ app.post(
         }
       }
       const safeRegisterFirms = registerFirms
-        .map(({ password: _password, oldPassword: _oldPassword, ...firm }) => firm);
+        .map(({ password: _password, oldPassword: _oldPassword, mfa: _mfa, apiKey: _apiKey, ...firm }) => firm);
 
       /*
        * Normal users created from User Master.
@@ -605,7 +621,7 @@ app.post(
       for (const candidate of normalCandidates) {
         if (await verifyPassword(password, candidate.password)) {
           await migrateLegacyPassword(User, candidate._id, password, candidate.password);
-          const { password: _password, oldPassword: _oldPassword, ...safeUser } = candidate.toObject();
+          const { password: _password, oldPassword: _oldPassword, mfa: _mfa, ...safeUser } = candidate.toObject();
           normalUserFirms.push(safeUser);
         }
       }
@@ -721,7 +737,16 @@ app.post(
     try {
       const browserLogin = browserLoginRequested(req);
       if (browserLogin && !allowedBrowserOrigin(req)) return res.status(403).json({ success: false, message: "Invalid request origin." });
-      const loginCredential = async (user, source) => {
+      const loginCredential = async (user, source, role) => {
+        if (mfaMandatory(role) || user.mfa?.enabled) {
+          const purpose = user.mfa?.enabled ? "verify" : "enroll";
+          const challenge = await issueMfaChallenge({ userId: user._id, source, role, purpose });
+          return {
+            mfaRequired: true,
+            mfaSetupRequired: purpose === "enroll",
+            challenge,
+          };
+        }
         const token = issueAccessToken(user, source);
         return browserLogin ? { csrf: await createBrowserSession(res, token) } : { token };
       };
@@ -778,7 +803,7 @@ app.post(
         return res.json({
           success: true,
           message: "Login successful",
-          ...await loginCredential(registerUser, "REGISTER"),
+          ...await loginCredential(registerUser, "REGISTER", role),
 
          user: {
     id: registerUser._id,
@@ -827,7 +852,7 @@ app.post(
       return res.json({
         success: true,
         message: "Login successful",
-        ...await loginCredential(normalUser, "USER"),
+        ...await loginCredential(normalUser, "USER", role),
 
         user: {
           id: normalUser._id,
@@ -2652,6 +2677,27 @@ salesHeaderSchema.index(
 );
 
 const SalesHeader = mongoose.model("T_Sal_Header", salesHeaderSchema);
+
+const salesSaveOperationSchema = new mongoose.Schema(
+  {
+    _id: { type: String },
+    distributorId: { type: String, required: true },
+    firmId: { type: String, required: true },
+    payloadHash: { type: String, required: true },
+    salesBillId: { type: mongoose.Schema.Types.ObjectId, required: true },
+    allowNegativeStock: { type: Boolean, required: true },
+    nextBillNo: { type: Number, required: true },
+  },
+  { timestamps: true, collection: "T_SalesSaveOperation" }
+);
+const SalesSaveOperation =
+  mongoose.models.T_SalesSaveOperation ||
+  mongoose.model("T_SalesSaveOperation", salesSaveOperationSchema);
+const salesSaveOperationKey = (auth, operationId) =>
+  JSON.stringify([auth.distributorId, auth.firmId, operationId]);
+const validSalesSaveOperationId = (value) =>
+  typeof value === "string" &&
+  /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value);
 
 const normalizeSalesEntryType = (value) =>
   String(value || "")
@@ -12965,10 +13011,56 @@ app.post(
     "add"
   ),
   async (req, res) => {
+    const operationId = req.get("Idempotency-Key");
+    if (operationId !== undefined && !validSalesSaveOperationId(operationId)) {
+      return res.status(400).json({ success: false, outcome: "rejected", message: "Invalid sales operation ID." });
+    }
+    const operationKey = operationId && salesSaveOperationKey(req.auth, operationId);
+    const payloadHash = operationKey &&
+      crypto.createHash("sha256").update(JSON.stringify(req.body ?? null)).digest("hex");
     const session =
       await mongoose.startSession();
 
     const originalBody = structuredClone(req.body);
+    const replayOperation = async (operation, activeSession = null) => {
+      if (operation.payloadHash !== payloadHash) {
+        const error = new Error("This sales operation ID was already used with a different request.");
+        error.statusCode = 409;
+        throw error;
+      }
+      if (
+        operation.distributorId !== req.auth.distributorId ||
+        operation.firmId !== req.auth.firmId
+      ) {
+        const error = new Error("Sales operation was not found.");
+        error.statusCode = 404;
+        throw error;
+      }
+      let billQuery = SalesHeader.findOne({
+        _id: operation.salesBillId,
+        distributorId: req.auth.distributorId,
+        firmId: req.auth.firmId,
+      });
+      billQuery = activeSession
+        ? billQuery.session(activeSession)
+        : billQuery.read("primary").readConcern("majority");
+      const savedBillDocument = await billQuery.exec();
+      if (!savedBillDocument) {
+        throw new Error("Committed sales operation is missing its invoice record.");
+      }
+      const savedBill = savedBillDocument.toObject();
+      return {
+        success: true,
+        message: operation.allowNegativeStock
+          ? "Sales saved successfully. Negative stock was allowed according to General Setup."
+          : "Sales saved successfully",
+        allowNegativeStock: operation.allowNegativeStock,
+        bill: savedBill,
+        data: { header: savedBill },
+        savedBillId: String(savedBill._id || ""),
+        nextBillNo: operation.nextBillNo,
+      };
+    };
     const saveSale = async (attempt, batchDeductions = true) => {
       // Validation normalizes the body and its line items on each attempt.
       if (attempt > 0) req.body = structuredClone(originalBody);
@@ -13004,6 +13096,13 @@ app.post(
 
         items = [],
       } = req.body;
+
+      if (operationKey) {
+        const priorOperation = await SalesSaveOperation.findById(operationKey)
+          .session(session)
+          .lean();
+        if (priorOperation) return replayOperation(priorOperation, session);
+      }
 
       /* =====================================================
          BASIC VALIDATION
@@ -13422,48 +13521,77 @@ app.post(
           ? header[0].toObject()
           : header[0];
 
-      return {
-          success:
-            true,
-
-          message:
-            allowNegativeStock
-              ? "Sales saved successfully. Negative stock was allowed according to General Setup."
-              : "Sales saved successfully",
-
+      const response = {
+        success: true,
+        message: allowNegativeStock
+          ? "Sales saved successfully. Negative stock was allowed according to General Setup."
+          : "Sales saved successfully",
+        allowNegativeStock,
+        bill: savedBill,
+        data: { header: savedBill },
+        savedBillId: String(savedBill?._id || ""),
+        nextBillNo: assignedBillNo + 1,
+      };
+      if (operationKey) {
+        await SalesSaveOperation.create([{
+          _id: operationKey,
+          distributorId: req.auth.distributorId,
+          firmId: req.auth.firmId,
+          payloadHash,
+          salesBillId: savedBill._id,
           allowNegativeStock,
+          nextBillNo: assignedBillNo + 1,
+        }], { session });
+      }
 
-          bill:
-            savedBill,
-
-          data: {
-            header:
-              savedBill,
-          },
-
-          savedBillId:
-            String(
-              savedBill?._id ||
-              ""
-            ),
-
-          nextBillNo:
-            assignedBillNo + 1,
+      return {
+        ...response,
       };
     };
 
     try {
       let response;
       try {
-        response = await runRetryableTransaction(session, saveSale);
+        response = await runRetryableTransaction(session, saveSale, { maxAttempts: 100, maxElapsedMs: 60000 });
       } catch (error) {
         if (error !== salesStockBulkMismatch) throw error;
         // The previous transaction has been aborted. Recheck sequentially to
         // retain the specific stock error and its original line ordering.
-        response = await runRetryableTransaction(session, attempt => saveSale(attempt + 1, false));
+        response = await runRetryableTransaction(session, attempt => saveSale(attempt + 1, false), { maxAttempts: 100, maxElapsedMs: 60000 });
       }
       return res.status(201).json(response);
     } catch (error) {
+      const unknownCommit =
+        typeof error?.hasErrorLabel === "function"
+          ? error.hasErrorLabel("UnknownTransactionCommitResult")
+          : Array.isArray(error?.errorLabels) &&
+            error.errorLabels.includes("UnknownTransactionCommitResult");
+      const duplicateOperation =
+        operationKey &&
+        error.code === 11000 &&
+        error.keyValue?._id === operationKey;
+      if (operationKey && (unknownCommit || duplicateOperation)) {
+        try {
+          const committedOperation = await SalesSaveOperation.findById(operationKey)
+            .read("primary")
+            .readConcern("majority")
+            .lean();
+          if (committedOperation) {
+            return res.status(201).json(await replayOperation(committedOperation));
+          }
+        } catch (recoveryError) {
+          console.error("Sales save outcome recovery error:", recoveryError);
+        }
+        if (unknownCommit || duplicateOperation) {
+          return res.status(503).json({
+            success: false,
+            outcome: "unconfirmed",
+            operationId,
+            message: "The sales save outcome could not be confirmed. Check its status before retrying.",
+          });
+        }
+      }
+
       console.error(
         "Sales save error:",
         error
@@ -13478,6 +13606,7 @@ app.post(
             success:
               false,
 
+            ...(operationId && { outcome: "rejected" }),
             message:
               "This sales bill number already exists for this series",
           });
@@ -13506,17 +13635,19 @@ app.post(
         message.includes(
           "Product code"
         ) || error.code === "CREDIT_CONTROL_BLOCK";
+      const responseStatus =
+        error.statusCode || (isValidationError ? 400 : 500);
 
       return res
-        .status(
-          error.statusCode || (isValidationError
-            ? 400
-            : 500
-        ))
+        .status(responseStatus)
         .json({
           success:
             false,
 
+          ...(operationId && {
+            outcome: responseStatus < 500 ? "rejected" : "unconfirmed",
+            ...(responseStatus >= 500 && { operationId }),
+          }),
           message,
           code: error.code || "",
         });
@@ -13525,6 +13656,57 @@ app.post(
         .endSession();
     }
   }
+);
+app.get(
+  "/api/sales/save-status/:operationId",
+  ensureConnection,
+  securityRouter.authorizeRequest("SALES", "SALES_BILLING", "add"),
+  async (req, res) => {
+    const { operationId } = req.params;
+    if (!validSalesSaveOperationId(operationId)) {
+      return res.status(400).json({ success: false, message: "Invalid sales operation ID." });
+    }
+    const operation = await SalesSaveOperation.findById(
+      salesSaveOperationKey(req.auth, operationId)
+    )
+      .read("primary")
+      .readConcern("majority")
+      .lean();
+    if (!operation) {
+      return res.set("Cache-Control", "no-store").json({
+        success: true,
+        committed: false,
+      });
+    }
+    const bill = await SalesHeader.findOne({
+      _id: operation.salesBillId,
+      distributorId: req.auth.distributorId,
+      firmId: req.auth.firmId,
+    })
+      .read("primary")
+      .readConcern("majority")
+      .lean();
+    if (!bill) {
+      return res.status(500).json({
+        success: false,
+        committed: false,
+        message: "Committed sales operation is missing its invoice record.",
+      });
+    }
+    const savedBill = await SalesHeader.hydrate(bill).toObject();
+    return res.set("Cache-Control", "no-store").json({
+      success: true,
+      committed: true,
+      message: operation.allowNegativeStock
+        ? "Sales saved successfully. Negative stock was allowed according to General Setup."
+        : "Sales saved successfully",
+      allowNegativeStock: operation.allowNegativeStock,
+      bill: savedBill,
+      data: { header: savedBill },
+      savedBillId: String(savedBill._id || ""),
+      nextBillNo: operation.nextBillNo,
+    });
+  },
 );
 app.get(
   "/api/sales/einvoice-candidates",
@@ -19150,7 +19332,7 @@ app.post(
         );
       }
 
-      const cleanBills = Bills.map(
+      let cleanBills = Bills.map(
         (bill, index) => {
           const salesBillId = String(
             bill.SalesBillId ||
@@ -19275,7 +19457,8 @@ app.post(
         );
       }
 
-      await attachLoadBillItemSnapshots(cleanBills, billConditions, DistributorId, FirmId, session);
+      if (cleanBills.length !== Bills.length) throw Object.assign(new Error("Invalid selected invoice."), { statusCode: 409 });
+      cleanBills = await verifyLoadSelection({ bills: cleanBills, sales: SalesHeader, scope: { distributorId: req.auth.distributorId, firmId: req.auth.firmId }, session });
 
       const alreadyLoaded =
         await SalesHeader.findOne({
@@ -19479,12 +19662,16 @@ app.post(
         }
       );
 
-      await SalesHeader.updateMany(
+      const assignment = await SalesHeader.updateMany(
         {
-          distributorId: DistributorId,
-          firmId: FirmId,
+          distributorId: req.auth.distributorId,
+          firmId: req.auth.firmId,
+          _id: { $in: cleanBills.map((bill) => bill.SalesBillId) },
           isActive: true,
-          $or: billConditions,
+          IsLoaded: { $ne: true },
+          IsBillCancelled: { $ne: true },
+          BillStatus: { $not: /^cancelled$/i },
+          $or: [{ LoadNo: null }, { LoadNo: { $exists: false } }, { LoadNo: 0 }],
         },
         {
           $set: {
@@ -19498,6 +19685,9 @@ app.post(
         }
       );
 
+      if (assignment.matchedCount !== cleanBills.length || assignment.modifiedCount !== cleanBills.length) {
+        throw Object.assign(new Error("Invoice assignment changed. Refresh and retry."), { statusCode: 409 });
+      }
       await commitTransactionReliably(session);
 
       res.status(201).json({
@@ -19517,14 +19707,18 @@ app.post(
 
       const duplicateError =
         error?.code === 11000;
+      const writeConflictError =
+        error?.code === 112 || error?.cause?.code === 112;
 
       res
-        .status(duplicateError ? 409 : 500)
+        .status(error.statusCode || (duplicateError || writeConflictError ? 409 : 500))
         .json({
           success: false,
 
           message: duplicateError
             ? "This Load Series and Load No already exists."
+            : writeConflictError
+              ? "A selected invoice was assigned by another load. Refresh and retry."
             : error.message ||
             "Create Load save failed",
         });
@@ -22109,6 +22303,19 @@ const saveLoadSettlement = (mode) => async (req, res) => {
       const receiptJournals = [];
       const pendingCheques = [];
       const receiptAuditEvents = [];
+      const pendingReceipts = [];
+      const batchReceipts = newReceiptItems.length > 1 &&
+        canonicalReferences && invoicesById.size === newReceiptItems.length;
+      if (batchReceipts) {
+        const existingReceipts = await Receipt.find({
+          ...scope,
+          billSeries: newReceiptItems[0].billSeries,
+          billNo: { $in: newReceiptItems.map((item) => item.billNo) },
+        }).select("_id billNo").session(session).lean();
+        if (existingReceipts.length) {
+          throw Object.assign(new Error("A receipt already exists for one or more bills in this settlement."), { statusCode: 409 });
+        }
+      }
       for (const item of receiptItems) {
         const reference = `${item.billSeries}|${item.billNo}`;
         const previous = previousSnapshotByBill.get(reference);
@@ -22209,139 +22416,71 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         receiptNumberFloor = Math.max(receiptNumberFloor, receiptNumber);
         item.receiptNo = String(receiptNumber);
 
-        const receiptWrite = await Receipt.findOneAndUpdate(
-          {
-            _id: new mongoose.Types.ObjectId(), distributorId, firmId,
-          },
-          {
-            $set: {
-              distributorId, firmId, status: "POSTED",
-              receiptMode,
-              paymentMode: "",
-              upiId: item.upiId,
-              transactionNo: item.transactionNo,
-              partyId: invoice.PartyCode || item.partyCode || "",
-              firmName,
-
-              receiptDate:
-                item.receiptDate ||
-                settlementDate,
-
-              receiptSeries:
-                item.receiptSeries ||
-                "RC",
-
-              rno: receiptNumber,
-
-              billSeries:
-                item.billSeries,
-
-              billNo:
-                item.billNo,
-
-              billDate:
-                item.billDate,
-
-              partyName:
-                item.partyName,
-
-              salesman:
-                salesman,
-
-              salesmanId:
-                salesmanCode,
-
-              salesmanName,
-
-              narration:
-                item.receiptNarration ||
-                narration,
-
-              bankCode:
-                item.bankCode || "",
-
-              bankCash: receiptBankCash,
-              drawerBankId:
-                item.drawerBankId || "",
-              drawerBankName:
-                item.drawerBank || "",
-              loadSeries:
-                cleanLoadSeries,
-
-              loadNo:
-                cleanLoadNo,
-
-              receiptAmount:
-                Number(
-                  item.receiptAmount || 0
-                ),
-
-              chequeNo:
-                item.chequeNo || "",
-
-              chequeDate:
-                item.chequeDate || "",
-
-              micr:
-                item.micr || "",
-
-              receiptSource:
-                "SETTLE_LOAD",
-
-              addUser:
-                req.body.userName ||
-                "ADMIN",
-
-              receiptBills: [
-                {
-                  salesInvoiceId: String(invoice._id),
-                  trnSeries:
-                    item.billSeries,
-
-                  trnNo:
-                    item.billNo,
-
-                  trnDate:
-                    item.billDate,
-
-                  amount:
-                    item.originalBillAmount,
-
-                  adjustAmt:
-                    Number(
-                      item.receiptAmount ||
-                      0
-                    ),
-
-                  balanceAmt:
-                    Number(
-                      item.pendingAmount ||
-                      0
-                    ),
-
-                  nowAdjust:
-                    Number(
-                      item.receiptAmount ||
-                      0
-                    ),
-
-                  remark:
-                    item.receiptNarration ||
-                    "",
-                },
-              ],
-            },
-          },
-          {
-            upsert: true,
-            new: true,
-            session,
-            includeResultMetadata: true,
-          }
-        );
-        const savedReceipt = receiptWrite.value;
-        const newlyInsertedReceipt = receiptWrite.lastErrorObject?.updatedExisting === false &&
-          String(receiptWrite.lastErrorObject.upserted) === String(savedReceipt._id);
+        const receiptFields = {
+          distributorId, firmId, status: "POSTED",
+          receiptMode,
+          paymentMode: "",
+          upiId: item.upiId,
+          transactionNo: item.transactionNo,
+          partyId: invoice.PartyCode || item.partyCode || "",
+          firmName,
+          receiptDate: item.receiptDate || settlementDate,
+          receiptSeries: item.receiptSeries || "RC",
+          rno: receiptNumber,
+          billSeries: item.billSeries,
+          billNo: item.billNo,
+          billDate: item.billDate,
+          partyName: item.partyName,
+          salesman,
+          salesmanId: salesmanCode,
+          salesmanName,
+          narration: item.receiptNarration || narration,
+          bankCode: item.bankCode || "",
+          bankCash: receiptBankCash,
+          drawerBankId: item.drawerBankId || "",
+          drawerBankName: item.drawerBank || "",
+          loadSeries: cleanLoadSeries,
+          loadNo: cleanLoadNo,
+          receiptAmount: Number(item.receiptAmount || 0),
+          chequeNo: item.chequeNo || "",
+          chequeDate: item.chequeDate || "",
+          micr: item.micr || "",
+          receiptSource: "SETTLE_LOAD",
+          addUser: req.body.userName || "ADMIN",
+          receiptBills: [{
+            salesInvoiceId: String(invoice._id),
+            trnSeries: item.billSeries,
+            trnNo: item.billNo,
+            trnDate: item.billDate,
+            amount: item.originalBillAmount,
+            adjustAmt: Number(item.receiptAmount || 0),
+            balanceAmt: Number(item.pendingAmount || 0),
+            nowAdjust: Number(item.receiptAmount || 0),
+            remark: item.receiptNarration || "",
+          }],
+        };
+        let savedReceipt;
+        let newlyInsertedReceipt;
+        if (batchReceipts) {
+          const createdAt = new Date();
+          savedReceipt = new Receipt({ ...receiptFields, __v: 0, createdAt, updatedAt: createdAt });
+          pendingReceipts.push(savedReceipt);
+          newlyInsertedReceipt = true;
+        } else {
+          const receiptWrite = await Receipt.findOneAndUpdate(
+            { _id: new mongoose.Types.ObjectId(), distributorId, firmId },
+            { $set: receiptFields },
+            {
+              upsert: true,
+              new: true,
+              session,
+              includeResultMetadata: true,
+            }
+          );
+          savedReceipt = receiptWrite.value;
+          newlyInsertedReceipt = receiptWrite.lastErrorObject?.updatedExisting === false &&
+            String(receiptWrite.lastErrorObject.upserted) === String(savedReceipt._id);
+        }
         if (!newlyInsertedReceipt) await flushNewReceiptCheques(pendingCheques, session);
         await createHeldChequeInstrument(req, savedReceipt, session, {
           validatedHouseBanks,
@@ -22362,6 +22501,13 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         receiptAuditEvents.push(prepareAuditEvent(req, {
           entityType: "RECEIPT", entityId: String(savedReceipt._id), action: "CREATE", after: savedReceipt.toObject(),
         }));
+      }
+      if (pendingReceipts.length) {
+        const insertedReceipts = await Receipt.insertMany(pendingReceipts, { ordered: true, session });
+        if (insertedReceipts.length !== pendingReceipts.length ||
+            insertedReceipts.some((receipt, index) => String(receipt._id) !== String(pendingReceipts[index]._id))) {
+          throw new Error("Incomplete settlement receipt batch.");
+        }
       }
       await flushNewReceiptCheques(pendingCheques, session);
       await postSettlementReceiptJournals(scope, receiptJournals, session);
@@ -24336,6 +24482,26 @@ const DebitNote =
     debitNoteSchema
   );
 
+const noteSaveOperationSchema = new mongoose.Schema(
+  {
+    _id: { type: String },
+    distributorId: { type: String, required: true },
+    firmId: { type: String, required: true },
+    noteType: { type: String, required: true, enum: ["CREDIT_NOTE", "DEBIT_NOTE"] },
+    payloadHash: { type: String, required: true },
+    noteId: { type: mongoose.Schema.Types.ObjectId, required: true },
+  },
+  { timestamps: true, collection: "T_NoteSaveOperation" }
+);
+const NoteSaveOperation =
+  mongoose.models.T_NoteSaveOperation ||
+  mongoose.model("T_NoteSaveOperation", noteSaveOperationSchema);
+const noteSaveOperationKey = (auth, noteType, operationId) =>
+  JSON.stringify([auth.distributorId, auth.firmId, noteType, operationId]);
+const validNoteSaveOperationId = (value) =>
+  typeof value === "string" &&
+  /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value);
+
 app.use(
   "/api/reports",
   ensureConnection,
@@ -24635,12 +24801,12 @@ const applyDebitNoteStockMovement =
     direction,
     session,
   }) => {
+    const grouped = new Map();
     for (const item of items) {
       const stockModel =
         getDebitStockModel(
           item.TRN
         );
-
       const quantity =
         debitNumber(
           item.totalStockQty ??
@@ -24649,143 +24815,120 @@ const applyDebitNoteStockMovement =
             debitNumber(item.Free)
           )
         );
-
       const stockFilter = {
         distributorId,
         firmId,
-
         GDCode:
           gdCode,
-
         ProdCode:
           item.ProductCode,
-
         Batch:
           item.Batch || ".",
-
         MRP:
           debitNumber(item.MRP),
       };
+      const key = `${stockModel.modelName}\u0000${gdCode}\u0000${item.ProductCode}\u0000${item.Batch || "."}\u0000${debitNumber(item.MRP)}`;
+      const existing = grouped.get(key);
+      if (existing) existing.quantity += quantity * (direction < 0 ? -1 : 1);
+      else grouped.set(key, { stockModel, stockFilter, item, quantity: quantity * (direction < 0 ? -1 : 1) });
+    }
 
-      /*
-      * Saving Debit Note subtracts stock.
-      */
+    if (grouped.size === 0) return [];
+
+    const groupedByModel = new Map();
+    for (const entry of grouped.values()) {
+      if (!groupedByModel.has(entry.stockModel)) groupedByModel.set(entry.stockModel, []);
+      groupedByModel.get(entry.stockModel).push(entry);
+    }
+
+    for (const [stockModel, entries] of groupedByModel) {
       if (direction < 0) {
-        const result =
-          await stockModel.updateOne(
-            {
-              ...stockFilter,
-
-              Qty: {
-                $gte:
-                  quantity,
-              },
-            },
-            {
-              $inc: {
-                Qty:
-                  -quantity,
-              },
-            },
-            {
-              session,
-            }
-          );
-
-        if (
-          result.modifiedCount !== 1
-        ) {
-          const current =
-            await stockModel.findOne(
-              stockFilter
-            )
-              .session(session)
-              .lean();
-
-          const available =
-            debitNumber(
-              current?.Qty
-            );
-
-          throw new Error(
-            `Insufficient stock for ${item.ProductCode
-            }, batch ${item.Batch
-            }. Available: ${available
-            }, required: ${quantity
-            }.`
-          );
-        }
-      } else {
-        /*
-        * Delete/update reversal restores stock.
-        */
-        await stockModel.findOneAndUpdate(
-          stockFilter,
-          {
-            $setOnInsert: {
-              distributorId,
-              firmId,
-              firmName,
-
-              GDCode:
-                gdCode,
-
-              ProdCode:
-                item.ProductCode,
-
-              Batch:
-                item.Batch || ".",
-
-              MRP:
-                debitNumber(
-                  item.MRP
-                ),
-            },
-
-            $set: {
-              PRate:
-                debitNumber(
-                  item.PRate
-                ),
-
-              SRate:
-                debitNumber(
-                  item.Rate
-                ),
-
-              BoxPack:
-                debitNumber(
-                  item.BoxPack
-                ) || 1,
-
-              InBoxPack:
-                debitNumber(
-                  item.InBoxPack
-                ) || 1,
-
-              IsLocked:
-                "N",
-            },
-
-            $inc: {
-              Qty:
-                quantity,
-            },
-          },
-          {
-            upsert:
-              true,
-
-            new:
-              true,
-
-            session,
+        const rows = await stockModel.find({ $or: entries.map((entry) => entry.stockFilter) }).session(session).lean();
+        const rowsByKey = new Map(rows.map((row) => [
+          `${String(row.GDCode || "")}\u0000${String(row.ProdCode || "")}\u0000${String(row.Batch || ".")}\u0000${debitNumber(row.MRP)}`,
+          row,
+        ]));
+        for (const entry of entries) {
+          const rowKey = `${String(entry.stockFilter.GDCode || "")}\u0000${String(entry.stockFilter.ProdCode || "")}\u0000${String(entry.stockFilter.Batch || ".")}\u0000${debitNumber(entry.stockFilter.MRP)}`;
+          const available = debitNumber(rowsByKey.get(rowKey)?.Qty);
+          const required = Math.abs(entry.quantity);
+          if (available < required) {
+            throw new Error(`Insufficient stock for ${entry.item.ProductCode}, batch ${entry.item.Batch || "."}. Available: ${available}, required: ${required}.`);
           }
-        );
+        }
+      }
+
+      const operations = entries.map((entry) => direction < 0
+        ? {
+          updateOne: {
+            filter: { ...entry.stockFilter, Qty: { $gte: Math.abs(entry.quantity) } },
+            update: { $inc: { Qty: entry.quantity } },
+          },
+        }
+        : {
+          updateOne: {
+            filter: entry.stockFilter,
+            update: {
+              $setOnInsert: {
+                distributorId,
+                firmId,
+                firmName,
+                GDCode: gdCode,
+                ProdCode: entry.item.ProductCode,
+                Batch: entry.item.Batch || ".",
+                MRP: debitNumber(entry.item.MRP),
+              },
+              $set: {
+                PRate: debitNumber(entry.item.PRate),
+                SRate: debitNumber(entry.item.Rate),
+                BoxPack: debitNumber(entry.item.BoxPack) || 1,
+                InBoxPack: debitNumber(entry.item.InBoxPack) || 1,
+                IsLocked: "N",
+              },
+              $inc: { Qty: entry.quantity },
+            },
+            upsert: true,
+            setDefaultsOnInsert: true,
+          },
+        });
+
+      const result = await stockModel.bulkWrite(operations, { session, ordered: true });
+      if (direction < 0
+        ? result.modifiedCount !== operations.length
+        : result.matchedCount + result.upsertedCount !== operations.length) {
+        throw new Error(direction < 0
+          ? "Unable to apply Debit Note stock movements."
+          : "Unable to reverse Debit Note stock movements.");
       }
     }
   };
 
+
+app.get(
+  "/api/debit-note/save-status/:operationId",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "DEBIT_NOTE", "add"),
+  async (req, res) => {
+    const { operationId } = req.params;
+    if (!validNoteSaveOperationId(operationId)) {
+      return res.status(400).json({ success: false, committed: false, message: "Invalid operation ID." });
+    }
+    const operationKey = noteSaveOperationKey(req.auth, "DEBIT_NOTE", operationId);
+    const operation = await NoteSaveOperation.findById(operationKey).lean();
+    if (!operation) {
+      return res.json({ success: true, committed: false });
+    }
+    const note = await DebitNote.findOne({
+      _id: operation.noteId,
+      distributorId: req.auth.distributorId,
+      firmId: req.auth.firmId,
+      isActive: true,
+    }).lean();
+    return res.json(note
+      ? { success: true, committed: true, data: note, replayed: true }
+      : { success: true, committed: false });
+  }
+);
 
 app.get(
   "/api/debit-note/next-no",
@@ -25595,6 +25738,34 @@ app.post(
     try {
       session.startTransaction();
 
+      const operationId = req.get("Idempotency-Key");
+      if (operationId !== undefined && !validNoteSaveOperationId(operationId)) {
+        await session.abortTransaction();
+        return res.status(400).json({ success: false, message: "Invalid Debit Note operation ID.", outcome: "rejected" });
+      }
+      const operationKey = operationId && noteSaveOperationKey(req.auth, "DEBIT_NOTE", operationId);
+      const payloadHash = operationKey &&
+        crypto.createHash("sha256").update(JSON.stringify(req.body ?? null)).digest("hex");
+      if (operationKey) {
+        const existingOperation = await NoteSaveOperation.findById(operationKey).session(session).lean();
+        if (existingOperation) {
+          if (existingOperation.payloadHash !== payloadHash) {
+            await session.abortTransaction();
+            return res.status(409).json({ success: false, message: "This operation key was already used with a different Debit Note payload.", outcome: "rejected" });
+          }
+          const existingNote = await DebitNote.findOne({
+            _id: existingOperation.noteId,
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            isActive: true,
+          }).session(session);
+          if (existingNote) {
+            await session.commitTransaction();
+            return res.status(200).json({ success: true, data: existingNote, replayed: true });
+          }
+        }
+      }
+
       const distributorId = String(req.auth.distributorId || "").trim();
 
       const firmId = String(req.auth.firmId || "").trim();
@@ -25816,6 +25987,19 @@ app.post(
         direction: -1, userId: req.auth.userId, session,
       });
       await writeAuditEvent(req, { entityType: "DEBIT_NOTE", entityId: String(created[0]._id), action: "CREATE", after: created[0].toObject() }, session);
+      if (operationKey) {
+        await NoteSaveOperation.updateOne(
+          { _id: operationKey },
+          { $setOnInsert: {
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            noteType: "DEBIT_NOTE",
+            payloadHash,
+            noteId: created[0]._id,
+          } },
+          { upsert: true, session }
+        );
+      }
 
       await commitTransactionReliably(session);
 
@@ -26490,12 +26674,13 @@ const applyCreditNoteStockMovement =
     session,
     preventNegative = true,
   }) => {
+    const grouped = new Map();
+
     for (const item of items) {
       const stockModel =
         getCreditNoteStockModel(
           item.TRN
         );
-
       const movementQty =
         creditNoteNumber(
           item.totalStockQty ??
@@ -26504,171 +26689,104 @@ const applyCreditNoteStockMovement =
             creditNoteNumber(item.Free)
           )
         ) * direction;
-
       const stockFilter = {
         distributorId,
         firmId,
-
         GDCode:
           gdCode,
-
         ProdCode:
           item.ProductCode,
-
         Batch:
           item.Batch || ".",
-
         MRP:
           creditNoteNumber(item.MRP),
       };
+      const key =
+        `${stockModel.modelName}\u0000${gdCode}\u0000${item.ProductCode}\u0000${item.Batch || "."}\u0000${creditNoteNumber(item.MRP)}`;
 
-      /*
-      * Reversing a Credit Note subtracts stock.
-      * Do not allow that reversal to make stock negative.
-      */
-      if (
-        direction < 0 &&
-        preventNegative
-      ) {
-        const existingStock =
-          await stockModel.findOne(
-            stockFilter
-          )
-            .session(session)
-            .lean();
+      const existing = grouped.get(key);
+      if (existing) {
+        existing.movementQty += movementQty;
+      } else {
+        grouped.set(key, { stockModel, stockFilter, item, movementQty });
+      }
+    }
 
-        if (!existingStock) {
-          throw new Error(
-            `Stock row not found for ${item.ProductCode
-            }, batch ${item.Batch || "."
-            }, MRP ${item.MRP
-            }.`
-          );
-        }
+    if (grouped.size === 0) return [];
 
-        const availableQty =
-          creditNoteNumber(
-            existingStock.Qty
-          );
+    if (direction < 0 && preventNegative) {
+      for (const model of new Set([...grouped.values()].map((entry) => entry.stockModel))) {
+        const filters = [...grouped.values()]
+          .filter((entry) => entry.stockModel === model)
+          .map((entry) => entry.stockFilter);
+        const rows = await model.find({ $or: filters }).session(session).lean();
+        const rowsByKey = new Map(rows.map((row) => [
+          `${String(row.GDCode || "")}\u0000${String(row.ProdCode || "")}\u0000${String(row.Batch || ".")}\u0000${creditNoteNumber(row.MRP)}`,
+          row,
+        ]));
 
-        const requiredQty =
-          Math.abs(
-            movementQty
-          );
-
-        if (
-          availableQty <
-          requiredQty
-        ) {
-          throw new Error(
-            `Cannot reverse Credit Note for ${item.ProductCode
-            }. Available stock is ${availableQty
-            }, but ${requiredQty
-            } is required.`
-          );
+        for (const entry of [...grouped.values()].filter((candidate) => candidate.stockModel === model)) {
+          const rowKey = `${String(entry.stockFilter.GDCode || "")}\u0000${String(entry.stockFilter.ProdCode || "")}\u0000${String(entry.stockFilter.Batch || ".")}\u0000${creditNoteNumber(entry.stockFilter.MRP)}`;
+          const existingStock = rowsByKey.get(rowKey);
+          if (!existingStock) {
+            throw new Error(`Stock row not found for ${entry.item.ProductCode}, batch ${entry.item.Batch || "."}, MRP ${entry.item.MRP}.`);
+          }
+          const requiredQty = Math.abs(entry.movementQty);
+          if (creditNoteNumber(existingStock.Qty) < requiredQty) {
+            throw new Error(`Cannot reverse Credit Note for ${entry.item.ProductCode}. Available stock is ${creditNoteNumber(existingStock.Qty)}, but ${requiredQty} is required.`);
+          }
         }
       }
+    }
 
-      if (direction > 0) {
-        await stockModel.findOneAndUpdate(
-          stockFilter,
-          {
-            $setOnInsert: {
-              distributorId,
-              firmId,
-              firmName,
+    const groupedByModel = new Map();
+    for (const entry of grouped.values()) {
+      if (!groupedByModel.has(entry.stockModel)) groupedByModel.set(entry.stockModel, []);
+      groupedByModel.get(entry.stockModel).push(entry);
+    }
 
-              GDCode:
-                gdCode,
-
-              ProdCode:
-                item.ProductCode,
-
-              Batch:
-                item.Batch || ".",
-
-              MRP:
-                creditNoteNumber(
-                  item.MRP
-                ),
+    for (const [stockModel, entries] of groupedByModel) {
+      const modelOperations = entries.map((entry) => direction > 0
+        ? {
+          updateOne: {
+            filter: entry.stockFilter,
+            update: {
+              $setOnInsert: {
+                distributorId,
+                firmId,
+                firmName,
+                GDCode: gdCode,
+                ProdCode: entry.item.ProductCode,
+                Batch: entry.item.Batch || ".",
+                MRP: creditNoteNumber(entry.item.MRP),
+              },
+              $set: {
+                PRate: creditNoteNumber(entry.item.PRate),
+                SRate: creditNoteNumber(entry.item.Rate),
+                BoxPack: creditNoteNumber(entry.item.BoxPack) || 1,
+                InBoxPack: creditNoteNumber(entry.item.InBoxPack) || 1,
+                IsLocked: "N",
+              },
+              $inc: { Qty: entry.movementQty },
             },
-
-            $set: {
-              PRate:
-                creditNoteNumber(
-                  item.PRate
-                ),
-
-              SRate:
-                creditNoteNumber(
-                  item.Rate
-                ),
-
-              BoxPack:
-                creditNoteNumber(
-                  item.BoxPack
-                ) || 1,
-
-              InBoxPack:
-                creditNoteNumber(
-                  item.InBoxPack
-                ) || 1,
-
-              IsLocked:
-                "N",
-            },
-
-            $inc: {
-              Qty:
-                movementQty,
-            },
+            upsert: true,
+            setDefaultsOnInsert: true,
           },
-          {
-            upsert:
-              true,
-
-            new:
-              true,
-
-            session,
-
-            setDefaultsOnInsert:
-              true,
-          }
-        );
-      } else {
-        const result =
-          await stockModel.updateOne(
-            {
-              ...stockFilter,
-
-              Qty: {
-                $gte:
-                  Math.abs(
-                    movementQty
-                  ),
-              },
-            },
-            {
-              $inc: {
-                Qty:
-                  movementQty,
-              },
-            },
-            {
-              session,
-            }
-          );
-
-        if (
-          result.modifiedCount !== 1
-        ) {
-          throw new Error(
-            `Unable to reverse stock for ${item.ProductCode
-            }, batch ${item.Batch || "."
-            }.`
-          );
         }
+        : {
+          updateOne: {
+            filter: { ...entry.stockFilter, Qty: { $gte: Math.abs(entry.movementQty) } },
+            update: { $inc: { Qty: entry.movementQty } },
+          },
+        });
+      if (modelOperations.length === 0) continue;
+      const result = await stockModel.bulkWrite(modelOperations, { session, ordered: true });
+      if (direction > 0
+        ? result.matchedCount + result.upsertedCount !== modelOperations.length
+        : result.modifiedCount !== modelOperations.length) {
+        throw new Error(direction > 0
+          ? "Unable to apply Credit Note stock movements."
+          : "Unable to reverse Credit Note stock movements.");
       }
     }
   };
@@ -26890,6 +27008,32 @@ app.get("/api/credit-note/sales-bill", ensureConnection, async (req, res) => {
     });
   }
 });
+app.get(
+  "/api/credit-note/save-status/:operationId",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "CREDIT_NOTE", "add"),
+  async (req, res) => {
+    const { operationId } = req.params;
+    if (!validNoteSaveOperationId(operationId)) {
+      return res.status(400).json({ success: false, committed: false, message: "Invalid operation ID." });
+    }
+    const operationKey = noteSaveOperationKey(req.auth, "CREDIT_NOTE", operationId);
+    const operation = await NoteSaveOperation.findById(operationKey).lean();
+    if (!operation) {
+      return res.json({ success: true, committed: false });
+    }
+    const note = await CreditNote.findOne({
+      _id: operation.noteId,
+      distributorId: req.auth.distributorId,
+      firmId: req.auth.firmId,
+      isActive: true,
+    }).lean();
+    return res.json(note
+      ? { success: true, committed: true, data: note, replayed: true }
+      : { success: true, committed: false });
+  }
+);
+
 // Get next credit note bill number
 app.get("/api/credit-note/next-bill-no", ensureConnection, async (req, res) => {
   try {
@@ -26947,6 +27091,34 @@ app.post(
 
     try {
       session.startTransaction();
+
+      const operationId = req.get("Idempotency-Key");
+      if (operationId !== undefined && !validNoteSaveOperationId(operationId)) {
+        await session.abortTransaction();
+        return res.status(400).json({ success: false, message: "Invalid Credit Note operation ID.", outcome: "rejected" });
+      }
+      const operationKey = operationId && noteSaveOperationKey(req.auth, "CREDIT_NOTE", operationId);
+      const payloadHash = operationKey &&
+        crypto.createHash("sha256").update(JSON.stringify(req.body ?? null)).digest("hex");
+      if (operationKey) {
+        const existingOperation = await NoteSaveOperation.findById(operationKey).session(session).lean();
+        if (existingOperation) {
+          if (existingOperation.payloadHash !== payloadHash) {
+            await session.abortTransaction();
+            return res.status(409).json({ success: false, message: "This operation key was already used with a different Credit Note payload.", outcome: "rejected" });
+          }
+          const existingNote = await CreditNote.findOne({
+            _id: existingOperation.noteId,
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            isActive: true,
+          }).session(session);
+          if (existingNote) {
+            await session.commitTransaction();
+            return res.status(200).json({ success: true, data: existingNote, replayed: true });
+          }
+        }
+      }
 
       const distributorId = String(req.auth.distributorId || "").trim();
 
@@ -27425,87 +27597,15 @@ app.post(
       * GDR -> MAS_STOCK    -> increase
       * DGR -> MAS_DAMSTOCK -> increase
       */
-      for (
-        const item of
-        normalizedItems
-      ) {
-        const stockModel =
-          item.TRN === "DGR"
-            ? DamStock
-            : Stock;
-
-        const stockFilter = {
-          distributorId,
-          firmId,
-
-          GDCode:
-            gdCode,
-
-          ProdCode:
-            item.ProductCode,
-
-          Batch:
-            item.Batch,
-
-          MRP:
-            item.MRP,
-        };
-
-        const stockUpdate = {
-          $setOnInsert: {
-            distributorId,
-            firmId,
-            firmName,
-
-            GDCode:
-              gdCode,
-
-            ProdCode:
-              item.ProductCode,
-
-            Batch:
-              item.Batch,
-
-            MRP:
-              item.MRP,
-
-
-          },
-
-          $set: {
-            PRate:
-              item.PRate,
-
-            SRate:
-              item.Rate,
-
-            BoxPack:
-              item.BoxPack,
-
-            InBoxPack:
-              item.InBoxPack,
-
-            IsLocked:
-              "N",
-          },
-
-          $inc: {
-            Qty:
-              item.totalStockQty,
-          },
-        };
-
-        await stockModel.findOneAndUpdate(
-          stockFilter,
-          stockUpdate,
-          {
-            upsert: true,
-            new: true,
-            session,
-            setDefaultsOnInsert: true,
-          }
-        );
-      }
+      await applyCreditNoteStockMovement({
+        items: normalizedItems,
+        distributorId,
+        firmId,
+        firmName,
+        gdCode,
+        direction: 1,
+        session,
+      });
 
       /*
       * Update Sales Bill only when it already
@@ -27573,6 +27673,19 @@ app.post(
         direction: 1, userId: req.auth.userId, session,
       });
       await writeAuditEvent(req, { entityType: "CREDIT_NOTE", entityId: String(createdCreditNotes[0]._id), action: "CREATE", after: createdCreditNotes[0].toObject() }, session);
+      if (operationKey) {
+        await NoteSaveOperation.updateOne(
+          { _id: operationKey },
+          { $setOnInsert: {
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            noteType: "CREDIT_NOTE",
+            payloadHash,
+            noteId: createdCreditNotes[0]._id,
+          } },
+          { upsert: true, session }
+        );
+      }
 
       await commitTransactionReliably(session);
 
@@ -33386,24 +33499,32 @@ app.get(
             continue;
           }
 
-          const qty = toNumber(
+          const enteredQty = toNumber(
             getItemValue(item, "qty", "Qty", "quantity", "Quantity")
           );
 
-          const freeQty = toNumber(
+          const enteredFreeQty = toNumber(
             getItemValue(item, "free", "Free", "freeQty", "FreeQty")
           );
 
-          const rate = toNumber(
+          // Reports and stock ledgers use the persisted basic-unit quantity.
+          const qty = toNumber(item.salesUnitBasis?.basicQuantity, enteredQty);
+          const freeQty = toNumber(item.salesUnitBasis?.freeBasicQuantity, enteredFreeQty);
+
+          const enteredRate = toNumber(
             getItemValue(item, "rate", "Rate", "salesRate", "SalesRate", "sRate", "SRate")
           );
+          const rate = item.salesUnitBasis?.rateBasis === "SELECTED" && Number(item.salesUnitBasis?.factor) > 0
+            ? enteredRate / Number(item.salesUnitBasis.factor)
+            : enteredRate;
 
           const mrp = toNumber(
             getItemValue(item, "mrp", "MRP")
           );
 
           const financialValues = getPartySalesDetailValues(item);
-          const grossAmount = financialValues.grossAmount || qty * rate;
+          const billedQty = item.salesUnitBasis?.rateBasis === "SELECTED" ? enteredQty : qty;
+          const grossAmount = financialValues.grossAmount || billedQty * enteredRate;
           const netAmount = financialValues.netAmount;
 
           const weight = toNumber(
@@ -33440,7 +33561,9 @@ app.get(
             PartyName: bill.PartyName || "",
             productCode,
             productName,
-            Rate: rate,
+            Rate: item.salesUnitBasis?.rateBasis === "SELECTED" && item.salesUnitBasis?.factor
+              ? rate / Number(item.salesUnitBasis.factor)
+              : rate,
             MRP: mrp,
             Qty: qty,
             FreeQty: freeQty,
@@ -33487,8 +33610,8 @@ app.get(
             productName: String(getItemValue(item, "productName", "ProductName", "prodName", "ProdName", "name") || lineValues.localProduct || "").trim(),
             Rate: lineValues.billRate,
             MRP: toNumber(getItemValue(item, "mrp", "MRP"), item?.selectedBatch?.mrp, item?.selectedBatch?.MRP),
-            Qty: -quantity,
-            FreeQty: -freeQuantity,
+            Qty: -toNumber(item.salesUnitBasis?.basicQuantity, quantity),
+            FreeQty: -toNumber(item.salesUnitBasis?.freeBasicQuantity, freeQuantity),
             AMT: -lineValues.grossAmount,
             NetAmount: -lineValues.netAmount,
             CreditNoteAmount: lineValues.netAmount,
@@ -33981,17 +34104,15 @@ app.get(
             item.selectedBatch?.SRate
           );
 
-          const qty = toNumber(
-            getItemValue(item, "qty", "Qty", "quantity", "Quantity")
-          );
+          const enteredQty = toNumber(getItemValue(item, "qty", "Qty", "quantity", "Quantity"));
+          const enteredFreeQty = toNumber(getItemValue(item, "free", "Free", "freeQty", "FreeQty"));
+          const qty = toNumber(item.salesUnitBasis?.basicQuantity, enteredQty);
+          const freeQty = toNumber(item.salesUnitBasis?.freeBasicQuantity, enteredFreeQty);
 
-          const freeQty = toNumber(
-            getItemValue(item, "free", "Free", "freeQty", "FreeQty")
-          );
-
+          const billedQty = item.salesUnitBasis?.rateBasis === "SELECTED" ? enteredQty : qty;
           const grossAmount = toNumber(
             getItemValue(item, "grossAmount", "GrossAmount", "grossAmt", "GrossAmt", "amount", "Amount", "AMT"),
-            qty * rate
+            billedQty * rate
           );
 
           const tprDiscount = toNumber(getItemValue(item, "tprAmt", "TPRAmt", "tprAmount", "TPRAmount"));
@@ -34248,8 +34369,10 @@ app.get(
                 resolveProductCompanyCode(candidate) === resolvedCompanyCode
               ) ||
               (productCandidates.length === 1 ? productCandidates[0] : {});
-            const qty = toNumber(getItemValue(item, "qty", "Qty", "quantity", "Quantity"));
-            const freeQty = toNumber(getItemValue(item, "free", "Free", "freeQty", "FreeQty"));
+            const enteredQty = toNumber(getItemValue(item, "qty", "Qty", "quantity", "Quantity"));
+            const enteredFreeQty = toNumber(getItemValue(item, "free", "Free", "freeQty", "FreeQty"));
+            const qty = toNumber(item.salesUnitBasis?.basicQuantity, enteredQty);
+            const freeQty = toNumber(item.salesUnitBasis?.freeBasicQuantity, enteredFreeQty);
             const starAmount = toNumber(getItemValue(item, "starAmt", "StarAmt", "starAmount", "StarAmount", "StarProdLevel"));
             const discount = toNumber(getItemValue(item, "discount", "Discount", "discountAmount", "DiscountAmount", "discAmount", "DiscAmount", "discAmt", "DiscAmt"));
             resultData.push({
@@ -34261,7 +34384,9 @@ app.get(
               LocalProduct: productMaster.localProduct || productMaster.LocalProduct || "",
               Batch: String(getItemValue(item, "batchNo", "BatchNo", "batch", "Batch") || item.selectedBatch?.batchNo || item.selectedBatch?.Batch || ""),
               MRP: toNumber(getItemValue(item, "mrp", "MRP"), item.selectedBatch?.mrp, item.selectedBatch?.MRP),
-              Rate: values.billRate,
+              Rate: item.salesUnitBasis?.rateBasis === "SELECTED" && Number(item.salesUnitBasis?.factor) > 0
+                ? values.billRate / Number(item.salesUnitBasis.factor)
+                : values.billRate,
               Qty: -qty,
               FreeQty: -freeQty,
               Amount: -values.grossAmount,
@@ -34911,6 +35036,17 @@ app.get('/api/reports/company-wise-purchase', securityRouter.authorizeRequest("R
     const purchaseBills = await PurchaseHeader.find(purchaseFilter)
       .sort({ invoiceDate: -1, vouSer: 1, vouNo: 1 })
       .lean();
+    const purchaseReturns = String(withCreditNote).toLowerCase() === "yes"
+      ? await DebitNote.find({
+          ...tenantFilter,
+          isActive: { $ne: false },
+          Status: { $ne: "CANCELLED" },
+          VDate: { $gte: fromDate, $lte: toDate },
+          ...(companyCode ? { CompanyCode: companyCode } : {}),
+          ...(selectedSupplierCodes ? { PartyCode: { $in: String(selectedSupplierCodes).split(",").map((code) => code.trim()).filter(Boolean) } } : {}),
+          ...(selectedGodownCodes ? { GDCode: { $in: String(selectedGodownCodes).split(",").map((code) => code.trim()).filter(Boolean) } } : {}),
+        }).lean()
+      : [];
     const supplierCodes = [...new Set(purchaseBills.map((bill) => String(bill.supplierCode || "").trim()).filter(Boolean))];
     const [companies, suppliers, godowns] = await Promise.all([
       Company.find(tenantFilter).select("companyCode companyName").lean(),
@@ -34936,12 +35072,16 @@ app.get('/api/reports/company-wise-purchase', securityRouter.authorizeRequest("R
           freeQty,
           purchaseRate,
           grossAmount,
-          discount: Number(item.discount ?? item.Discount ?? item.discountAmount ?? item.DiscountAmount ?? 0) || 0,
+          discount: String(includeDiscount).toLowerCase() === "yes"
+            ? Number(item.discount ?? item.Discount ?? item.discountAmount ?? item.DiscountAmount ?? 0) || 0
+            : 0,
           discountPercent: Number(item.discountPercent ?? item.DiscountPercent ?? 0) || 0,
           taxableAmount: Number(item.taxableAmount ?? item.TaxableAmount ?? item.taxable ?? item.Taxable ?? grossAmount) || 0,
-          taxAmount,
-          taxPercent: Number(item.gst ?? item.GST ?? item.gstPercent ?? item.GSTPercent ?? 0) || 0,
-          netAmount: Number(item.netAmount ?? item.NetAmount ?? item.amount ?? item.Amount ?? grossAmount + taxAmount) || 0,
+          taxAmount: String(includeTax).toLowerCase() === "yes" ? taxAmount : 0,
+          taxPercent: String(includeTax).toLowerCase() === "yes" ? Number(item.gst ?? item.GST ?? item.gstPercent ?? item.GSTPercent ?? 0) || 0 : 0,
+          netAmount: (Number(item.netAmount ?? item.NetAmount ?? item.amount ?? item.Amount ?? grossAmount + taxAmount) || 0)
+            - (String(includeTax).toLowerCase() === "yes" ? 0 : taxAmount)
+            - (String(includeDiscount).toLowerCase() === "yes" ? 0 : Number(item.discount ?? item.Discount ?? item.discountAmount ?? item.DiscountAmount ?? 0) || 0),
         };
       });
       const billCompany = String(bill.companyCode || bill.company || "").trim();
@@ -35059,6 +35199,53 @@ app.get('/api/reports/company-wise-purchase', securityRouter.authorizeRequest("R
     } else if (orderBy === 'netAmount') {
       rows.sort((a, b) => (b.NetAmount || 0) - (a.NetAmount || 0));
     }
+
+    purchaseReturns.forEach((note, noteIndex) => {
+      const selectedSupplierCodes = String(req.query.selectedSupplierCodes || "").split(",").map((code) => code.trim()).filter(Boolean);
+      if (selectedSupplierCodes.length && !selectedSupplierCodes.includes(String(note.PartyCode || ""))) return;
+      const noteItems = Array.isArray(note.items) ? note.items : [];
+      if (reportLevel === "summary") {
+        const companyName = String(note.CompanyCode || "");
+        const summary = rows.find((row) =>
+          String(row.SupplierCode || "") === String(note.PartyCode || "") &&
+          (String(row.CompanyCode || "") === companyName || !companyName)
+        );
+        if (!summary) return;
+        noteItems.forEach((item) => {
+          summary.TotalQty -= Math.abs(Number(item.Qty ?? item.qty ?? item.quantity ?? 0));
+          summary.TotalFreeQty -= Math.abs(Number(item.Free ?? item.free ?? item.FreeQty ?? 0));
+          summary.TotalGrossAmount -= Math.abs(Number(item.amount ?? item.Amount ?? item.grossAmount ?? 0));
+          summary.TotalTaxAmount -= String(includeTax).toLowerCase() === "yes"
+            ? Math.abs(Number(item.gstAmount ?? item.GSTAmount ?? item.VatAmt ?? 0)) : 0;
+          summary.TotalNetAmount -= Math.abs(Number(item.netAmount ?? item.NetAmount ?? item.amount ?? item.Amount ?? 0));
+        });
+        return;
+      }
+      noteItems.forEach((item, itemIndex) => {
+        rows.push({
+          SrNo: rows.length + 1,
+          BillDate: note.VDate || "",
+          BillSeries: note.DebitNoteSeries || "",
+          BillNo: note.DebitNoteNo ?? "",
+          SupplierCode: note.PartyCode || "",
+          SupplierName: note.PartyName || "",
+          ProductCode: item.ProductCode || item.productCode || item.ProdCode || "",
+          ProductName: item.ProductName || item.productName || item.ProdName || "Purchase Return",
+          Batch: item.Batch || item.batch || "",
+          MRP: Number(item.MRP ?? item.mrp ?? 0),
+          PurchaseRate: Number(item.PRate ?? item.purchaseRate ?? item.rate ?? 0),
+          Qty: -Math.abs(Number(item.Qty ?? item.qty ?? item.quantity ?? 0)),
+          FreeQty: -Math.abs(Number(item.Free ?? item.free ?? item.FreeQty ?? 0)),
+          GrossAmount: -Math.abs(Number(item.amount ?? item.Amount ?? item.grossAmount ?? 0)),
+          Discount: String(includeDiscount).toLowerCase() === "yes" ? -Math.abs(Number(item.discount ?? item.Discount ?? 0)) : 0,
+          TaxableAmount: -Math.abs(Number(item.taxable ?? item.Taxable ?? item.taxableAmount ?? 0)),
+          TaxAmount: String(includeTax).toLowerCase() === "yes" ? -Math.abs(Number(item.gstAmount ?? item.GSTAmount ?? item.VatAmt ?? 0)) : 0,
+          NetAmount: -Math.abs(Number(item.netAmount ?? item.NetAmount ?? item.amount ?? item.Amount ?? 0)),
+          GodownName: note.Godown || note.GDCode || "",
+          RowType: "purchase-return",
+        });
+      });
+    });
 
     res.json({
       success: true,
@@ -35227,7 +35414,7 @@ app.get(
     try {
       const distributorId = String(req.query.distributorId || "").trim();
       const firmId = String(req.query.firmId || "").trim();
-      const companyCode = String(req.query.companyCode || "").trim();
+      const requestedCompany = String(req.query.companyCode || "").trim();
       const godownCode = String(req.query.godownCode || "").trim();
       const fromDate = String(req.query.fromDate || "").trim();
       const toDate = String(req.query.toDate || "").trim();
@@ -35257,6 +35444,7 @@ app.get(
       const companyNames = new Map(companies.map((row) => [String(row.companyCode || ""), String(row.companyName || row.companyCode || "")]));
       const companyCodesById = new Map(companies.map((row) => [String(row._id || ""), String(row.companyCode || "")]));
       const companyCodesByName = new Map(companies.map((row) => [String(row.companyName || "").trim().toLowerCase(), String(row.companyCode || "")]));
+      const companyCode = companyCodesById.get(requestedCompany) || companyCodesByName.get(requestedCompany.toLowerCase()) || requestedCompany;
       const godownNames = new Map(godowns.map((row) => [String(row.godownCode || ""), String(row.godownName || row.godownCode || "")]));
       const productsByCode = new Map();
       products.forEach((product) => {
@@ -35957,3 +36145,5 @@ app.use((req, res) => {
   });
 });
 app.use(apiErrorHandler);
+
+export { app };

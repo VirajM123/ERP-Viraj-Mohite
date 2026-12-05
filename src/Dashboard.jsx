@@ -23,6 +23,7 @@ import { businessDateIST } from "./utils/businessDate";
 import { entryDaysDateRange } from "./utils/entryDaysDateRange";
 import { escapeHtml } from "./utils/escapeHtml";
 import { submitSettleLoad } from "./utils/settleLoadSave";
+import { submitSalesSave } from "./utils/salesSave";
 import { resolveInvoiceItemHsn } from "./utils/invoiceHsn";
 import {
   createSettleAdjustHeader,
@@ -9991,6 +9992,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       top: 100,
       left: 100,
       width: 620,
+      maxHeight: 280,
     });
 
 
@@ -10002,6 +10004,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       top: 100,
       left: 100,
       width: 620,
+      maxHeight: 280,
     });
 
 
@@ -10092,8 +10095,6 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
     if (!anyOpen) return;
 
-    const dropdownHeight = 280;
-
     const reposition = (anchorRef, isOpen, setPos, fixedWidth) => {
       if (!isOpen || !anchorRef.current) return;
 
@@ -10101,18 +10102,23 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       const width =
         fixedWidth ||
         Math.max(420, Math.min(820, window.innerWidth - rect.left - 20));
-
-      let top = rect.bottom + 4;
-      if (top + dropdownHeight > window.innerHeight - 10) {
-        top = Math.max(10, rect.top - dropdownHeight - 4);
-      }
+      const spaceBelow = Math.max(120, window.innerHeight - rect.bottom - 14);
+      const spaceAbove = Math.max(120, rect.top - 14);
+      const openBelow = spaceBelow >= spaceAbove;
+      const maxHeight = Math.min(
+        280,
+        openBelow ? spaceBelow : spaceAbove
+      );
+      const top = openBelow
+        ? rect.bottom + 4
+        : Math.max(10, rect.top - maxHeight - 4);
 
       let left = Math.max(10, rect.left);
       if (left + width > window.innerWidth - 10) {
         left = Math.max(10, window.innerWidth - width - 10);
       }
 
-      setPos({ top, left, width });
+      setPos({ top, left, width, maxHeight });
     };
 
     const handleReposition = () => {
@@ -26158,22 +26164,35 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       };
 
       const isEditMode = Boolean(editingInvoiceId);
-
-      const res = await secureFetch(
-        isEditMode ? `${API_URL}/sales/${editingInvoiceId}` : `${API_URL}/sales`,
-        {
-          method: isEditMode ? "PUT" : "POST",
+      const requestBody = isSettleAdjustMode
+        ? { ...salesData, settleLoadAdjustment: true }
+        : salesData;
+      let result;
+      if (isEditMode) {
+        const response = await secureFetch(`${API_URL}/sales/${editingInvoiceId}`, {
+          method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(isSettleAdjustMode ? { ...salesData, settleLoadAdjustment: true } : salesData),
+          body: JSON.stringify(requestBody),
+        });
+        result = await response.json();
+        if (!response.ok || !result.success) {
+          alert(result.message || "Sales save failed");
+          return;
         }
-      );
+      } else {
+        result = await submitSalesSave({
+          fetch: secureFetch,
+          apiUrl: API_URL,
+          storage: window.sessionStorage,
+          scope: [distributorId, firmId],
+          body: requestBody,
+        });
+      }
 
-      const result = await res.json();
-
-      if (!res.ok || !result.success) {
+      if (!result.success) {
         alert(
           result.message ||
-          "Sales save failed"
+          "Sales save could not be confirmed."
         );
 
         return;
@@ -33667,22 +33686,16 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         )
       );
 
-      const dropdownHeight = 280;
-
-      let top =
-        rect.bottom + 4;
-
-      if (
-        top + dropdownHeight >
-        window.innerHeight - 10
-      ) {
-        top = Math.max(
-          10,
-          rect.top -
-          dropdownHeight -
-          4
-        );
-      }
+      const spaceBelow = Math.max(120, window.innerHeight - rect.bottom - 14);
+      const spaceAbove = Math.max(120, rect.top - 14);
+      const openBelow = spaceBelow >= spaceAbove;
+      const dropdownHeight = Math.min(
+        280,
+        openBelow ? spaceBelow : spaceAbove
+      );
+      let top = openBelow
+        ? rect.bottom + 4
+        : Math.max(10, rect.top - dropdownHeight - 4);
 
       let left = Math.max(
         10,
@@ -33706,6 +33719,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         left,
         width:
           dropdownWidth,
+        maxHeight: dropdownHeight,
       });
 
     });
@@ -35103,19 +35117,12 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
           debitNoteSearchDebounced,
       });
 
-      if (
-        typeof loadStock ===
-        "function"
-      ) {
-        await loadStock();
-      }
+      const refreshTasks = [];
+      if (typeof loadSalesBills === "function") refreshTasks.push(Promise.resolve().then(() => loadSalesBills()));
+      if (typeof loadStock === "function") refreshTasks.push(Promise.resolve().then(() => loadStock()));
+      if (typeof loadProducts === "function") refreshTasks.push(Promise.resolve().then(() => loadProducts()));
 
-      if (
-        typeof loadProducts ===
-        "function"
-      ) {
-        await loadProducts();
-      }
+      await Promise.allSettled(refreshTasks);
     } catch (error) {
       console.error(
         "Debit Note delete error:",
@@ -35338,22 +35345,16 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       )
     );
 
-    const dropdownHeight = 280;
-
-    let top =
-      rect.bottom + 4;
-
-    if (
-      top + dropdownHeight >
-      window.innerHeight - 10
-    ) {
-      top = Math.max(
-        10,
-        rect.top -
-        dropdownHeight -
-        4
-      );
-    }
+    const spaceBelow = Math.max(120, window.innerHeight - rect.bottom - 14);
+    const spaceAbove = Math.max(120, rect.top - 14);
+    const openBelow = spaceBelow >= spaceAbove;
+    const dropdownHeight = Math.min(
+      280,
+      openBelow ? spaceBelow : spaceAbove
+    );
+    let top = openBelow
+      ? rect.bottom + 4
+      : Math.max(10, rect.top - dropdownHeight - 4);
 
     let left = Math.max(
       10,
@@ -35376,6 +35377,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       top,
       left,
       width: dropdownWidth,
+      maxHeight: dropdownHeight,
     });
 
     setCreditNoteActiveRow(index);
@@ -37618,7 +37620,12 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
     creditNoteFormData.billSeries,
     creditNoteFormData.billNo,
   ]);
+  const creditNoteSaveInFlight = useRef(false);
+  const creditNoteOperationIdRef = useRef(null);
   const saveCreditNote = async () => {
+    if (creditNoteSaveInFlight.current) return;
+    creditNoteSaveInFlight.current = true;
+    let committed = false;
     try {
       const {
         distributorId,
@@ -38163,6 +38170,9 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         Boolean(
           editingCreditNoteId
         );
+      if (!isEditing && !creditNoteOperationIdRef.current) {
+        creditNoteOperationIdRef.current = crypto.randomUUID();
+      }
 
       const requestUrl =
         isEditing
@@ -38183,6 +38193,9 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
             headers: {
               "Content-Type":
                 "application/json",
+              ...(!isEditing && creditNoteOperationIdRef.current
+                ? { "Idempotency-Key": creditNoteOperationIdRef.current }
+                : {}),
             },
 
             body:
@@ -38209,26 +38222,15 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         );
       }
 
-      if (
-        typeof loadSalesBills ===
-        "function"
-      ) {
-        await loadSalesBills();
+      committed = true;
+      if (!isEditing) {
+        creditNoteOperationIdRef.current = null;
       }
-
-      if (
-        typeof loadStock ===
-        "function"
-      ) {
-        await loadStock();
-      }
-
-      if (
-        typeof loadProducts ===
-        "function"
-      ) {
-        await loadProducts();
-      }
+      const refreshTasks = [];
+      if (typeof loadSalesBills === "function") refreshTasks.push(Promise.resolve().then(() => loadSalesBills()));
+      if (typeof loadStock === "function") refreshTasks.push(Promise.resolve().then(() => loadStock()));
+      if (typeof loadProducts === "function") refreshTasks.push(Promise.resolve().then(() => loadProducts()));
+      await Promise.allSettled(refreshTasks);
 
       const savedCreditNoteAmount =
         Number(
@@ -38334,9 +38336,11 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       );
 
       alert(
-        error.message ||
-        "Server not connected. Credit Note was not saved."
+        committed ? "Credit Note saved, but refreshing the screen failed. Refresh the list before continuing." :
+        (error.message || "Credit Note save could not be confirmed. Check the list before trying again.")
       );
+    } finally {
+      creditNoteSaveInFlight.current = false;
     }
   };
   const deleteCreditNote = async (
@@ -39717,7 +39721,11 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
     debitNoteFormData.vNo,
   ]);
   // Update saveDebitNote function
+  const debitNoteSaveInFlight = useRef(false);
+  const debitNoteOperationIdRef = useRef(null);
   const saveDebitNote = async () => {
+    if (debitNoteSaveInFlight.current) return;
+    debitNoteSaveInFlight.current = true;
     try {
       const {
         distributorId,
@@ -40153,8 +40161,9 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         Boolean(
           editingDebitNoteId
         );
-
-
+      if (!isEditing && !debitNoteOperationIdRef.current) {
+        debitNoteOperationIdRef.current = crypto.randomUUID();
+      }
 
       const url =
         isEditing
@@ -40173,6 +40182,9 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
             headers: {
               "Content-Type":
                 "application/json",
+              ...(!isEditing && debitNoteOperationIdRef.current
+                ? { "Idempotency-Key": debitNoteOperationIdRef.current }
+                : {}),
             },
 
             body:
@@ -40194,6 +40206,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
           "Debit Note save failed."
         );
       }
+      if (!isEditing) debitNoteOperationIdRef.current = null;
 
       showSuccessNotice(
         isEditing
@@ -40361,6 +40374,8 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         error.message ||
         "Debit Note save failed."
       );
+    } finally {
+      debitNoteSaveInFlight.current = false;
     }
   };
   const cleanText = (v) => String(v || "").trim().toLowerCase();
@@ -83654,6 +83669,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                             top: `${debitProductDropdownPos.top || 120}px`,
                             left: `${debitProductDropdownPos.left || 80}px`,
                             width: `${debitProductDropdownPos.width || 650}px`,
+                            maxHeight: `${debitProductDropdownPos.maxHeight || 280}px`,
+                            overflowY: "auto",
                             zIndex: 999999,
                           }}
                         >
@@ -85165,6 +85182,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                 top: `${creditProductDropdownPos.top || 120}px`,
                 left: `${creditProductDropdownPos.left || 80}px`,
                 width: `${creditProductDropdownPos.width || 650}px`,
+                maxHeight: `${creditProductDropdownPos.maxHeight || 280}px`,
+                overflowY: "auto",
                 zIndex: 999999,
               }}
               onMouseDown={(event) => {

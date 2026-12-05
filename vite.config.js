@@ -1,8 +1,8 @@
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
 
 // https://vitejs.dev/config/
-export default defineConfig({
+const config = {
   plugins: [react()],
   // Set base path for deployment - change this if deploying to a subdirectory
   // For root domain, use '/'
@@ -41,4 +41,35 @@ export default defineConfig({
     port: 4173,
     open: true
   }
+}
+
+export default defineConfig(({ command, mode }) => {
+  const env = loadEnv(mode, process.cwd(), 'VITE_')
+  if (command === 'build') {
+    const apiRoot = String(env.VITE_API_ROOT || '').trim()
+    if (!apiRoot) {
+      throw new Error('Production builds require VITE_API_ROOT to identify the API origin.')
+    }
+
+    if (apiRoot.startsWith('//')) {
+      throw new Error('VITE_API_ROOT must be an absolute HTTPS origin or a same-origin path.')
+    }
+
+    let parsedApiRoot
+    try {
+      parsedApiRoot = new URL(apiRoot, 'https://same-origin.invalid')
+    } catch {
+      throw new Error('VITE_API_ROOT must be a valid HTTP(S) URL or same-origin path.')
+    }
+
+    const isAbsoluteUrl = /^[a-z][a-z\d+.-]*:/i.test(apiRoot)
+    if (parsedApiRoot.username || parsedApiRoot.password || parsedApiRoot.search || parsedApiRoot.hash) {
+      throw new Error('VITE_API_ROOT must not contain credentials, query parameters or fragments.')
+    }
+    if (isAbsoluteUrl && (parsedApiRoot.protocol !== 'https:' ||
+      ['localhost', '127.0.0.1', '[::1]'].includes(parsedApiRoot.hostname))) {
+      throw new Error('Production VITE_API_ROOT must use a non-loopback HTTPS origin.')
+    }
+  }
+  return config
 })

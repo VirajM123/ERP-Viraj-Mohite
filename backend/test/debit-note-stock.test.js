@@ -96,3 +96,20 @@ test("unchanged TRN and blank debit rows do not request stock", () => {
   context.update(0, "trn", "DGR");
   assert.equal(requests.length, 0);
 });
+
+test("Credit and Debit Note stock writes use grouped bulk operations", () => {
+  assert.match(server, /const applyCreditNoteStockMovement\s*=\s*[\s\S]*?stockModel\.bulkWrite/s);
+  assert.match(server, /const applyDebitNoteStockMovement\s*=\s*[\s\S]*?stockModel\.bulkWrite/s);
+  assert.doesNotMatch(server.slice(server.indexOf("// Save Credit Note"), server.indexOf("// =========================================================", server.indexOf("// Save Credit Note") + 20)),
+    /for\s*\([\s\S]*?stockModel\.findOneAndUpdate/s);
+});
+
+test("Credit and Debit Note creates preserve operation-key replay contracts", () => {
+  assert.match(server, /\/api\/credit-note[\s\S]*?Invalid Credit Note operation ID/s);
+  assert.match(server, /\/api\/debit-note[\s\S]*?Invalid Debit Note operation ID/s);
+  assert.match(server, /const NoteSaveOperation\s*=/);
+  assert.match(server, /"\/api\/credit-note\/save-status\/:operationId"/);
+  assert.match(server, /"\/api\/debit-note\/save-status\/:operationId"/);
+  assert.match(dashboard, /creditNoteSaveInFlight[\s\S]*?Idempotency-Key/);
+  assert.match(dashboard, /debitNoteSaveInFlight[\s\S]*?Idempotency-Key/);
+});

@@ -1,0 +1,293 @@
+ERP AUDIT FINDINGS AND SOLUTION PLAN
+====================================
+
+Assessment status: NOT STARTED — repository access failed
+Date: 2026-12-05
+Scope: The 25 audit categories supplied by the ERP owner.
+
+IMPORTANT LIMITATION
+--------------------
+I could not inspect the repository. The shell process failed to start with
+"setup refresh had errors" on both attempts. Therefore no module-level issue
+below is represented as a confirmed code defect. This file is a structured
+investigation and remediation plan; module paths and findings must be filled
+after repository access is restored. Do not treat priority labels as verified
+severity ratings for a specific defect.
+
+HOW TO READ THIS REPORT
+-----------------------
+For each item, the likely area is a discovery target, not a claim that the
+feature exists or is broken. Confirm the route, API handler, service, model,
+and persistence path before raising a finding. Record evidence, reproduction
+steps, impact, owner, fix, and retest result. Never include live secrets or
+customer data in evidence.
+
+CATEGORY-BY-CATEGORY INVESTIGATION AND FIX PLAN
+-----------------------------------------------
+
+01. Authentication security — CRITICAL
+Likely areas: login, logout, password reset, session/token middleware, user
+model, auth configuration.
+Check: password hashing, token expiry and rotation, reset-token reuse, brute
+force controls, logout invalidation, secure cookie flags, MFA policy, secret
+handling.
+Fix if confirmed: use a vetted password hash; short-lived access sessions and
+rotating/revocable refresh sessions; single-use expiring reset tokens; rate
+limits; secure HttpOnly/SameSite cookies where applicable; rotate exposed
+credentials. Verify login, expiry, logout, reset and recovery paths.
+
+02. Authorization and permissions — CRITICAL
+Likely areas: role/permission definitions, route guards, API middleware,
+admin/user management.
+Check: server-side authorization on every read/write, least privilege, object
+ownership, privilege escalation, default roles, permission changes.
+Fix if confirmed: centralized deny-by-default authorization with resource and
+action checks in the API; enforce permissions again in sensitive services;
+audit privileged changes. Verify both allowed and forbidden role/action pairs.
+
+03. API security — CRITICAL
+Likely areas: API routes/controllers, request validators, upload/export,
+public/webhook endpoints.
+Check: authentication, authorization, schema validation, mass assignment,
+injection, rate limiting, CORS/CSRF, payload limits, error leakage, webhook
+signature/replay protection.
+Fix if confirmed: validate allow-listed schemas, enforce limits, use
+parameterized database operations, restrict CORS, protect cookie-authenticated
+mutations from CSRF, sign and timestamp webhooks, return safe errors. Verify
+negative and malformed requests.
+
+04. Distributor and firm isolation — CRITICAL
+Likely areas: tenant/firm selection middleware, query builders, models,
+background jobs, exports and reports.
+Check: tenant context derived from authenticated membership; every query and
+mutation scoped; cross-tenant IDs rejected; jobs and exports retain scope.
+Fix if confirmed: establish trusted tenant context centrally; apply it to all
+repository operations; use composite tenant keys/constraints where suitable;
+test cross-tenant access for every resource type.
+
+05. Database security — CRITICAL
+Likely areas: database connection/configuration, migrations, model/repository
+layer, backups and operational scripts.
+Check: credentials and network exposure, least-privilege DB account, TLS,
+parameterized queries, indexes/constraints, sensitive-field protection,
+migration safety and backup access.
+Fix if confirmed: rotate exposed credentials, restrict network and account
+privileges, require encrypted connections, parameterize queries, add integrity
+constraints, protect backup access and test migrations on a copy.
+
+06. Transaction atomicity and consistency — CRITICAL
+Likely areas: sale/purchase/payment/stock service handlers, database sessions
+and transaction helpers.
+Check: related document, ledger, stock, outstanding and audit changes commit
+as one unit; rollback on failure; external side effects handled safely.
+Fix if confirmed: use database transactions for related writes; use an
+outbox/retry pattern for external effects; add invariant checks and recovery
+reconciliation. Inject failures at each write boundary and verify no partial
+business transaction remains.
+
+07. Accounting and double-entry validation — CRITICAL
+Likely areas: journal posting, ledger services, account mapping, reversals,
+trial balance and financial reports.
+Check: debit equals credit; correct accounts, period, firm and source link;
+posted entries immutable; reversal traceable; reports reconcile to journals.
+Fix if confirmed: enforce balanced posting before commit; define controlled
+posting rules; correct via linked reversal entries; independently reconcile
+journal-to-ledger-to-trial-balance on representative periods with accountant
+review.
+
+08. Inventory and stock integrity — CRITICAL
+Likely areas: stock ledger, warehouse/batch model, sale/purchase/return
+services, adjustments and valuation reports.
+Check: movement is recorded exactly once; location, batch, unit conversion,
+expiry and negative-stock rules; book stock reconciles to movement history.
+Fix if confirmed: make stock movements append-only and source-linked; transact
+movement with source document; validate units/batches; use concurrency-safe
+reservation or conditional updates; reconcile balances from movements.
+
+09. Sales lifecycle — CRITICAL
+Likely areas: order/invoice/dispatch/return modules and sales APIs.
+Check: numbering, pricing/tax/discount, stock deduction timing, customer
+balance, cancellation, partial fulfillment, return and duplicate submission.
+Fix if confirmed: define explicit state transitions; calculate totals on the
+server; post stock/accounting once at the defined transition; make retries
+idempotent; reverse through linked documents. Verify full and partial flows.
+
+10. Purchase lifecycle — CRITICAL
+Likely areas: purchase order/receipt/bill/return modules.
+Check: supplier invoice duplication, received quantity, landed cost, tax,
+stock receipt timing, payable posting and cancellation.
+Fix if confirmed: validate supplier/document uniqueness; separate order,
+receipt and invoice state; transact stock and payable posting; use linked
+debit/return corrections. Reconcile supplier statement and received stock.
+
+11. Receipt and payment lifecycle — CRITICAL
+Likely areas: cash/bank receipt, payment allocation, ledger and bank modules.
+Check: allocation totals, customer/supplier balance, cash/bank account,
+duplicate references, void/reversal, partial allocation and reconciliation.
+Fix if confirmed: validate allocations and totals server-side; add idempotency
+and reference checks; post allocation and ledger atomically; reverse with
+traceable entries. Reconcile balances and bank/cash books.
+
+12. Load creation and settlement — CRITICAL
+Likely areas: route/load planning, delivery/van sales, settlement and stock
+transfer modules.
+Check: loaded quantity, returns, sold quantity, cash/credit/cheque collection,
+shortage, driver/route assignment and settlement posting.
+Fix if confirmed: use a controlled load state machine; reconcile loaded stock
+to sold, returned and approved variance; make settlement atomic and
+idempotent; require authorized variance approval and audit evidence.
+
+13. Cheque and PDC management — CRITICAL
+Likely areas: cheque register, receipt/payment, bank reconciliation and
+post-dated cheque status jobs.
+Check: lifecycle/status transitions, due dates, deposit/realization/bounce,
+ledger effects, duplicate cheque capture and access to bank details.
+Fix if confirmed: enforce valid transitions; uniquely identify cheque within
+firm/bank context; post accounting only on defined events; link bounce/reversal
+to original; restrict sensitive data and reconcile bank outcomes.
+
+14. Credit and debit notes — CRITICAL
+Likely areas: sales/purchase returns, credit/debit note APIs and tax/accounting
+posting.
+Check: original document linkage, quantities and values, stock direction,
+customer/supplier balance, tax period and duplicate posting.
+Fix if confirmed: require source linkage or controlled reason; cap quantities
+against source where policy requires; post stock, tax and ledger atomically;
+use reversals for correction. Reconcile to original invoice and tax records.
+
+15. Outstanding and credit control — CRITICAL
+Likely areas: receivable/payable ledger, invoice allocation, aging, credit
+limit and blocked-customer logic.
+Check: balance derived consistently from posted documents and allocations;
+aging cutoffs; credit limit evaluated with concurrent orders; unapplied cash.
+Fix if confirmed: define a single source-of-truth calculation; make allocation
+atomic; use concurrency-safe credit checks; report unapplied amounts clearly;
+reconcile customer/supplier subledger to control accounts.
+
+16. Reports and financial reconciliation — CRITICAL
+Likely areas: reports, exports, dashboard aggregates and financial statements.
+Check: date boundaries, firm scope, status filters, rounding, source totals,
+ledger agreement, export parity and role restrictions.
+Fix if confirmed: define report formulas and posting basis; build independent
+reconciliation queries; use consistent timezone/period rules; restrict exports;
+compare UI, export and ledger outputs against known cases.
+
+17. GST, e-invoice and e-way bill — CRITICAL
+Likely areas: tax calculation, invoice serialization, GST reports and external
+government/API integrations.
+Check: applicable registration/configuration, place of supply, rate and
+rounding, document numbering, payload validation, response storage, retries,
+cancellations and reconciliation.
+Fix if confirmed: have a qualified tax professional validate rules for the
+business and period; version tax logic; validate before submission; make
+external submissions idempotent; preserve request/response references and
+handle cancellation/credit-note flows. Do not assume legal compliance from
+code review alone.
+
+18. API and database performance — HIGH
+Likely areas: high-traffic list/report endpoints, query/repository layer,
+indexes and pagination.
+Check: query counts, unbounded reads, N+1 access, slow aggregations, missing
+indexes and payload size using representative data.
+Fix if confirmed: add measured indexes, server-side pagination/filtering,
+projection and query batching; optimize only after capturing a baseline and
+checking query plans. Re-measure latency and resource usage.
+
+19. Concurrency and race conditions — CRITICAL
+Likely areas: invoice numbering, inventory, credit checks, payment allocation,
+settlement and duplicate detection.
+Check: simultaneous requests can oversell, reuse numbers, exceed credit, or
+post the same document twice.
+Fix if confirmed: enforce database uniqueness; use transactions and
+conditional updates/appropriate locking; make operations idempotent; retry
+serialization conflicts safely. Reproduce with concurrent requests.
+
+20. Scalability and load testing — HIGH
+Likely areas: APIs, database pools, background workers, report jobs and
+deployment limits.
+Check: realistic traffic/data volumes, queue growth, pool exhaustion, tail
+latency, failure behavior and recovery after load.
+Fix if confirmed: establish agreed workload targets; profile bottlenecks;
+bound queues and payloads; scale workers/database with monitored limits; run
+staged load tests and verify recovery. Do not infer capacity without results.
+
+21. Frontend functionality and UI/UX — HIGH
+Likely areas: page routes, forms, permissions in UI, printing, exports and
+browser workflows.
+Check: validation and server-error display, duplicate clicks, stale data,
+keyboard/accessibility, role-based visibility, responsive layout, print/export.
+Fix if confirmed: align UI with server rules; prevent accidental duplicate
+submissions while retaining server idempotency; provide clear recoverable
+errors; correct accessibility and print layouts. Verify end-to-end workflows.
+
+22. Code quality and architecture — HIGH
+Likely areas: duplicated business rules, module boundaries, shared utilities,
+error handling, configuration and migrations.
+Check: business rules split across UI/API/report, unsafe coupling, dead code,
+unhandled failures, inconsistent validation and undocumented invariants.
+Fix if confirmed: consolidate domain rules in server-side services; define
+module interfaces; standardize errors and validation; document invariants;
+remove duplication incrementally with behavior-preserving review.
+
+23. Backup and disaster recovery — CRITICAL
+Likely areas: database provider settings, backup jobs, object storage,
+retention/access policy and recovery runbooks.
+Check: backup freshness, encryption, isolation, retention, point-in-time
+recovery, restore success and recovery time/data-loss objectives.
+Fix if confirmed: configure protected automated backups and retention; alert
+on failures; test restoration to an isolated environment; document measured
+recovery time and data loss. A backup is not verified until restored.
+
+24. Deployment and infrastructure security — CRITICAL
+Likely areas: deployment manifests, CI/CD, hosting config, environment
+variables, network rules and database access.
+Check: least privilege, secret exposure, TLS, debug mode, security headers,
+environment separation, dependency/build provenance, rollback and access logs.
+Fix if confirmed: rotate leaked secrets; restrict deployment and network
+permissions; separate environments; enforce TLS and secure headers; protect
+CI credentials; document and rehearse rollback.
+
+25. Monitoring, logging and maintainability — HIGH
+Likely areas: application logger, error tracking, audit log, health checks,
+alerts and operational dashboards.
+Check: actionable error/latency metrics, transaction correlation, audit trail,
+alert coverage, log retention/access, PII/secrets in logs and health checks.
+Fix if confirmed: add structured redacted logs and correlation IDs; instrument
+critical workflows and queue/database health; alert on actionable thresholds;
+keep immutable business audit events separate from diagnostic logs; verify
+incident response can trace a transaction without exposing sensitive data.
+
+EXECUTION ORDER
+---------------
+1. Restore read access and inventory routes, APIs, models/collections, jobs,
+   roles, integrations and reports. Record actual file/module paths.
+2. Trace tenant boundary, authentication and authorization across every API.
+   Triage confirmed critical security exposures first.
+3. Trace sales, purchases, receipts/payments, stock, loads, cheques, notes and
+   accounting posting. Verify atomicity, idempotency, reversals and concurrency.
+4. Reconcile accounting, outstanding and reports with independent calculations;
+   have an accountant validate accounting and tax interpretations.
+5. Review performance, frontend workflows, deployment, monitoring and recovery.
+6. Track each finding to a fix, regression evidence, owner and retest. Obtain
+   external security/accounting review and distributor pilot feedback before
+   release certification.
+
+FINDING RECORD TEMPLATE
+----------------------
+ID:
+Category and severity:
+Status: Confirmed / Not reproduced / Needs evidence
+Affected module and exact file/API/database object:
+Evidence and reproduction steps:
+Business/security impact:
+Root cause:
+Recommended fix:
+Owner and target date:
+Retest evidence/result:
+Residual risk / reviewer:
+
+NEXT STEP
+---------
+Restore repository command access, then rerun discovery and replace each
+"likely area" with exact module paths and evidence. Until then, this report
+contains no confirmed ERP-specific defects.

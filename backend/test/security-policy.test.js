@@ -34,6 +34,28 @@ test("production authentication throttling fails closed when its database is una
   assert.equal(res.statusCode, 503);
 });
 
+test("authentication throttling is isolated by account identity", async () => {
+  const previous = process.env.NODE_ENV;
+  delete process.env.NODE_ENV;
+  try {
+    const limiter = createRateLimiter({ windowMs: 60_000, max: 2, paths: new Set(["/login"]) });
+    const invoke = async (userName) => {
+      const res = response();
+      res.setHeader = () => res;
+      let allowed = false;
+      await limiter({ path: "/login", ip: "127.0.0.1", body: { userName } }, res, () => { allowed = true; });
+      return { res, allowed };
+    };
+    assert.equal((await invoke("same-user")).allowed, true);
+    assert.equal((await invoke("same-user")).allowed, true);
+    assert.equal((await invoke("same-user")).allowed, false);
+    assert.equal((await invoke("other-user")).allowed, true);
+  } finally {
+    if (previous === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previous;
+  }
+});
+
 test("permissions require explicit true and deny unknown operations even to admins", () => {
   for (const value of [false, "false", "true", 1, {}, undefined]) {
     assert.equal(router.checkPermission({ vouchers: { STOCK_ADJUSTMENT: { add: value } } }, "VOUCHERS", "STOCK_ADJUSTMENT", "add"), false);
@@ -85,6 +107,71 @@ test("revoked session tokens are rejected using database session version", async
   await authenticateApi({ method: "GET", path: "/users", headers: { authorization: `Bearer ${token}` } }, res,
     () => assert.fail("Revoked token proceeded"));
   assert.equal(res.statusCode, 401);
+});
+
+test("mandatory MFA rejects password-only sessions and accepts MFA-assured sessions", async (t) => {
+  const previousSecret = process.env.JWT_SECRET;
+  const previousMandatory = process.env.MFA_MANDATORY;
+  process.env.JWT_SECRET = "test-only-secret-that-is-longer-than-32-characters";
+  process.env.MFA_MANDATORY = "true";
+  t.after(() => {
+    if (previousSecret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previousSecret;
+    if (previousMandatory === undefined) delete process.env.MFA_MANDATORY;
+    else process.env.MFA_MANDATORY = previousMandatory;
+  });
+  t.mock.method(mongoose.connection, "collection", () => ({ findOne: async () => ({
+    _id: new mongoose.Types.ObjectId("507f1f77bcf86cd799439011"),
+    isActive: true,
+    firmId: "F",
+    distributorId: "D",
+    sessionVersion: 0,
+    role: "DISTRIBUTOR_ADMIN",
+  }) }));
+
+  const invoke = async (token) => {
+    const res = response();
+    let passed = false;
+    await authenticateApi({ method: "GET", path: "/users", headers: { authorization: `Bearer ${token}` } }, res, () => { passed = true; });
+    return { res, passed };
+  };
+  const user = { _id: "507f1f77bcf86cd799439011", firmId: "F", distributorId: "D", sessionVersion: 0 };
+  assert.equal((await invoke(issueAccessToken(user, "USER"))).res.statusCode, 401);
+  assert.equal((await invoke(issueAccessToken(user, "USER", { mfaVerified: true }))).passed, true);
+});
+
+test("production authentication throttling is shared by limiter instances", async (t) => {
+  const previousEnvironment = process.env.NODE_ENV;
+  const previousReadyState = mongoose.connection.readyState;
+  process.env.NODE_ENV = "production";
+  mongoose.connection.readyState = 1;
+  const counts = new Map();
+  t.mock.method(mongoose.connection, "collection", () => ({
+    createIndex: async () => {},
+    findOneAndUpdate: async ({ _id }) => {
+      const count = (counts.get(_id) || 0) + 1;
+      counts.set(_id, count);
+      return { count };
+    },
+  }));
+  t.after(() => {
+    if (previousEnvironment === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousEnvironment;
+    mongoose.connection.readyState = previousReadyState;
+  });
+
+  const firstInstance = createRateLimiter({ windowMs: 60_000, max: 2, paths: new Set(["/login"]) });
+  const secondInstance = createRateLimiter({ windowMs: 60_000, max: 2, paths: new Set(["/login"]) });
+  const invoke = async (limiter) => {
+    const res = response();
+    res.setHeader = () => res;
+    let passed = false;
+    await limiter({ path: "/login", ip: "192.0.2.10", body: { userName: "same-user" } }, res, () => { passed = true; });
+    return { res, passed };
+  };
+  assert.equal((await invoke(firstInstance)).passed, true);
+  assert.equal((await invoke(secondInstance)).passed, true);
+  assert.equal((await invoke(firstInstance)).res.statusCode, 429);
 });
 
 test("business dates reject rollover, ambiguous formats, and reversed ranges", () => {

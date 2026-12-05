@@ -1,0 +1,64 @@
+AUTHENTICATION SECURITY - OPEN ISSUES
+As of 2026-12-05
+
+Scope and evidence
+------------------
+This list consolidates unresolved items recorded in the repository's security
+audit documents. These are primarily verification and production-readiness
+gaps; the audit records do not establish that each item is an exploitable
+defect. The GitHub issue tracker could not be queried because GitHub CLI
+authentication is not configured in this environment.
+
+Open items
+----------
+
+1. Password reset and account recovery flows lack a complete runtime test
+   matrix.
+   Status: Open verification gap.
+   The authentication/session results specifically list the password reset
+   and recovery matrix as remaining. Confirm the implemented flows and their
+   security behavior before treating them as verified.
+   Source: audit/erp-phase-01-2-security-completion/05-AUTHENTICATION-SESSION-RESULTS.md
+
+2. Privileged MFA is implemented locally but production rollout is not
+   verified as complete.
+   Status: Open production-readiness blocker.
+   The implementation and targeted tests are documented, but production
+   activation, secret provisioning and rotation/backup, pilot enrollment,
+   recovery/revocation checks, and an administrator recovery procedure still
+   need evidence.
+   Source: audit/erp-phase-01-3-security-hardening/07-PRIVILEGED-MFA-IMPLEMENTATION.md
+   Source: audit/erp-phase-01-3-security-hardening/08-MFA-TEST-RESULTS.md
+   Source: audit/erp-phase-01-3-security-hardening/09-MFA-PRODUCTION-ROLLOUT.md
+
+3. Distributed, multi-instance authentication throttling has not been
+   independently verified.
+   Status: Open verification gap.
+   Account identity has been added to authentication rate-limit buckets, and
+   local improvements are reported. Verify consistent throttling across
+   multiple running instances and document the result.
+   Source: audit/erp-phase-01-2-security-completion/05-AUTHENTICATION-SESSION-RESULTS.md
+
+4. Runtime route and object/property authorization coverage is incomplete.
+   Status: Open release blocker; adjacent to authentication security.
+   The tenant-isolation audit reports 298 active routes still lacking complete
+   runtime authorization verification and an incomplete object/property
+   authorization matrix. This is a coverage gap, not evidence that those
+   routes are exploitable.
+   Source: audit/erp-phase-02-tenant-isolation/15-REMAINING-RELEASE-BLOCKERS.md
+   Source: audit/erp-phase-02-tenant-isolation/00-EXECUTIVE-SUMMARY.md
+
+5. Production security controls and external validation remain unverified.
+   Status: Open release blocker.
+   Production TLS, database network restrictions, secret controls, and
+   independent penetration testing are listed as outstanding. Obtain
+   production evidence and independent testing results before closing this
+   item.
+   Source: audit/erp-phase-01-3-security-hardening/15-REMAINING-RELEASE-BLOCKERS.md
+
+Summary
+-------
+The audit reports local authentication/session protections and MFA
+implementation work, but the items above remain open pending runtime,
+production, or independent verification. No confirmed authentication exploit
+is asserted by this summary.

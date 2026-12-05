@@ -292,7 +292,7 @@ const createProductSalesReportRouter = (securityRouter) => {
         const itemKeys = [
           "product", "Product", "productDisplay", "productDescription", "productCode", "ProductCode", "prodCode", "ProdCode", "productId", "ProductId", "code",
           "productName", "ProductName", "prodName", "ProdName", "name", "qty", "Qty", "quantity", "Quantity", "saleQty", "SaleQty",
-          "freeQty", "FreeQty", "freeQuantity", "salesRate", "SalesRate", "saleRate", "SaleRate", "sRate", "SRate", "rate", "Rate",
+          "freeQty", "FreeQty", "freeQuantity", "salesUnitBasis.basicQuantity", "salesUnitBasis.freeBasicQuantity", "salesRate", "SalesRate", "saleRate", "SaleRate", "sRate", "SRate", "rate", "Rate",
           "mrp", "MRP", "productMrp", "ProductMRP", "grossAmount", "GrossAmount", "grossAmt", "GrossAmt",
           "tprAmount", "TPRAmount", "tprAmt", "TPRAmt", "schemeAmount", "SchemeAmount", "schemeAmt", "schAmount", "schAmt", "SchAmount",
           "cashDiscountPercent", "CashDiscountPercent", "cashDiscountPer", "cdPercent", "cdPer", "CDPct", "CDPercent",
@@ -313,7 +313,7 @@ const createProductSalesReportRouter = (securityRouter) => {
             { $set: {
               sortName: { $toLower: { $trim: { input: { $let: { vars: { current: { $ifNull: [{ $arrayElemAt: ["$master.productName", -1] }, ""] } }, in: { $cond: [{ $ne: ["$$current", ""] }, "$$current", "$savedProductName"] } } } } } },
               sortCode: { $toLower: "$productCode" },
-              sortQty: numericValue(["qty", "Qty", "quantity", "Quantity", "saleQty", "SaleQty"]),
+              sortQty: numericValue(["salesUnitBasis.basicQuantity", "qty", "Qty", "quantity", "Quantity", "saleQty", "SaleQty"]),
               sortAmt: grossExpression,
             } }
           );
@@ -373,18 +373,25 @@ const createProductSalesReportRouter = (securityRouter) => {
             const productMaster = productMasterMap.get(productCode);
             const productName = productMaster?.productName || savedProductName || "";
 
-            const qty = toNumber(
+            const enteredQty = toNumber(
               getItemValue(item, "qty", "Qty", "quantity", "Quantity", "saleQty", "SaleQty")
             );
 
-            const freeQty = toNumber(
+            const enteredFreeQty = toNumber(
               getItemValue(item, "freeQty", "FreeQty", "freeQuantity")
             );
 
-            const salesRate = toNumber(
+            const qty = toNumber(item.salesUnitBasis?.basicQuantity, enteredQty);
+            const freeQty = toNumber(item.salesUnitBasis?.freeBasicQuantity, enteredFreeQty);
+
+            const enteredRate = toNumber(
               getItemValue(item, "salesRate", "SalesRate", "saleRate", "SaleRate", "sRate", "SRate", "rate", "Rate"),
               item?.selectedBatch?.salesRate || item?.selectedBatch?.SalesRate || item?.selectedBatch?.sRate || item?.selectedBatch?.SRate
             );
+            const salesRate = item.salesUnitBasis?.rateBasis === "SELECTED" && Number(item.salesUnitBasis?.factor) > 0
+              ? enteredRate / Number(item.salesUnitBasis.factor)
+              : enteredRate;
+            const billedQuantity = item.salesUnitBasis?.rateBasis === "SELECTED" ? enteredQty : qty;
 
             const mrp = toNumber(
               getItemValue(item, "mrp", "MRP", "productMrp", "ProductMRP"),
@@ -393,7 +400,7 @@ const createProductSalesReportRouter = (securityRouter) => {
 
             const grossAmount = toNumber(
               getItemValue(item, "grossAmount", "GrossAmount", "grossAmt", "GrossAmt"),
-              qty * salesRate
+              billedQuantity * enteredRate
             );
 
             const tprAmount = toNumber(

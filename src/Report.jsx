@@ -699,7 +699,12 @@ const Report = ({
       const query = new URLSearchParams();
       if (distributorId) query.set("distributorId", distributorId);
       if (firmId) query.set("firmId", firmId);
-      Object.entries(p0Filters).forEach(([key, value]) => { if (String(value || "").trim()) query.set(key, value); });
+      const reportCompanyCode = p0Filters.companyCode
+        ? getCompanyCode(companies.find((company, index) => getCompanyCode(company, index) === p0Filters.companyCode) || {})
+        : "";
+      Object.entries(p0Filters).forEach(([key, value]) => {
+        if (String(value || "").trim()) query.set(key, key === "companyCode" ? (reportCompanyCode || value) : value);
+      });
       if (["Credit Control Report", "Permission Audit Report", "Damage Stock Report"].includes(selectedReport)) { query.delete("fromDate"); query.delete("toDate"); }
       if (selectedReport === "Dashboard Reconciliation" && (!p0Filters.fromDate || !p0Filters.toDate || p0Filters.fromDate > p0Filters.toDate)) throw new Error("Select a valid reconciliation date range.");
       if (selectedReport === "Dashboard Reconciliation") { query.set("date", p0Filters.toDate); query.set("collectionFromDate", p0Filters.fromDate); query.set("collectionToDate", p0Filters.toDate); }
@@ -1142,7 +1147,10 @@ const Report = ({
         query.set("selectedSupplierCodes", companyPurchaseFilters.selectedSupplierCodes.join(","));
       }
 
-      if (companyPurchaseFilters.godown === "yes" && companyPurchaseFilters.selectedGodownCodes.length > 0) {
+      if (companyPurchaseFilters.godown === "yes" && companyPurchaseFilters.selectedGodownCodes.length === 0) {
+        throw new Error("Select at least one godown or turn off the godown filter.");
+      }
+      if (companyPurchaseFilters.godown === "yes") {
         query.set("selectedGodownCodes", companyPurchaseFilters.selectedGodownCodes.join(","));
       }
 

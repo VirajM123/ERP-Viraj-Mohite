@@ -74,3 +74,12 @@ test("details and non-sales rows retain their original granularity", () => {
   assert.equal(grouped[1], creditNote);
   assert.equal(grouped[2], zeroSales);
 });
+
+test("unit aggregation retains converted basic-unit quantities from sales rows", () => {
+  const rows = aggregateAllProductSalesRows([
+    salesRow({ Qty: 48, FreeQty: 24 }),
+    salesRow({ _id: "second-box", Qty: 12, FreeQty: 12 }),
+  ], "units");
+  assert.equal(rows[0].Qty, 60);
+  assert.equal(rows[0].FreeQty, 36);
+});

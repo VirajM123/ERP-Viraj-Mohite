@@ -1,0 +1,115 @@
+ERP SOLUTION SHEET — IMPLEMENTATION AND VERIFICATION PLAN
+============================================================
+
+Prepared: 2026-12-05
+Source: ERP audit findings and solution plan supplied by the owner.
+Status: Action plan; repository access could not be confirmed in this session.
+
+PURPOSE AND USE
+---------------
+This sheet converts the 25 audit categories into an implementation sequence. Treat every item as a control to inspect and implement where missing. Do not assume a defect exists until the current code and business behavior are checked. For each task, record the affected module/API/table, owner, evidence, and retest result in the tracking section below.
+
+RELEASE GATES
+-------------
+Do not release a change affecting financial or stock posting until:
+1. A documented business rule and source-of-truth calculation exist.
+2. Related writes are atomic, duplicate-safe, and auditable.
+3. A reviewer verifies representative allowed and rejected cases.
+4. Reconciliation against independent calculations passes.
+5. A restore/rollback path is understood for the deployment.
+
+PHASE 0 — BASELINE AND DISCOVERY
+-------------------------------
+0.1 Inventory the application: routes, API handlers, services, models/collections, database, jobs, roles, integrations, reports, deployment and backups.
+0.2 For each business flow, draw the request-to-database path and identify the point where stock, ledger, balance and document status change.
+0.3 Record current behavior and evidence without customer data or secrets. Capture environment/build version, steps, expected result and actual result.
+0.4 Create a staging copy with masked data. Never perform migration experiments on production data.
+Deliverable: module map, risk register and a reproducible baseline for each confirmed finding.
+
+PHASE 1 — ACCESS AND TENANT BOUNDARIES (Categories 1–5)
+---------------------------------------------------------
+Authentication: use a vetted password hashing library; enforce expiry and revocation for sessions/tokens; make password-reset links expiring and single-use; rate-limit login and recovery; use secure, HttpOnly, SameSite cookies when cookie sessions are used. Move secrets to protected deployment configuration and rotate any confirmed exposure.
+Authorization: define a permission matrix by role, resource and action. Enforce it in server-side middleware/services on every read and write. Deny by default; check record ownership and privileged changes. UI hiding is not an authorization control.
+API: validate request schemas with allow-lists; cap body/file size; parameterize database queries; restrict CORS; add CSRF protection for cookie-authenticated mutations; protect webhooks with signatures, timestamps and replay detection; return safe error messages.
+Tenant isolation: derive firm/distributor context from authenticated membership, never from an untrusted request field alone. Scope every query, mutation, export, report and background job. Reject foreign-tenant identifiers. Add tenant-aware unique constraints where appropriate.
+Database: use least-privilege accounts, encrypted connections, restricted network access and protected backups. Review sensitive-field handling and migration safety. Rotate confirmed leaked credentials.
+Done when: negative tests prove unauthorized roles and cross-tenant requests cannot read, alter, export or infer another tenant's data.
+
+PHASE 2 — BUSINESS TRANSACTIONS AND LEDGERS (Categories 6–15, 19)
+------------------------------------------------------------------
+Create shared transaction/service boundaries for each posting action. The source document, stock movement, journal entry, allocation/outstanding update, audit event and final status must commit together where they share a database. On failure, roll back all related database writes. Publish external effects through an outbox or retry-safe job after commit.
+Use an idempotency key or unique source-document constraint to prevent duplicate posting on retries/double-clicks. Enforce unique document numbering in the database. Use conditional updates, appropriate locking or serializable transactions for stock, credit checks and allocations. Retry transient conflicts safely and never blindly repeat a non-idempotent effect.
+
+Accounting: validate total debits equal total credits before posting. Store firm, period and source-document references. Prevent editing posted journals; correct via linked reversal and replacement entries. Reconcile journal, ledger, trial balance and control accounts.
+Inventory: keep source-linked movement history; update balance and movement in one transaction; validate warehouse, batch, unit conversion and negative-stock policy. Make balances reproducible from movements and handle concurrent reservations.
+Sales: specify states (draft, approved/posted, fulfilled/partially fulfilled, returned/cancelled) and legal transitions. Calculate price, tax and discount server-side. Define exactly when stock, receivable and revenue post. Correct through linked returns/reversals.
+Purchases: distinguish order, receipt and supplier bill; validate duplicate supplier invoice references; define receipt and payable posting points; record landed cost according to approved policy.
+Receipts/payments: validate allocation sum and target balances; distinguish allocated and unapplied cash; enforce reference uniqueness as policy requires; atomically post allocation and ledger effects; reverse with traceability.
+Loads/settlements: reconcile opening load = sold + returned + approved variance. Require authorized variance approval and evidence. Post settlement once and retain route/driver/source references.
+Cheques/PDC: define status transitions and accounting event for deposit, realization, bounce and cancellation; protect bank data; link bounce/reversal to original entry.
+Credit/debit notes: link to source invoice where required; validate quantities and tax treatment; atomically post stock, tax, receivable/payable and journal effects. Enforce correction through linked entries.
+Outstanding/credit control: establish one authoritative balance calculation from posted documents less allocations/credits. Define aging cutoffs and credit-limit behavior under concurrent orders. Reconcile subledgers to control accounts.
+Concurrency: test simultaneous requests for numbering, stock, credit and duplicate posting. Database uniqueness/transactions are the final guard; frontend button disabling is only a usability aid.
+Done when: each flow passes success, rejection, duplicate retry, concurrent request, rollback injection, cancellation/reversal and reconciliation cases.
+
+PHASE 3 — TAX, REPORTING AND RECONCILIATION (Categories 16–17)
+----------------------------------------------------------------
+Document the basis for every financial report: included statuses, date field, timezone, firm scope, rounding and tax treatment. Compare UI and exports to independent queries and posted ledgers. Restrict sensitive reports/exports by role and tenant.
+Version tax rules and configuration by jurisdiction, registration and effective period. Validate invoice payloads before external submission; store submission identifiers/responses securely; use idempotent retry handling and defined cancellation/credit-note workflows. Have a qualified tax professional validate legal interpretations; code review alone cannot establish compliance.
+Done when: known-case datasets reconcile across source documents, journals, reports and exports, and tax cases have business/tax sign-off.
+
+PHASE 4 — PERFORMANCE, UI AND ARCHITECTURE (Categories 18, 20–22)
+--------------------------------------------------------------------
+Measure query plans, query counts and latency on representative masked data before optimizing. Add measured indexes; paginate and bound list/report queries; remove N+1 reads; batch where appropriate. Set workload targets, pool/queue limits, alert thresholds and recovery expectations before load testing.
+Walk through high-value browser flows by role and device size. Verify validation, recoverable errors, keyboard access, print/export, stale-data behavior and duplicate submission handling. Keep critical validation on the server.
+Consolidate duplicated domain rules into server-side services incrementally. Standardize validation/errors and document invariants. Remove dead code only with behavior review.
+Done when: baseline and post-change measurements are recorded, user workflows pass, and performance targets are agreed and met.
+
+PHASE 5 — RECOVERY, DEPLOYMENT AND OPERATIONS (Categories 23–25)
+------------------------------------------------------------------
+Backups: configure encrypted, access-restricted backups with retention and failure alerts. Restore a backup into an isolated environment and measure recovery time and data loss; document the runbook.
+Deployment: separate development/staging/production configuration; use least-privilege CI/deploy credentials; enforce TLS and secure headers; protect secrets; review dependency/build provenance and access logs. Document rollback and rehearse it in staging.
+Monitoring: emit structured redacted logs with correlation IDs; monitor errors, latency, database/queue health and critical transaction outcomes. Keep immutable business audit events separate from diagnostic logs. Alert on actionable thresholds and verify an operator can trace a transaction without exposing personal data or secrets.
+Done when: restore and rollback exercises have evidence, alerts are exercised, and production access is reviewed.
+
+VERIFICATION MATRIX — REQUIRED CASES PER AFFECTED FLOW
+------------------------------------------------------
+[ ] Valid authorized request succeeds and produces expected records.
+[ ] Unauthorized role is denied server-side.
+[ ] Cross-firm/distributor identifier is rejected.
+[ ] Invalid/malformed/oversized request is safely rejected.
+[ ] Duplicate submission/retry does not double-post.
+[ ] Concurrent requests preserve stock, numbering and balance invariants.
+[ ] Injected failure leaves no partial transaction.
+[ ] Cancellation/return/reversal is linked and traceable.
+[ ] Independent ledger/stock/report reconciliation matches.
+[ ] Logs and evidence contain no secrets or unnecessary customer data.
+
+IMPLEMENTATION TRACKER (copy one block per confirmed finding)
+-------------------------------------------------------------
+Finding ID/category:
+Confirmed defect and exact evidence:
+Affected file/API/service/table:
+Business rule owner and approved rule:
+Priority / risk if left open:
+Implementation change:
+Migration/backfill and rollback plan (if applicable):
+Verification cases and result:
+Independent reviewer / sign-off:
+Status: Not started / In progress / Ready for review / Verified / Deferred
+Residual risk and target release:
+
+SUGGESTED DELIVERY ORDER
+------------------------
+1. Complete discovery and confirm findings; immediately triage any proven credential exposure or cross-tenant access.
+2. Fix authentication, authorization, API validation and tenant scoping.
+3. Fix transaction atomicity, duplicate posting, concurrency, stock and accounting invariants.
+4. Reconcile sales, purchases, receipts, settlements, notes, outstanding and reports.
+5. Validate tax behavior with a qualified professional.
+6. Address measured performance and frontend workflow issues.
+7. Verify backup restore, deployment rollback, monitoring and operational readiness.
+8. Obtain security/accounting review and pilot feedback before release certification.
+
+LIMITATIONS
+-----------
+This is an implementation playbook based on the supplied generic audit plan. Repository access failed in this session, so it does not identify confirmed defects, exact file paths, or assert that any listed control is absent. No code changes or tests were performed. Populate the tracker from repository evidence before treating an item as an actual defect or scheduling a production change.

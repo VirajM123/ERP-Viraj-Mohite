@@ -76,7 +76,7 @@ const oldSummary = (bills, selected) => {
     const code = String(oldValue(item, codeKeys) || "").trim() || (split >= 0 ? combined.slice(0, split).trim() : "");
     const name = String(oldValue(item, nameKeys) || "").trim() || (split >= 0 ? combined.slice(split + 3).trim() : combined);
     if (!selected.has(code)) continue;
-    const qty = oldNumber(oldValue(item, qtyKeys));
+    const qty = oldNumber(item.salesUnitBasis?.basicQuantity, oldNumber(oldValue(item, qtyKeys)));
     const rate = oldNumber(oldValue(item, rateKeys), item.selectedBatch?.salesRate || item.selectedBatch?.SalesRate || item.selectedBatch?.sRate || item.selectedBatch?.SRate);
     const amt = oldNumber(oldValue(item, grossKeys), qty * rate);
     if (!result.has(code)) result.set(code, { productCode: code, productName: name, qty: 0, amt: 0, tprAmt: 0, cdAmt: 0 });
@@ -126,4 +126,15 @@ test("summary aggregation matches the previous product calculation", () => {
     for (const field of ["qty", "amt", "tprAmt", "cdAmt"]) row[field] += evaluate(group[field].$sum, document);
   }
   assert.deepEqual([...actual.values()], oldSummary(bills, selected));
+});
+
+test("summary quantities prefer persisted basic-unit conversion for box sales", () => {
+  const bills = [{ items: [{ productCode: "P1", productName: "Box item", qty: 2, freeQty: 1, salesUnitBasis: { basicQuantity: 48, freeBasicQuantity: 24 }, grossAmount: 100 }] }];
+  const selected = new Set(["P1"]);
+  const pipeline = context.pipeline({ distributorId: "D1", firmId: "F1" }, selected, "qty");
+  const group = pipeline.find((stage) => stage.$group).$group;
+  const document = { items: bills[0].items[0] };
+  assert.equal(evaluate(group.qty.$sum, document), 48);
+  const detailSource = source.slice(source.indexOf("const itemKeys"), source.indexOf("const sortKey"));
+  assert.match(detailSource, /sortQty: numericValue\(\["salesUnitBasis\.basicQuantity"/);
 });
