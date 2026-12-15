@@ -1941,9 +1941,9 @@
 .receipt-billing-page .receipt-billing-header-actions button {
   width: auto !important;
 
-  height: 31px !important;
-  min-height: 31px !important;
-  max-height: 31px !important;
+  height: 36px !important;
+  min-height: 36px !important;
+  max-height: 36px !important;
 
   margin: 0 !important;
   padding: 0 12px !important;
@@ -1979,8 +1979,8 @@
 }
 
 .receipt-billing-page .receipt-save-main-btn {
-  border: 1px solid #15803d !important;
-  background: var(--receipt-success) !important;
+  border: 1px solid #24549a !important;
+  background: #24549a !important;
   color: #ffffff !important;
 }
 
@@ -2159,7 +2159,7 @@
   color: #334155 !important;
 
   font-family: inherit !important;
-  font-size: 9.5px !important;
+  font-size: 12px !important;
   font-weight: 700 !important;
   line-height: 14px !important;
 
@@ -2177,9 +2177,9 @@
   min-width: 0 !important;
   max-width: none !important;
 
-  height: 31px !important;
-  min-height: 31px !important;
-  max-height: 31px !important;
+  height: 36px !important;
+  min-height: 36px !important;
+  max-height: 36px !important;
 
   margin: 0 !important;
   padding: 0 9px !important;
@@ -2923,8 +2923,8 @@
 }
 
 .receipt-billing-page .receipt-bottom-save-btn {
-  border: 1px solid #15803d !important;
-  background: var(--receipt-success) !important;
+  border: 1px solid #24549a !important;
+  background: #24549a !important;
   color: #ffffff !important;
 }
 
@@ -2933,7 +2933,7 @@
 }
 
 .receipt-billing-page .receipt-bottom-save-btn:hover {
-  background: #15803d !important;
+  background: #1d4785 !important;
 }
 
 /* =========================================================
@@ -3505,21 +3505,22 @@
 }
 
 .cheque-bounce-save-btn {
-  height: 32px;
-  padding: 0 13px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0 12px;
 
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
 
-  border: 1px solid var(--cb-success-dark);
-  border-radius: 5px;
+  border: 1px solid #24549a;
+  border-radius: 6px;
 
-  background: var(--cb-success);
+  background: #24549a;
   color: #ffffff;
 
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 700;
   white-space: nowrap;
 
@@ -3531,7 +3532,7 @@
 }
 
 .cheque-bounce-save-btn:hover {
-  background: var(--cb-success-dark);
+  background: #1d4785;
   box-shadow: 0 3px 8px rgba(22, 163, 74, 0.18);
   transform: translateY(-1px);
 }
@@ -3678,7 +3679,7 @@
 
   color: #263d5d;
 
-  font-size: 9.5px;
+  font-size: 12px;
   font-weight: 700;
   line-height: 1.2;
 }
@@ -4635,10 +4636,10 @@
   height: 32px;
   padding: 0 14px;
 
-  border: 1px solid var(--journal-success-dark);
+  border: 1px solid #24549a;
   border-radius: 5px;
 
-  background: var(--journal-success);
+  background: #24549a;
   color: #ffffff;
 
   font-size: 10px;
@@ -4648,7 +4649,7 @@
 }
 
 .journal-save-header-btn:hover {
-  background: var(--journal-success-dark);
+  background: #1d4785;
 }
 
 .journal-more-btn,
@@ -5618,14 +5619,14 @@
 }
 
 .journal-save-header-btn {
-  height: 33px !important;
-  min-height: 33px !important;
+  height: 32px !important;
+  min-height: 32px !important;
   padding: 0 14px !important;
 
-  border: 1px solid #15803d !important;
+  border: 1px solid #24549a !important;
   border-radius: 6px !important;
 
-  background: #16a34a !important;
+  background: #24549a !important;
   color: #ffffff !important;
 
   font-size: 10px !important;
@@ -5635,7 +5636,7 @@
 }
 
 .journal-save-header-btn:hover {
-  background: #15803d !important;
+  background: #1d4785 !important;
 }
 
 .journal-more-btn,
@@ -6772,7 +6773,7 @@ height:36px;
 
 padding:0 16px;
 
-background:#16a34a;
+background:#24549a;
 
 border:none;
 
@@ -6788,7 +6789,7 @@ cursor:pointer;
 
 .collection-save-btn-top:hover{
 
-background:#15803d;
+background:#1d4785;
 
 }
 
@@ -6914,10 +6915,10 @@ background:#f3f4f6;
   justify-content: center !important;
   gap: 5px !important;
 
-  border: 1px solid #15803d !important;
+  border: 1px solid #24549a !important;
   border-radius: 5px !important;
 
-  background: #16a34a !important;
+  background: #24549a !important;
   color: #ffffff !important;
 
   font-size: 10px !important;
@@ -6928,7 +6929,7 @@ background:#f3f4f6;
 }
 
 .collection-save-btn-top:hover {
-  background: #15803d !important;
+  background: #1d4785 !important;
 }
 
 .collection-more-btn,
@@ -12809,8 +12810,8 @@ background:#f3f4f6;
 .cheque-bounce-billing-page .cheque-bounce-field { gap: 2px; }
 .cheque-bounce-billing-page .cheque-bounce-field input:not([type="hidden"]),
 .cheque-bounce-billing-page .cheque-bounce-field select {
-  height: 29px;
-  min-height: 29px;
+  height: 36px;
+  min-height: 36px;
   padding: 3px 8px;
 }
 .cheque-bounce-billing-page .cheque-bounce-summary-grid {
@@ -13193,3 +13194,206 @@ background:#f3f4f6;
 }
 
 .pdc-print-preview-status { margin: 24px; }
+
+@media screen {
+  .transaction-page .erp-transaction-list-page {
+    box-sizing: border-box;
+    width: calc(100% - 20px) !important;
+    margin: 8px 10px !important;
+    padding: 8px 12px !important;
+  }
+
+  .transaction-page .erp-transaction-list-page [class*="premium-heading"] {
+    min-height: 34px !important;
+    margin-bottom: 6px !important;
+    padding: 1px 2px 6px !important;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .transaction-page .erp-transaction-list-page [class*="premium-title"] h2 {
+    font-size: 16px !important;
+    line-height: 1.2 !important;
+  }
+
+  .transaction-page .erp-transaction-list-page [class*="premium-title"] p {
+    margin: 1px 0 0 !important;
+    font-size: 12px !important;
+  }
+
+  .transaction-page .erp-transaction-list-page [class*="heading-actions"] {
+    gap: 6px;
+  }
+
+  .transaction-page .erp-transaction-list-page [class*="heading-actions"] button {
+    box-sizing: border-box;
+    height: 32px !important;
+    min-height: 32px !important;
+    padding: 0 10px !important;
+    border-radius: 6px;
+    font-size: 12px !important;
+    box-shadow: none;
+  }
+
+  .transaction-page .erp-transaction-list-page [class*="heading-actions"] [class*="add-button"] {
+    border: 1px solid #24549a !important;
+    background: #24549a !important;
+    background-image: none !important;
+    color: #fff !important;
+  }
+
+  .transaction-page .erp-transaction-list-page [class*="heading-actions"] [class*="excel-button"] {
+    border: 1px solid #15803d !important;
+    background: #fff !important;
+    color: #15803d !important;
+  }
+
+  .transaction-page .erp-transaction-list-page [class*="heading-actions"] [class*="pdf-button"] {
+    border: 1px solid #dc2626 !important;
+    background: #fff !important;
+    color: #dc2626 !important;
+  }
+
+  .transaction-page .erp-transaction-list-page [class*="heading-actions"] [class*="print-button"] {
+    border: 1px solid #475569 !important;
+    background: #fff !important;
+    color: #475569 !important;
+  }
+
+  .transaction-page .erp-transaction-list-page [class*="heading-actions"] button:has(svg.lucide-printer) {
+    border: 1px solid #475569 !important;
+    background: #fff !important;
+    color: #475569 !important;
+  }
+
+  .transaction-page .erp-transaction-list-page [class*="search-box"] {
+    height: 32px !important;
+    min-height: 32px !important;
+  }
+
+  .transaction-page .erp-transaction-list-page [class*="search-box"] input {
+    height: 32px !important;
+    min-height: 32px !important;
+    font-size: 12px !important;
+  }
+
+  .transaction-page .erp-transaction-list-page table thead th {
+    box-sizing: border-box;
+    height: 30px !important;
+    min-height: 30px !important;
+    padding: 0 10px !important;
+    border-color: #3075ee !important;
+    background: #0759eb !important;
+    color: #fff !important;
+    font-size: 12px !important;
+    line-height: 30px !important;
+  }
+
+  .transaction-page .erp-transaction-list-page table tbody td {
+    box-sizing: border-box;
+    height: 36px !important;
+    padding: 3px 10px !important;
+    font-size: 12px !important;
+  }
+
+  .transaction-page .erp-transaction-list-page table tbody tr:nth-child(odd) td {
+    background: #fff !important;
+  }
+
+  .transaction-page .erp-transaction-list-page table tbody tr:nth-child(even) td {
+    background: #f7faff !important;
+  }
+
+  .transaction-page .erp-transaction-list-page table tbody tr:hover td {
+    background: #edf4ff !important;
+  }
+
+  .transaction-page .erp-transaction-list-page :is(
+    .receipt-premium-row-actions,
+    .cheque-bounce-row-actions,
+    .pdc-docket-row-actions,
+    .journal-row-actions,
+    .contra-row-actions,
+    .payment-row-actions,
+    .collection-voucher-row-actions
+  ) button[class] {
+    box-sizing: border-box;
+    width: 28px !important;
+    min-width: 28px !important;
+    height: 28px !important;
+    min-height: 28px !important;
+    padding: 0 !important;
+  }
+
+  .transaction-page .erp-transaction-list-page .receipt-premium-action-button.view {
+    border-color: #24549a !important;
+    color: #24549a !important;
+  }
+
+  .transaction-page .erp-transaction-list-page .receipt-premium-action-button.edit {
+    border-color: #b45309 !important;
+    color: #b45309 !important;
+  }
+
+  .transaction-page .erp-transaction-list-page .receipt-premium-action-button.delete {
+    border-color: #dc2626 !important;
+    color: #dc2626 !important;
+  }
+
+  .transaction-page .erp-transaction-list-page .pdc-docket-row-actions button:not([class]) {
+    height: 28px !important;
+    min-height: 28px !important;
+    padding: 0 8px !important;
+    border: 1px solid #15803d !important;
+    border-radius: 5px;
+    background: #fff !important;
+    color: #15803d !important;
+    font-size: 12px !important;
+  }
+
+  .transaction-page .erp-transaction-list-page [class*="pagination-footer"] {
+    font-size: 12px !important;
+  }
+
+  .transaction-page .erp-transaction-list-page [class*="pagination"] :is(button, select) {
+    height: 32px !important;
+    min-height: 32px !important;
+    font-size: 12px !important;
+  }
+
+  .transaction-page .receipt-billing-page button.receipt-save-main-btn,
+  .transaction-page .voucher-design button.voucher-primary-button,
+  .transaction-page .voucher-journal .voucher-footer-actions button.voucher-primary-button {
+    box-sizing: border-box;
+    height: 32px !important;
+    min-height: 32px !important;
+    padding: 0 12px !important;
+    border: 1px solid #24549a !important;
+    border-radius: 6px !important;
+    background: #24549a !important;
+    background-image: none !important;
+    color: #fff !important;
+    font-size: 12px !important;
+    font-weight: 700 !important;
+    box-shadow: none !important;
+  }
+
+  .transaction-page .voucher-design button.voucher-secondary-button,
+  .transaction-page .payment-compact-form button.payment-compact-close {
+    box-sizing: border-box;
+    height: 32px !important;
+    min-height: 32px !important;
+    border-color: #475569 !important;
+    background: #fff !important;
+    color: #475569 !important;
+    font-size: 12px !important;
+  }
+}
+
+@media screen and (max-width: 800px) {
+  .transaction-page .erp-transaction-list-page {
+    width: calc(100% - 12px) !important;
+    margin: 6px !important;
+    padding: 8px !important;
+  }
+}

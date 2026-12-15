@@ -1,6 +1,7 @@
 import React from "react";
 import { Settings, Building2, Calculator, ClipboardList, Tags, SlidersHorizontal } from "lucide-react";
 import { API_URL } from "./api/config";
+import { useFormExitGuard } from "./components/UnsavedChangesDialog";
 import "./GeneralSetup1.css";
 
 /* =========================================================
@@ -271,6 +272,7 @@ const GeneralSetup1 = ({
     onSettingsSaved,
     isAdmin = false,
 }) => {
+    const { markDirty, resetDirty, requestCancel, dialog } = useFormExitGuard();
     const [generalSetup, setGeneralSetup] =
         React.useState(() =>
             createDefaultGeneralSetup()
@@ -972,6 +974,15 @@ allowGstRate:
     const hasChanges =
         JSON.stringify(generalSetup) !==
         JSON.stringify(initialSetup);
+    React.useEffect(() => {
+        if (hasChanges) markDirty();
+        else resetDirty();
+    }, [hasChanges, markDirty, resetDirty]);
+    const cancelChanges = () => requestCancel(() => {
+        setGeneralSetup(initialSetup);
+        setMessage("");
+        resetDirty();
+    }, { saving });
 
     const handleReset = () => {
         const defaults =
@@ -1412,7 +1423,7 @@ if (
                 <div className="gs-single-actions">
                     <input type="search" className="gs-single-search" aria-label="Search settings" placeholder="Search settings..." value={search} onChange={(event) => setSearch(event.target.value)} />
                     <button type="button" className="gs-button gs-button-primary" onClick={handleSave} disabled={disabled || !hasChanges}>{saving ? <><span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true" /> Saving...</> : "Save Changes"}</button>
-                    <button type="button" className="gs-button gs-button-secondary" onClick={() => { setGeneralSetup(initialSetup); setMessage(""); }} disabled={disabled || !hasChanges}>Cancel</button>
+                    <button type="button" className="gs-button gs-button-secondary" onClick={cancelChanges} disabled={disabled || !hasChanges}>Cancel</button>
                     <button type="button" className="gs-button gs-button-secondary" onClick={handleReset} disabled={disabled}>Reset to Default</button>
                 </div>
             </div>
@@ -1444,6 +1455,7 @@ if (
             </div>
             {visibleSettings.length === 0 && <p>No settings match your search.</p>}
             <div className={`general-setup-footer ${hasChanges ? "has-changes" : ""}`} role="status">{message || (hasChanges ? "You have unsaved changes. Click Save Changes to apply them." : "Changes apply after saving.")}</div>
+            {dialog}
         </div>
     );
 };

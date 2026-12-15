@@ -3,7 +3,7 @@ import express from "express";
 import mongoose from "mongoose";
 import { createHash } from "node:crypto";
 import { nextDocumentNumber } from "./counters.js";
-import { Journal, postBalancedJournal } from "./accounting.js";
+import { Journal, postBalancedJournal, reverseSourceJournal } from "./accounting.js";
 import { writeAuditEvent } from "./audit.js";
 import { openingOutstanding, openingBillRows, allocateOpening, releaseOpening, reverseOpeningAwareJournal } from './openingBalances.js';
 import { buildPdcDocketUpdate } from "./pdcDocketUpdate.js";
@@ -42,6 +42,75 @@ export const normalizePaymentAllocations = (body) => (Array.isArray(body.allocat
     allocatedAmount: Number(item.allocatedAmount ?? item.newAdjusted ?? 0),
   }))
   .filter((item) => item.allocatedAmount > 0);
+
+export const stableFingerprint = (value) => {
+  const normalized = (input) => {
+    if (Array.isArray(input)) return input.map(normalized);
+    if (input && typeof input === "object") {
+      return Object.keys(input).sort().reduce((result, key) => {
+        if (input[key] !== undefined) result[key] = normalized(input[key]);
+        return result;
+      }, {});
+    }
+    return input;
+  };
+  return createHash("sha256").update(JSON.stringify(normalized(value))).digest("hex");
+};
+
+export const paymentPayloadFingerprint = (body, amount, allocations) =>
+  stableFingerprint({
+    amount,
+    vDate: String(body.vDate || ""),
+    partyCode: String(body.partyCode || body.partyId || ""),
+    partyName: String(body.partyName || ""),
+    bankCash: String(body.bankCash || ""),
+    narration: String(body.narration || body.narr || ""),
+    reference: String(body.reference || body.chqNo || ""),
+    chequeNo: String(body.chequeNo || body.chqNo || ""),
+    chequeDate: String(body.chequeDate || body.chqDate || ""),
+    clearingDate: String(body.clearingDate || ""),
+    partyBankName: String(body.partyBankName || ""),
+    bankAccountNo: String(body.bankAccountNo || ""),
+    allocations: allocations.map((item) => ({
+      trn: item.trn,
+      trnSeries: item.trnSeries,
+      voucherNo: item.voucherNo,
+      amount: item.amount,
+      previouslyAdjusted: item.previouslyAdjusted,
+      allocatedAmount: item.allocatedAmount,
+      openingTransactionId: item.openingTransactionId || "",
+    })),
+  });
+
+export const receiptPayloadFingerprint = (body, receiptAmount, receiptMode, bankCash, bills) =>
+  stableFingerprint({
+    receiptAmount,
+    receiptDate: String(body.receiptDate || ""),
+    partyId: String(body.partyId || body.partyName || ""),
+    partyName: String(body.partyName || ""),
+    bankCash,
+    receiptMode,
+    chequeNo: String(body.chequeNo || ""),
+    chequeDate: String(body.chequeDate || ""),
+    drawerBankName: String(body.drawerBankName || body.drawerBank || ""),
+    micr: String(body.micr || ""),
+    transactionNo: String(body.transactionNo || ""),
+    upiId: String(body.upiId || ""),
+    reference: String(body.reference || ""),
+    narration: String(body.narration || ""),
+    billSeries: String(body.billSeries || ""),
+    billNo: String(body.billNo || ""),
+    salesInvoiceId: String(body.salesInvoiceId || ""),
+    allocations: bills.map((item) => ({
+      openingTransactionId: item.openingTransactionId || "",
+      trnSeries: item.trnSeries,
+      trnNo: item.trnNo,
+      trnDate: item.trnDate,
+      nowAdjust: item.nowAdjust,
+      discAmt: item.discAmt,
+      remark: item.remark,
+    })),
+  });
 
 export default function createTransactionRouter(securityRouter) {
 
@@ -216,6 +285,7 @@ receiptBills: [
         firmId: String,
         distributorId: String,
         idempotencyKey: { type: String, default: "" },
+        payloadFingerprint: { type: String, default: "" },
         status: { type: String, enum: ["POSTED", "REVERSED"], default: "POSTED" },
         reversedAt: { type: Date, default: null },
         reversedBy: { type: String, default: "" },
@@ -952,6 +1022,7 @@ const paymentSchema = new mongoose.Schema({
   bankAccountNo: { type: String, default: "" },
   allocations: { type: [paymentAllocationSchema], default: [] },
   idempotencyKey: { type: String, default: "" },
+  payloadFingerprint: { type: String, default: "" },
   status: { type: String, enum: ["POSTED", "REVERSED"], default: "POSTED" },
   reversedAt: { type: Date, default: null },
   reversedBy: { type: String, default: "" },
@@ -1332,9 +1403,8 @@ router.post(
     const session = await mongoose.startSession();
     const idempotencyKey = String(req.get("Idempotency-Key") || req.body.idempotencyKey || "").trim();
     try {
-      const duplicate = idempotencyKey ? await Payment.findOne(tenantFilter(req, { idempotencyKey })).lean() : null;
-      if (duplicate) return res.status(200).json({ success: true, data: duplicate, duplicate: true });
       let saved;
+      let replayed = false;
       await session.withTransaction(async () => {
         const amount = paymentAmountFromBody(req.body);
         const partyName = String(req.body.partyName || "").trim();
@@ -1346,6 +1416,21 @@ router.post(
         const allocationTotal = incomingAllocations.reduce((sum, item) => sum + item.allocatedAmount, 0);
         if (allocationTotal > amount + 0.01) {
           throw Object.assign(new Error("Bill allocations cannot exceed the payment amount."), { statusCode: 400 });
+        }
+        const payloadFingerprint = paymentPayloadFingerprint(req.body, amount, incomingAllocations);
+        if (idempotencyKey) {
+          const duplicate = await Payment.findOne(tenantFilter(req, { idempotencyKey })).lean();
+          if (duplicate) {
+            if (String(duplicate.payloadFingerprint || "") && duplicate.payloadFingerprint !== payloadFingerprint) {
+              throw Object.assign(new Error("The Idempotency-Key was already used with a different payment payload."), { statusCode: 409 });
+            }
+            if (!duplicate.payloadFingerprint) {
+              await Payment.updateOne(tenantFilter(req, { _id: duplicate._id, payloadFingerprint: "" }), { $set: { payloadFingerprint } });
+            }
+            saved = duplicate;
+            replayed = true;
+            return;
+          }
         }
         const allocations = await reservePaymentAllocations(req, incomingAllocations, partyName, session);
         const last = await Payment.findOne(tenantFilter(req)).sort({ vNo: -1 }).session(session).lean();
@@ -1365,7 +1450,7 @@ router.post(
           reference: String(req.body.reference || req.body.chqNo || ""),
           chequeNo: String(req.body.chequeNo || req.body.chqNo || ""), chequeDate: String(req.body.chequeDate || req.body.chqDate || ""),
           clearingDate: String(req.body.clearingDate || ""), partyBankName: String(req.body.partyBankName || ""),
-          bankAccountNo: String(req.body.bankAccountNo || ""), allocations, idempotencyKey,
+          bankAccountNo: String(req.body.bankAccountNo || ""), allocations, idempotencyKey, payloadFingerprint,
         }], { session });
         await postBalancedJournal({
           distributorId: req.auth.distributorId, firmId: req.auth.firmId,
@@ -1378,11 +1463,24 @@ router.post(
         }, session);
         await writeAuditEvent(req, { entityType: "PAYMENT", entityId: String(saved._id), action: "CREATE", after: saved.toObject() }, session);
       });
-      return res.status(201).json({ success: true, data: saved });
+      return res.status(replayed ? 200 : 201).json({ success: true, data: saved, ...(replayed ? { duplicate: true } : {}) });
     } catch (error) {
       if (error?.code === 11000 && idempotencyKey) {
         const duplicate = await Payment.findOne(tenantFilter(req, { idempotencyKey })).lean();
-        if (duplicate) return res.status(200).json({ success: true, data: duplicate, duplicate: true });
+        if (duplicate) {
+          let payloadFingerprint;
+          try {
+            const amount = paymentAmountFromBody(req.body);
+            payloadFingerprint = paymentPayloadFingerprint(req.body, amount, normalizePaymentAllocations(req.body));
+          } catch {}
+          if (payloadFingerprint && String(duplicate.payloadFingerprint || "") && duplicate.payloadFingerprint !== payloadFingerprint) {
+            return res.status(409).json({ success: false, message: "The Idempotency-Key was already used with a different payment payload." });
+          }
+          if (payloadFingerprint && !duplicate.payloadFingerprint) {
+            await Payment.updateOne(tenantFilter(req, { _id: duplicate._id, payloadFingerprint: "" }), { $set: { payloadFingerprint } });
+          }
+          return res.status(200).json({ success: true, data: duplicate, duplicate: true });
+        }
       }
       return res.status(error.statusCode || (error?.code === 11000 ? 409 : 500)).json({ success: false, message: error.statusCode || error?.code === 11000 ? error.message : "Payment could not be posted." });
     } finally {
@@ -1478,6 +1576,7 @@ async function postReceipt(req, res, alternate = false) {
     const session = await mongoose.startSession();
     const input = req.body || {};
     let body = input;
+    let payloadFingerprint = "";
     const idempotencyKey = String(req.headers["idempotency-key"] || input.idempotencyKey || "").trim();
     const sendReceipt = (status, receipt) => res.status(status).json({
       success: true,
@@ -1488,9 +1587,6 @@ async function postReceipt(req, res, alternate = false) {
       if (idempotencyKey.length < 16 || idempotencyKey.length > 200) {
         return res.status(400).json({ success: false, message: "A stable Idempotency-Key is required." });
       }
-
-      const existing = await Receipt.findOne(tenantFilter(req, { idempotencyKey })).lean();
-      if (existing) return sendReceipt(200, existing);
 
       if (alternate) {
         const billSeries = String(input.billSeries || "").trim();
@@ -1556,6 +1652,17 @@ async function postReceipt(req, res, alternate = false) {
         return res.status(400).json({ success: false, message: "Receipt amount must be positive and at least the cash allocated to bills." });
       }
       const unadjustedAmount = Number(Math.max(receiptAmount - cashAllocated, 0).toFixed(2));
+      payloadFingerprint = receiptPayloadFingerprint(body, receiptAmount, receiptMode, bankCash, bills);
+      const existing = await Receipt.findOne(tenantFilter(req, { idempotencyKey })).lean();
+      if (existing) {
+        if (String(existing.payloadFingerprint || "") && existing.payloadFingerprint !== payloadFingerprint) {
+          return res.status(409).json({ success: false, message: "The Idempotency-Key was already used with a different receipt payload." });
+        }
+        if (!existing.payloadFingerprint) {
+          await Receipt.updateOne(tenantFilter(req, { _id: existing._id, payloadFingerprint: "" }), { $set: { payloadFingerprint } });
+        }
+        return sendReceipt(200, existing);
+      }
 
       let savedReceipt;
       let replayed = false;
@@ -1740,6 +1847,7 @@ async function postReceipt(req, res, alternate = false) {
           unadjustedAmount,
           receiptBills: bills,
           idempotencyKey,
+          payloadFingerprint,
           status: "POSTED",
           addUser: req.auth.userId,
         };
@@ -1763,7 +1871,15 @@ async function postReceipt(req, res, alternate = false) {
     } catch (error) {
       if (error?.code === 11000) {
         const existing = await Receipt.findOne(tenantFilter(req, { idempotencyKey })).lean();
-        if (existing) return sendReceipt(200, existing);
+        if (existing) {
+          if (payloadFingerprint && String(existing.payloadFingerprint || "") && existing.payloadFingerprint !== payloadFingerprint) {
+            return res.status(409).json({ success: false, message: "The Idempotency-Key was already used with a different receipt payload." });
+          }
+          if (payloadFingerprint && !existing.payloadFingerprint) {
+            await Receipt.updateOne(tenantFilter(req, { _id: existing._id, payloadFingerprint: "" }), { $set: { payloadFingerprint } });
+          }
+          return sendReceipt(200, existing);
+        }
         if (alternate) return res.status(409).json({ success: false, message: "Receipt already exists" });
         const { keyPattern, keyValue } = error;
         if (keyPattern?.distributorId === 1 && keyPattern?.firmId === 1 &&
@@ -1804,7 +1920,7 @@ router.get(
     } catch (error) {
         res.status(500).json({
             success: false,
-            message: error.message,
+            message: "Receipt details could not be loaded.",
         });
     }
 });
@@ -3096,7 +3212,7 @@ router.get(
     } catch (error) {
         res.status(500).json({
             success: false,
-            message: error.message,
+            message: "Receipt details could not be loaded.",
         });
     }
 });
@@ -3114,11 +3230,95 @@ router.delete(
         await session.withTransaction(async () => {
           const receipt = await Receipt.findOne(tenantFilter(req, { _id: req.params.id, status: { $ne: "REVERSED" } })).session(session);
           if (!receipt) throw Object.assign(new Error("Receipt not found or already reversed."), { statusCode: 404 });
-          if (receipt.receiptSource === "SETTLE_LOAD") throw Object.assign(new Error("This receipt belongs to a load settlement and cannot be reversed separately."), { statusCode: 409 });
           const before = receipt.toObject();
           await cancelHeldChequeForReceiptReversal(req, receipt, session);
           await releaseReceiptAllocationsForReversal(req, receipt, session);
           await reverseOpeningAwareJournal({ distributorId: req.auth.distributorId, firmId: req.auth.firmId, sourceType: "RECEIPT", sourceId: String(receipt._id), createdBy: req.auth.userId, documentDate: receipt.receiptDate, reason: req.body?.reason || "Receipt reversal", requirePostedJournal: true }, receipt.receiptBills, session);
+          if (receipt.receiptSource === "SETTLE_LOAD") {
+            const settlementCollection = mongoose.connection.collection("T_SettleLoad");
+            const settlementBill = (receipt.receiptBills || []).find((bill) => !bill.openingTransactionId);
+            const loadSeries = String(receipt.loadSeries || "").trim();
+            const loadNo = String(receipt.loadNo || "").trim();
+            if (!settlementBill || !loadSeries || !loadNo) {
+              throw Object.assign(new Error("The settlement link is missing for this receipt. Reconcile the receipt before reversal."), { statusCode: 409 });
+            }
+            const settlement = await settlementCollection.findOne({
+              distributorId: req.auth.distributorId,
+              firmId: req.auth.firmId,
+              loadSeries,
+              loadNo,
+              isActive: true,
+              bills: {
+                $elemMatch: {
+                  billSeries: String(settlementBill.trnSeries || "").trim(),
+                  billNo: String(settlementBill.trnNo || "").trim(),
+                },
+              },
+            }, { session });
+            if (!settlement) {
+              throw Object.assign(new Error("The active Settle Load linked to this receipt was not found."), { statusCode: 409 });
+            }
+            const originalBillAmount = (settlement.bills || []).filter(
+              (bill) => String(bill.billSeries || "").trim() === String(settlementBill.trnSeries || "").trim() &&
+                String(bill.billNo || "").trim() === String(settlementBill.trnNo || "").trim()
+            );
+            if (originalBillAmount.length !== 1) {
+              throw Object.assign(new Error("The Settle Load bill reference is ambiguous. Reconcile the settlement before reversal."), { statusCode: 409 });
+            }
+            const linkedBill = originalBillAmount[0];
+            const reopenedPendingAmount = Number(linkedBill.originalBillAmount ?? linkedBill.billAmount ?? settlementBill.amount ?? 0);
+            const reopened = await settlementCollection.updateOne(
+              {
+                _id: settlement._id,
+                distributorId: req.auth.distributorId,
+                firmId: req.auth.firmId,
+                isActive: true,
+                "bills.billSeries": String(settlementBill.trnSeries || "").trim(),
+                "bills.billNo": String(settlementBill.trnNo || "").trim(),
+              },
+              {
+                $set: {
+                  "bills.$.receiptAmount": 0,
+                  "bills.$.receiptDate": "",
+                  "bills.$.receiptMode": "",
+                  "bills.$.receiptSeries": "",
+                  "bills.$.receiptNo": "",
+                  "bills.$.bankCode": "",
+                  "bills.$.bankCash": "",
+                  "bills.$.bankName": "",
+                  "bills.$.chequeNo": "",
+                  "bills.$.chequeDate": "",
+                  "bills.$.drawerBank": "",
+                  "bills.$.drawerBankId": "",
+                  "bills.$.micr": "",
+                  "bills.$.upiId": "",
+                  "bills.$.transactionNo": "",
+                  "bills.$.receiptNarration": "",
+                  "bills.$.pendingAmount": reopenedPendingAmount,
+                  "bills.$.adjust": "N",
+                  "bills.$.pending": "N",
+                  "bills.$.cancel": "N",
+                  "bills.$.transferToNextLoad": false,
+                  "bills.$.status": "Pending",
+                  "bills.$.hasUnsavedReceipt": false,
+                },
+              },
+              { session }
+            );
+            if (reopened.matchedCount !== 1) {
+              throw Object.assign(new Error("The linked Settle Load changed during reversal. Reload and retry."), { statusCode: 409 });
+            }
+            await settlementCollection.updateOne(
+              { _id: settlement._id, distributorId: req.auth.distributorId, firmId: req.auth.firmId, isActive: true },
+              {
+                $inc: {
+                  totalReceiptAmount: -Number(receipt.receiptAmount || 0),
+                  totalPendingAmount: Number(receipt.receiptAmount || 0),
+                },
+              },
+              { session }
+            );
+          }
           receipt.status = "REVERSED"; receipt.reversedAt = new Date(); receipt.reversedBy = req.auth.userId; receipt.reversalReason = String(req.body?.reason || "User requested reversal");
           await receipt.save({ session });
           await writeAuditEvent(req, { entityType: "RECEIPT", entityId: String(receipt._id), action: "REVERSE", reason: receipt.reversalReason, before, after: receipt.toObject() }, session);
@@ -3310,7 +3510,7 @@ router.post(
 
       return res.status(500).json({
         success: false,
-        message: error.message,
+        message: "Cheque bounce could not be saved.",
       });
     }
   }
@@ -3415,7 +3615,7 @@ router.put(
       return res.json({ success: true, data: updated });
     } catch (error) {
       console.error("Update Cheque Bounce error:", error);
-      return res.status(500).json({ success: false, message: error.message });
+      return res.status(500).json({ success: false, message: "Cheque bounce could not be updated." });
     }
   }
 );
@@ -3434,7 +3634,7 @@ router.get(
     } catch (error) {
         res.status(500).json({
             success: false,
-            message: error.message
+            message: "Cheque bounce records could not be loaded."
         });
     }
 });
@@ -3923,7 +4123,7 @@ router.get(
     } catch (error) {
         res.status(500).json({
             success: false,
-            message: error.message
+            message: "Cheque bounce details could not be loaded."
         });
     }
 });
@@ -3946,7 +4146,7 @@ router.delete(
     } catch (error) {
         res.status(500).json({
             success: false,
-            message: error.message
+            message: "Cheque bounce record could not be checked."
         });
     }
 });
@@ -5101,27 +5301,38 @@ router.post(
   "/contra",
   securityRouter.authorizeRequest("TRANSACTIONS", "CONTRA", "add"),
   async (req, res) => {
+  const session = await mongoose.startSession();
   try {
-    const distributorId = req.auth.distributorId, firmId = req.auth.firmId;
-    const last = await Contra.findOne({ distributorId, firmId }).sort({ tranVNo: -1 }).lean();
-    const importedTranVNo = Number(req.body.tranVNo || 0);
-    const tranVNo = req.body._desktopImport === true && importedTranVNo > 0
-      ? importedTranVNo
-      : await nextDocumentNumber({ distributorId, firmId, documentType: "CONTRA", documentDate: req.body.transactionDate, minimumValue: Number(last?.tranVNo || 0) });
-    const data = await Contra.create({ ...req.body, distributorId, firmId, tranVNo });
-
-    res.status(201).json({
-      success: true,
-      data
+    let data;
+    await session.withTransaction(async () => {
+      const distributorId = req.auth.distributorId, firmId = req.auth.firmId;
+      const amount = Number(req.body.amount || 0);
+      if (!Number.isFinite(amount) || amount <= 0) throw Object.assign(new Error("Contra amount must be greater than zero."), { statusCode: 400 });
+      if (!String(req.body.transactionDate || "").trim()) throw Object.assign(new Error("Contra transaction date is required."), { statusCode: 400 });
+      if (!String(req.body.transactionType || "").trim()) throw Object.assign(new Error("Contra transaction type is required."), { statusCode: 400 });
+      const last = await Contra.findOne({ distributorId, firmId }).sort({ tranVNo: -1 }).session(session).lean();
+      const importedTranVNo = Number(req.body.tranVNo || 0);
+      const tranVNo = req.body._desktopImport === true && importedTranVNo > 0
+        ? importedTranVNo
+        : await nextDocumentNumber({ distributorId, firmId, documentType: "CONTRA", documentDate: req.body.transactionDate, minimumValue: Number(last?.tranVNo || 0), session });
+      [data] = await Contra.create([{ ...req.body, distributorId, firmId, tranVNo }], { session });
+      const debitAccount = String(req.body.debitAccountCode || req.body.fromAccountCode || "").trim();
+      const creditAccount = String(req.body.creditAccountCode || req.body.toAccountCode || "").trim();
+      if (!debitAccount || !creditAccount) throw Object.assign(new Error("Debit and credit accounts are required."), { statusCode: 400 });
+      await postBalancedJournal({
+        distributorId, firmId, sourceType: "CONTRA", sourceId: String(data._id),
+        documentNo: String(tranVNo), documentDate: String(req.body.transactionDate),
+        createdBy: req.auth.userId, lines: [
+          { accountCode: debitAccount, debit: amount, credit: 0, narration: req.body.narration || "Contra" },
+          { accountCode: creditAccount, debit: 0, credit: amount, narration: req.body.narration || "Contra" },
+        ],
+      }, session);
     });
-
+    return res.status(201).json({ success: true, data });
   } catch (err) {
-
-    res.status(500).json({
-      success: false,
-      message: err.message
-    });
-
+    return res.status(err.statusCode || 500).json({ success: false, message: err.statusCode ? err.message : "Contra Voucher could not be saved." });
+  } finally {
+    await session.endSession();
   }
 });
 
@@ -5133,16 +5344,19 @@ router.put(
     "edit"
   ),
   async (req, res) => {
+    const session = await mongoose.startSession();
     try {
+      let updated;
       const contraId = String(req.params.id || "").trim();
-
       if (!mongoose.Types.ObjectId.isValid(contraId)) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid Contra ID."
-        });
+        return res.status(400).json({ success: false, message: "Invalid Contra ID." });
       }
-
+      const body = req.body || {};
+      if (body.distributorId != null && String(body.distributorId) !== req.auth.distributorId ||
+          body.firmId != null && String(body.firmId) !== req.auth.firmId) {
+        return res.status(403).json({ success: false, message: "Voucher ownership cannot be reassigned." });
+      }
+      await session.withTransaction(async () => {
       const existing = await Contra.findOne(tenantFilter(req, { _id: contraId }));
 
       if (!existing) {
@@ -5152,13 +5366,8 @@ router.put(
         });
       }
 
-      const body = req.body || {};
-
-      const distributorId =
-        body.distributorId || existing.distributorId;
-
-      const firmId =
-        body.firmId || existing.firmId;
+      const distributorId = req.auth.distributorId;
+      const firmId = req.auth.firmId;
 
       const tranVNo =
         Number(body.tranVNo) || 0;
@@ -5188,31 +5397,49 @@ router.put(
       delete updateData._id;
       delete updateData.id;
 
-      const updated =
+      const amount = Number(body.amount ?? existing.amount);
+      if (!Number.isFinite(amount) || amount <= 0) throw Object.assign(new Error("Contra amount must be greater than zero."), { statusCode: 400 });
+      await reverseSourceJournal({
+        distributorId, firmId, sourceType: "CONTRA", sourceId: contraId,
+        createdBy: req.auth.userId, documentDate: String(body.transactionDate || existing.transactionDate),
+        reason: "Contra Voucher edit reversal", requirePostedJournal: true,
+      }, session);
+      updated =
         await Contra.findOneAndUpdate(
           tenantFilter(req, { _id: contraId }),
           updateData,
           {
-            new: true,
-            runValidators: true
+            returnDocument: "after",
+            runValidators: true,
+            session
           }
         );
-
-      res.json({
+      const debitAccount = String(body.debitAccountCode || body.fromAccountCode || existing.debitAccountCode || "").trim();
+      const creditAccount = String(body.creditAccountCode || body.toAccountCode || existing.creditAccountCode || "").trim();
+      if (!debitAccount || !creditAccount) throw Object.assign(new Error("Debit and credit accounts are required."), { statusCode: 400 });
+      await postBalancedJournal({
+        distributorId, firmId, sourceType: "CONTRA", sourceId: contraId,
+        documentNo: String(tranVNo), documentDate: String(body.transactionDate || existing.transactionDate),
+        createdBy: req.auth.userId, lines: [
+          { accountCode: debitAccount, debit: amount, credit: 0, narration: body.narration || "Contra edit" },
+          { accountCode: creditAccount, debit: 0, credit: amount, narration: body.narration || "Contra edit" },
+        ],
+      }, session);
+      });
+      return res.json({
         success: true,
         message: "Contra Updated Successfully",
         data: updated
       });
 
     } catch (error) {
-
-      console.error(error);
-
-      res.status(500).json({
+      return res.status(error.statusCode || 500).json({
         success: false,
-        message: error.message
+        message: error.statusCode ? error.message : "Contra Voucher could not be updated."
       });
 
+    } finally {
+      await session.endSession();
     }
   }
 );
@@ -5691,21 +5918,24 @@ router.delete(
   "/contra/:id",
   securityRouter.authorizeRequest("TRANSACTIONS", "CONTRA", "delete"),
   async (req, res) => {
+  const session = await mongoose.startSession();
   try {
-
-    await Contra.findOneAndUpdate(tenantFilter(req, { _id: req.params.id }), { $set: { status: "REVERSED" } });
-
-    res.json({
-      success: true
+    await session.withTransaction(async () => {
+      const existing = await Contra.findOne(tenantFilter(req, { _id: req.params.id, status: { $ne: "REVERSED" } })).session(session);
+      if (!existing) throw Object.assign(new Error("Contra Voucher not found or already reversed."), { statusCode: 404 });
+      await reverseSourceJournal({
+        distributorId: req.auth.distributorId, firmId: req.auth.firmId,
+        sourceType: "CONTRA", sourceId: String(existing._id), createdBy: req.auth.userId,
+        documentDate: existing.transactionDate, reason: "Contra cancellation", requirePostedJournal: true,
+      }, session);
+      existing.status = "REVERSED";
+      await existing.save({ session });
     });
-
+    return res.json({ success: true });
   } catch (err) {
-
-    res.status(500).json({
-      success: false,
-      message: err.message
-    });
-
+    return res.status(err.statusCode || 500).json({ success: false, message: err.statusCode ? err.message : "Contra could not be reversed." });
+  } finally {
+    await session.endSession();
   }
 });
 router.get(
@@ -5777,27 +6007,44 @@ router.post(
   "/collection-voucher",
   securityRouter.authorizeRequest("TRANSACTIONS", "COLLECTION_VOUCHER", "add"),
   async (req, res) => {
+    const session = await mongoose.startSession();
     try {
+      let data;
+      await session.withTransaction(async () => {
         const distributorId = req.auth.distributorId, firmId = req.auth.firmId;
-        const last = await CollectionVoucher.findOne({ distributorId, firmId }).sort({ colVNo: -1 }).lean();
+        const total = Number(req.body.totalCollectionAmount || 0);
+        if (!Number.isFinite(total) || total <= 0) throw Object.assign(new Error("Collection amount must be greater than zero."), { statusCode: 400 });
+        if (!String(req.body.collectionDate || "").trim()) throw Object.assign(new Error("Collection date is required."), { statusCode: 400 });
+        const cash = Number(req.body.totalCashCollection || 0);
+        const cheque = Number(req.body.totalChequeCollection || 0);
+        if (cash + cheque > total + 0.01) throw Object.assign(new Error("Cash and cheque totals cannot exceed collection amount."), { statusCode: 400 });
+        const last = await CollectionVoucher.findOne({ distributorId, firmId }).sort({ colVNo: -1 }).session(session).lean();
         const importedColVNo = Number(req.body.colVNo || 0);
         const colVNo = req.body._desktopImport === true && importedColVNo > 0
           ? importedColVNo
-          : await nextDocumentNumber({ distributorId, firmId, documentType: "COLLECTION_VOUCHER", documentDate: req.body.collectionDate, minimumValue: Number(last?.colVNo || 0) });
-        const data = await CollectionVoucher.create({ ...req.body, distributorId, firmId, colVNo });
-
-        res.status(201).json({
-            success: true,
-            data
-        });
-
+          : await nextDocumentNumber({ distributorId, firmId, documentType: "COLLECTION_VOUCHER", documentDate: req.body.collectionDate, minimumValue: Number(last?.colVNo || 0), session });
+        [data] = await CollectionVoucher.create([{ ...req.body, distributorId, firmId, colVNo }], { session });
+        const partyAccount = String(req.body.partyAccountCode || req.body.partyCode || req.body.bills?.[0]?.partyCode || "").trim();
+        const cashAccount = String(req.body.cashAccountCode || "CASH").trim();
+        const bankAccount = String(req.body.bankAccountCode || "BANK").trim();
+        if (!partyAccount) throw Object.assign(new Error("Collection party account is required."), { statusCode: 400 });
+        const lines = [];
+        if (cash > 0) lines.push({ accountCode: cashAccount, debit: cash, credit: 0, narration: req.body.narration || "Collection" });
+        if (cheque > 0) lines.push({ accountCode: bankAccount, debit: cheque, credit: 0, narration: req.body.narration || "Collection" });
+        const other = Math.max(0, total - cash - cheque);
+        if (other > 0.01) lines.push({ accountCode: bankAccount, debit: other, credit: 0, narration: req.body.narration || "Collection" });
+        lines.push({ accountCode: partyAccount, debit: 0, credit: total, narration: req.body.narration || "Collection" });
+        await postBalancedJournal({
+          distributorId, firmId, sourceType: "COLLECTION_VOUCHER", sourceId: String(data._id),
+          documentNo: String(colVNo), documentDate: String(req.body.collectionDate),
+          createdBy: req.auth.userId, lines,
+        }, session);
+      });
+      return res.status(201).json({ success: true, data });
     } catch (err) {
-
-        res.status(500).json({
-            success: false,
-            message: err.message
-        });
-
+      return res.status(err.statusCode || 500).json({ success: false, message: err.statusCode ? err.message : "Collection Voucher could not be saved." });
+    } finally {
+      await session.endSession();
     }
 });
 router.put(
@@ -5808,16 +6055,19 @@ router.put(
     "edit"
   ),
   async (req, res) => {
+    const session = await mongoose.startSession();
     try {
+      let updated;
       const voucherId = String(req.params.id || "").trim();
-
       if (!mongoose.Types.ObjectId.isValid(voucherId)) {
-        return res.status(400).json({
-          success: false,
-          message: "Invalid Collection Voucher ID."
-        });
+        return res.status(400).json({ success: false, message: "Invalid Collection Voucher ID." });
       }
-
+      const body = req.body || {};
+      if (body.distributorId != null && String(body.distributorId) !== req.auth.distributorId ||
+          body.firmId != null && String(body.firmId) !== req.auth.firmId) {
+        return res.status(403).json({ success: false, message: "Voucher ownership cannot be reassigned." });
+      }
+      await session.withTransaction(async () => {
       const existing =
         await CollectionVoucher.findOne(tenantFilter(req, { _id: voucherId }));
 
@@ -5828,15 +6078,8 @@ router.put(
         });
       }
 
-      const body = req.body || {};
-
-      const distributorId =
-        body.distributorId ||
-        existing.distributorId;
-
-      const firmId =
-        body.firmId ||
-        existing.firmId;
+      const distributorId = req.auth.distributorId;
+      const firmId = req.auth.firmId;
 
       const colVNo =
         Number(body.colVNo) || 0;
@@ -5875,18 +6118,42 @@ router.put(
 
       delete updateData._id;
       delete updateData.id;
-
-      const updated =
+      await reverseSourceJournal({
+        distributorId, firmId, sourceType: "COLLECTION_VOUCHER", sourceId: voucherId,
+        createdBy: req.auth.userId, documentDate: String(body.collectionDate || existing.collectionDate),
+        reason: "Collection Voucher edit reversal", requirePostedJournal: true,
+      }, session);
+      updated =
         await CollectionVoucher.findOneAndUpdate(
           tenantFilter(req, { _id: voucherId }),
           updateData,
           {
-            new: true,
-            runValidators: true
+            returnDocument: "after",
+            runValidators: true,
+            session
           }
         );
-
-      res.json({
+      const total = Number(body.totalCollectionAmount ?? existing.totalCollectionAmount);
+      const cash = Number(body.totalCashCollection ?? existing.totalCashCollection);
+      const cheque = Number(body.totalChequeCollection ?? existing.totalChequeCollection);
+      if (!Number.isFinite(total) || total <= 0) throw Object.assign(new Error("Collection amount must be greater than zero."), { statusCode: 400 });
+      const partyAccount = String(body.partyAccountCode || body.partyCode || body.bills?.[0]?.partyCode || existing.partyAccountCode || existing.partyCode || existing.bills?.[0]?.partyCode || "").trim();
+      if (!partyAccount) throw Object.assign(new Error("Collection party account is required."), { statusCode: 400 });
+      const cashAccount = String(body.cashAccountCode || "CASH").trim();
+      const bankAccount = String(body.bankAccountCode || "BANK").trim();
+      const lines = [];
+      if (cash > 0) lines.push({ accountCode: cashAccount, debit: cash, credit: 0, narration: body.narration || "Collection edit" });
+      if (cheque > 0) lines.push({ accountCode: bankAccount, debit: cheque, credit: 0, narration: body.narration || "Collection edit" });
+      const other = Math.max(0, total - cash - cheque);
+      if (other > 0.01) lines.push({ accountCode: bankAccount, debit: other, credit: 0, narration: body.narration || "Collection edit" });
+      lines.push({ accountCode: partyAccount, debit: 0, credit: total, narration: body.narration || "Collection edit" });
+      await postBalancedJournal({
+        distributorId, firmId, sourceType: "COLLECTION_VOUCHER", sourceId: voucherId,
+        documentNo: String(colVNo), documentDate: String(body.collectionDate || existing.collectionDate),
+        createdBy: req.auth.userId, lines,
+      }, session);
+      });
+      return res.json({
         success: true,
         message:
           "Collection Voucher Updated Successfully",
@@ -5894,14 +6161,13 @@ router.put(
       });
 
     } catch (error) {
-
-      console.error(error);
-
-      res.status(500).json({
+      return res.status(error.statusCode || 500).json({
         success: false,
-        message: error.message
+        message: error.statusCode ? error.message : "Collection Voucher could not be updated."
       });
 
+    } finally {
+      await session.endSession();
     }
   }
 );
@@ -6414,24 +6680,25 @@ router.delete(
   "/collection-voucher/:id",
   securityRouter.authorizeRequest("TRANSACTIONS", "COLLECTION_VOUCHER", "delete"),
   async (req, res) => {
-
+    const session = await mongoose.startSession();
     try {
-
-        await CollectionVoucher.findOneAndUpdate(tenantFilter(req, { _id: req.params.id }), { $set: { status: "REVERSED" } });
-
-        res.json({
-            success: true
-        });
-
+      await session.withTransaction(async () => {
+        const existing = await CollectionVoucher.findOne(tenantFilter(req, { _id: req.params.id, status: { $ne: "REVERSED" } })).session(session);
+        if (!existing) throw Object.assign(new Error("Collection Voucher not found or already reversed."), { statusCode: 404 });
+        await reverseSourceJournal({
+          distributorId: req.auth.distributorId, firmId: req.auth.firmId,
+          sourceType: "COLLECTION_VOUCHER", sourceId: String(existing._id), createdBy: req.auth.userId,
+          documentDate: existing.collectionDate, reason: "Collection Voucher cancellation", requirePostedJournal: true,
+        }, session);
+        existing.status = "REVERSED";
+        await existing.save({ session });
+      });
+      return res.json({ success: true });
     } catch (err) {
-
-        res.status(500).json({
-            success: false,
-            message: err.message
-        });
-
+      return res.status(err.statusCode || 500).json({ success: false, message: err.statusCode ? err.message : "Collection Voucher could not be reversed." });
+    } finally {
+      await session.endSession();
     }
-
 });
 
 router.get(

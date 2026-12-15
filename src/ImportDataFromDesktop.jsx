@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, DatabaseBackup, Download, FileSpreadsheet, Pause, Play, RotateCcw, ShieldCheck, Undo2, Upload, X } from "lucide-react";
 import { API_URL } from "./api/config";
 import { authenticateUpload } from "./api/client";
+import { appConfirm } from "./components/dialogService";
 
 const authHeaders = () => ({});
 const formatDuration = (seconds) => {
@@ -204,7 +205,16 @@ export default function ImportDataFromDesktop({ onClose }) {
   };
 
   const controlImport = async (action) => {
-    if (action === "rollback" && !window.confirm("Rollback only records created by this desktop import job?")) return;
+    if (action === "rollback") {
+      const confirmed = await appConfirm({
+        type: "danger",
+        title: "Rollback desktop import?",
+        message: "Rollback only records created by this desktop import job?",
+        confirmText: "Rollback",
+        cancelText: "Cancel",
+      });
+      if (!confirmed) return;
+    }
     setActionBusy(action); setError("");
     try {
       const result = await postAction(`/import/${action}`);

@@ -1,4 +1,4 @@
-@import url("https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap");
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap");
 
 /*
  * ERP global visual foundation
@@ -59,12 +59,75 @@
   --erp-shadow-popup: 0 12px 30px rgba(15, 23, 42, 0.16);
   --erp-focus-ring: 0 0 0 3px rgba(37, 99, 235, 0.16);
 
-  --erp-font-family: "Plus Jakarta Sans", Inter, "Segoe UI", Arial, sans-serif;
+  --erp-font-family: "Inter", sans-serif;
   --erp-font-size-ui: 13px;
   --erp-font-size-label: 12px;
   --erp-font-size-table: 12px;
   --erp-font-size-table-header: 11px;
   --erp-font-size-helper: 11px;
+}
+
+/* Batch 5: scoped ERP action and spacing consistency.
+   These rules standardize only existing action presentation; component
+   structure, event handlers and form layout remain unchanged. */
+@media screen {
+  :is(.dashboard-container, .transaction-page)
+    :is(.btn-save, .save-btn, .form-save-button, .billing-save-button,
+         .btn-primary, .btn-add-new, .erp-primary-action) {
+    min-height: var(--erp-control-height);
+    height: var(--erp-control-height);
+    padding: 0 var(--erp-space-3);
+    border-radius: var(--erp-radius-control);
+    background: var(--erp-primary);
+    border-color: var(--erp-primary);
+  }
+
+  :is(.dashboard-container, .transaction-page)
+    :is(.btn-save, .save-btn, .form-save-button, .billing-save-button,
+         .btn-primary, .btn-add-new, .erp-primary-action):hover {
+    background: var(--erp-primary-hover);
+  }
+
+  :is(.dashboard-container, .transaction-page) :is(.btn-edit) {
+    min-height: 32px;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: var(--erp-radius-control);
+  }
+
+  :is(.dashboard-container, .transaction-page) :is(.btn-delete, .delete-btn) {
+    min-height: 32px;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: var(--erp-radius-control);
+  }
+
+  :is(.dashboard-container, .transaction-page)
+    :is(.btn-cancel, .btn-secondary, .cancel-btn, .close-btn) {
+    min-height: var(--erp-control-height);
+    height: var(--erp-control-height);
+    padding: 0 var(--erp-space-3);
+    border-radius: var(--erp-radius-control);
+  }
+
+  :is(.dashboard-container, .transaction-page) :is(.form-actions, .voucher-footer-actions) {
+    gap: var(--erp-space-2);
+  }
+
+  :is(.dashboard-container, .transaction-page) :is(.form-actions) {
+    margin-top: var(--erp-space-4);
+  }
+
+  :is(.dashboard-container, .transaction-page)
+    :is(.form-section, .voucher-form-section, .report-filter-card) {
+    gap: var(--erp-space-2);
+  }
+
+  :is(.dashboard-container, .transaction-page)
+    :is(.form-row, .form-grid, .header-grid, .voucher-header-grid) {
+    column-gap: var(--erp-space-2);
+    row-gap: var(--erp-space-2);
+  }
 }
 
 /* Shared record view mode: keep the existing form layout while making the
@@ -1093,7 +1156,7 @@
   input,
   select,
   textarea {
-    font-family: var(--erp-font-family);
+    font-family: "Inter", sans-serif;
   }
 
   body {
@@ -5464,5 +5527,499 @@
   .erp-master-list-page :is(.firm-ui-page-size, .user-ui-page-size) select {
     background-image: none !important;
     appearance: auto !important;
+  }
+}
+
+/* Rendered ERP consistency pass: scoped transaction entry and list primitives.
+   Print and invoice/PDF layouts are intentionally excluded. */
+@media screen {
+  :is(.dashboard-container, .transaction-page) :is(.sales-billing-page, .receipt-billing-page, .cheque-bounce-billing-page) {
+    font-family: var(--erp-font-family);
+  }
+  :is(.dashboard-container, .transaction-page) .sales-billing-page { padding: 10px 14px !important; }
+  :is(.dashboard-container, .transaction-page) :is(.sales-billing-page-header, .receipt-billing-header) {
+    min-height: 52px; padding: 8px 14px !important;
+  }
+  :is(.dashboard-container, .transaction-page) :is(.sales-billing-title, .receipt-billing-title, .cheque-bounce-title) {
+    font-size: 17px !important; font-weight: 700 !important; line-height: 1.25 !important;
+  }
+  :is(.dashboard-container, .transaction-page) :is(.sales-billing-page h2, .receipt-billing-page h2, .cheque-bounce-billing-page h2) {
+    font-size: 17px !important; font-weight: 700 !important; line-height: 1.25 !important;
+  }
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-header-section, .receipt-header-section, .cheque-bounce-entry-section) {
+    padding: 8px 14px 10px !important;
+  }
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-field, .receipt-field, .cheque-bounce-field) { gap: 3px; }
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-field label, .receipt-field > label, .cheque-bounce-field label) {
+    min-height: 14px; margin: 0; font-family: var(--erp-font-family);
+    font-size: 12px !important; font-weight: 600 !important; line-height: 1.3 !important;
+  }
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-control, .receipt-field > input, .receipt-field > select,
+         .cheque-bounce-field input:not([type="hidden"]), .cheque-bounce-field select) {
+    height: 36px !important; min-height: 36px !important; max-height: 36px !important;
+  }
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-save-button, .receipt-save-main-btn, .cheque-bounce-save-btn) {
+    height: 36px !important; min-height: 36px !important; padding: 0 12px !important;
+    border: 1px solid #24549a !important; border-radius: 6px !important;
+    background: #24549a !important; background-image: none !important;
+    color: #ffffff !important; font-family: var(--erp-font-family);
+    font-size: 12px !important; font-weight: 700 !important;
+  }
+  :is(.dashboard-container, .transaction-page) :is(.billing-preview-button, .receipt-preview-btn) {
+    height: 36px !important; min-height: 36px !important; padding: 0 12px !important;
+    border: 1px solid #96baff !important; border-radius: 6px !important;
+    background: #ffffff !important; color: #1d4ed8 !important;
+    font-family: var(--erp-font-family); font-size: 12px !important; font-weight: 700 !important;
+  }
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-toolbar-button, .billing-grid-small-button) {
+    height: 32px !important; min-height: 32px !important; padding: 0 10px !important;
+    border: 1px solid #a8bee3 !important; border-radius: 6px !important;
+    background: #ffffff !important; color: #24549a !important;
+    font-family: var(--erp-font-family); font-size: 12px !important; font-weight: 700 !important;
+  }
+  .erp-transaction-list-page :is(.ts-grid-card, .ts-load-grid-card, .premium-list-table-card,
+    .receipt-premium-table-card, .journal-table-card, .payment-table-card,
+    .cheque-bounce-table-card, .pdc-docket-table-card, .contra-table-card,
+    .collection-voucher-table-card) { border-radius: 8px !important; }
+  .erp-transaction-list-page table :is(th, td) { font-family: var(--erp-font-family); }
+  .erp-transaction-list-page table thead th {
+    height: 35px !important; padding: 0 10px !important;
+    font-size: 12px !important; font-weight: 700 !important; line-height: 35px !important;
+  }
+  .erp-transaction-list-page table tbody td {
+    height: 38px !important; padding: 6px 10px !important; font-size: 12px !important;
+  }
+  .erp-transaction-list-page :is(.ts-row-actions, .receipt-premium-actions,
+    .journal-row-actions, .payment-row-actions, .cheque-bounce-row-actions,
+    .pdc-docket-row-actions, .contra-row-actions, .collection-voucher-row-actions) { gap: 4px; }
+  .erp-transaction-list-page :is(.ts-row-actions, .receipt-premium-actions,
+    .journal-row-actions, .payment-row-actions, .cheque-bounce-row-actions,
+    .pdc-docket-row-actions, .contra-row-actions, .collection-voucher-row-actions) button {
+    width: 32px !important; min-width: 32px !important;
+    height: 32px !important; min-height: 32px !important; padding: 0 !important;
+  }
+  .erp-transaction-list-page :is(.ts-grid-footer, .ts-load-grid-footer, .premium-list-footer,
+    .receipt-premium-pagination-footer, .journal-pagination-footer, .payment-pagination-footer,
+    .cheque-bounce-pagination-footer, .pdc-docket-pagination-footer, .contra-pagination-footer,
+    .collection-voucher-pagination-footer) { min-height: 36px; padding: 4px 8px; }
+}
+
+/* Final Batch 5 compact visual correction: effective semantic styles only.
+   This block is intentionally scoped to application rendering, not print/PDF. */
+@media screen {
+  :is(.dashboard-container, .transaction-page) {
+    font-family: "Inter", sans-serif;
+  }
+  :is(.dashboard-container, .transaction-page) :is(button, input, select, textarea, label, h1, h2, h3) {
+    font-family: "Inter", sans-serif !important;
+  }
+
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-save-button, .billing-save-print-button, .purchase-header-save, .purchase-header-save-invoice,
+         .receipt-save-main-btn, .cheque-bounce-save-btn, .compact-btn-primary,
+         .erp-primary-action, .btn-save, .save-btn, .form-save-button,
+         .voucher-primary-button, .contra-save-header-btn, .payment-compact-save,
+         .pdc-save-btn) {
+    height: 32px !important;
+    min-height: 32px !important;
+    padding: 0 12px !important;
+    border: 1px solid #24549a !important;
+    border-radius: 6px !important;
+    background: #24549a !important;
+    background-image: none !important;
+    color: #ffffff !important;
+    box-shadow: none !important;
+    font-family: "Inter", sans-serif;
+    font-size: 12px !important;
+    font-weight: 700 !important;
+  }
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-save-button, .billing-save-print-button, .purchase-header-save, .purchase-header-save-invoice,
+         .receipt-save-main-btn, .cheque-bounce-save-btn, .compact-btn-primary,
+         .erp-primary-action, .btn-save, .save-btn, .form-save-button,
+         .voucher-primary-button, .contra-save-header-btn, .payment-compact-save,
+         .pdc-save-btn):hover {
+    background: #1d4785 !important;
+    background-image: none !important;
+  }
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-save-button, .billing-save-print-button, .purchase-header-save, .purchase-header-save-invoice,
+         .receipt-save-main-btn, .cheque-bounce-save-btn, .compact-btn-primary,
+         .erp-primary-action, .btn-save, .save-btn, .form-save-button,
+         .voucher-primary-button, .contra-save-header-btn, .payment-compact-save,
+         .pdc-save-btn):active {
+    background: #193c70 !important;
+    background-image: none !important;
+  }
+
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-toolbar-button, .billing-grid-small-button, .purchase-toolbar-btn,
+         .billing-preview-button, .receipt-preview-btn) {
+    height: 28px !important;
+    min-height: 28px !important;
+    padding: 0 10px !important;
+    border: 1px solid #24549a !important;
+    border-radius: 6px !important;
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #24549a !important;
+    box-shadow: none !important;
+    font-family: "Inter", sans-serif;
+    font-size: 12px !important;
+    font-weight: 700 !important;
+  }
+
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-close-button, .btn-cancel, .btn-secondary, .cancel-btn, .close-btn) {
+    height: 32px !important;
+    min-height: 32px !important;
+    border: 1px solid #475569 !important;
+    border-radius: 6px !important;
+    background: #ffffff !important;
+    color: #475569 !important;
+    font-family: "Inter", sans-serif;
+    font-size: 12px !important;
+    font-weight: 700 !important;
+  }
+
+  :is(.dashboard-container, .transaction-page) :is(.sales-billing-page, .purchase-billing-page,
+    .receipt-billing-page, .cheque-bounce-billing-page, .sales-service-form,
+    .stock-in-entry-page) {
+    padding: 5px 10px !important;
+  }
+  :is(.dashboard-container, .transaction-page) :is(.sales-billing-page-header,
+    .purchase-billing-header, .receipt-billing-header, .cheque-bounce-header,
+    .sales-billing-page .sales-billing-page-header) {
+    min-height: 44px !important;
+    padding: 5px 10px !important;
+  }
+  :is(.dashboard-container, .transaction-page) :is(.sales-billing-title,
+    .purchase-billing-title-wrap h2, .receipt-billing-title, .cheque-bounce-title,
+    .sales-billing-page h2, .purchase-billing-page h2) {
+    font-size: 15px !important;
+    font-weight: 700 !important;
+    line-height: 1.25 !important;
+  }
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-header-section, .receipt-header-section, .cheque-bounce-entry-section,
+         .purchase-header-section) {
+    padding: 6px 10px 8px !important;
+  }
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-header-fields, .purchase-header-grid, .receipt-header-grid,
+         .cheque-bounce-header-grid) {
+    column-gap: 8px !important;
+    row-gap: 6px !important;
+  }
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-field label, .purchase-billing-page label, .receipt-field > label,
+         .cheque-bounce-field label) {
+    min-height: 13px;
+    margin: 0;
+    font-family: "Inter", sans-serif;
+    font-size: 12px !important;
+    font-weight: 600 !important;
+    line-height: 1.3 !important;
+  }
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-control, .purchase-billing-page :is(input, select, textarea),
+         .receipt-field > input, .receipt-field > select,
+         .cheque-bounce-field input:not([type="hidden"]), .cheque-bounce-field select) {
+    height: 32px !important;
+    min-height: 32px !important;
+    max-height: 32px !important;
+    font-family: "Inter", sans-serif;
+    font-size: 12px !important;
+  }
+
+  .erp-transaction-list-page table thead th {
+    height: 32px !important;
+    padding: 0 10px !important;
+    font-size: 12px !important;
+    font-weight: 600 !important;
+    line-height: 32px !important;
+  }
+  .erp-transaction-list-page table tbody td {
+    height: 36px !important;
+    padding: 4px 10px !important;
+    font-size: 12px !important;
+  }
+  .erp-transaction-list-page :is(.ts-row-actions, .receipt-premium-actions,
+    .journal-row-actions, .payment-row-actions, .cheque-bounce-row-actions,
+    .pdc-docket-row-actions, .contra-row-actions, .collection-voucher-row-actions) button {
+    width: 28px !important;
+    min-width: 28px !important;
+    height: 28px !important;
+    min-height: 28px !important;
+    padding: 0 !important;
+  }
+
+  :is(.dashboard-container, .transaction-page) .erp-transaction-list-page {
+    box-sizing: border-box;
+    width: calc(100% - 20px) !important;
+    margin: 8px 10px !important;
+    padding: 8px 12px !important;
+  }
+
+  .erp-transaction-list-page :is(
+    .ts-sales-page-header, .ts-load-page-header, .premium-list-heading-row,
+    .receipt-premium-heading, .journal-premium-heading, .payment-premium-heading,
+    .cheque-bounce-premium-heading, .pdc-docket-premium-heading,
+    .contra-premium-heading, .collection-voucher-premium-heading
+  ) {
+    min-height: 34px !important;
+    align-items: center;
+    gap: 8px;
+    padding: 1px 2px 6px;
+  }
+  .erp-transaction-list-page :is(
+    .ts-sales-page-header, .ts-load-page-title, .premium-list-heading-row,
+    .receipt-premium-title, .journal-premium-title, .payment-premium-title,
+    .cheque-bounce-premium-title, .pdc-docket-premium-title,
+    .contra-premium-title, .collection-voucher-premium-title
+  ) :is(h1, h2) {
+    font-size: 16px !important;
+    line-height: 1.2;
+    letter-spacing: 0;
+  }
+  .erp-transaction-list-page :is(
+    .ts-sales-page-header, .ts-load-page-header, .premium-list-heading-row,
+    .receipt-premium-heading, .journal-premium-heading, .payment-premium-heading,
+    .cheque-bounce-premium-heading, .pdc-docket-premium-heading,
+    .contra-premium-heading, .collection-voucher-premium-heading
+  ) p {
+    font-size: 12px !important;
+  }
+  .erp-transaction-list-page table thead th {
+    height: 32px !important;
+    padding: 0 10px !important;
+    border-color: #3075ee !important;
+    background: #0759eb !important;
+    color: #ffffff !important;
+    font-size: 12px !important;
+    line-height: 32px !important;
+  }
+  .erp-transaction-list-page table tbody tr:nth-child(odd) td:not(:last-child) {
+    background: #ffffff !important;
+  }
+  .erp-transaction-list-page table tbody tr:nth-child(even) td:not(:last-child) {
+    background: #f7faff !important;
+  }
+  .erp-transaction-list-page table tbody tr:hover td:not(:last-child) {
+    background: #edf4ff !important;
+  }
+  .erp-transaction-list-page :is(
+    .ts-grid-footer, .ts-load-grid-footer, .premium-list-footer,
+    .receipt-premium-pagination-footer, .journal-pagination-footer,
+    .payment-pagination-footer, .cheque-bounce-pagination-footer,
+    .pdc-docket-pagination-footer, .contra-pagination-footer,
+    .collection-voucher-pagination-footer
+  ) {
+    min-height: 36px !important;
+    padding: 4px 8px !important;
+    font-size: 12px !important;
+  }
+  .erp-transaction-list-page :is(
+    .ts-pagination, .ts-load-pagination, .premium-list-pagination,
+    .receipt-premium-pagination, .journal-pagination, .payment-pagination,
+    .cheque-bounce-pagination, .pdc-docket-pagination, .contra-pagination,
+    .collection-voucher-pagination
+  ) button,
+  .erp-transaction-list-page :is(
+    .ts-pagination-wrap, .ts-load-pagination-wrap, .premium-list-pagination-wrap,
+    .receipt-premium-pagination, .journal-pagination, .payment-pagination,
+    .cheque-bounce-pagination, .pdc-docket-pagination, .contra-pagination,
+    .collection-voucher-pagination
+  ) select {
+    min-height: 32px !important;
+    height: 32px !important;
+    font-size: 12px !important;
+  }
+}
+
+@media screen and (max-width: 800px) {
+  :is(.dashboard-container, .transaction-page) .erp-transaction-list-page {
+    width: calc(100% - 12px) !important;
+    margin: 6px !important;
+    padding: 8px 12px !important;
+  }
+}
+
+/* Semantic action colors override legacy component-specific button palettes. */
+@media screen {
+  :is(.dashboard-container, .transaction-page) button:is(
+    .btn-primary, .compact-btn-primary, .ts-btn.primary, .ts-load-primary-btn,
+    .premium-list-primary-button, .firm-ui-btn-primary, .user-ui-btn-primary,
+    .gs-button-primary, .mapping-button-primary, .security-button-primary
+  ) {
+    border-color: #24549a !important;
+    background: #24549a !important;
+    background-image: none !important;
+    color: #ffffff !important;
+  }
+  :is(.dashboard-container, .transaction-page) button[class*="edit"] {
+    border-color: #b45309 !important;
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #b45309 !important;
+  }
+  :is(.dashboard-container, .transaction-page) button[class*="delete"],
+  :is(.dashboard-container, .transaction-page) button[class*="reject"] {
+    border-color: #dc2626 !important;
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #dc2626 !important;
+  }
+  :is(.dashboard-container, .transaction-page) button[class*="approve"],
+  :is(.dashboard-container, .transaction-page) button[class*="excel"] {
+    border-color: #15803d !important;
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #15803d !important;
+  }
+  :is(.dashboard-container, .transaction-page) button[class*="pdf"] {
+    border-color: #dc2626 !important;
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #dc2626 !important;
+  }
+  :is(.dashboard-container, .transaction-page) button[class*="print"] {
+    border-color: #475569 !important;
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #475569 !important;
+  }
+  :is(.dashboard-container, .transaction-page) button[class*="close"],
+  :is(.dashboard-container, .transaction-page) button[class*="back"],
+  :is(.dashboard-container, .transaction-page) button[class*="cancel"] {
+    border-color: #475569 !important;
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #475569 !important;
+  }
+  :is(.dashboard-container, .transaction-page) button[class*="view"],
+  :is(.dashboard-container, .transaction-page) button[class*="preview"],
+  :is(.dashboard-container, .transaction-page) button[class*="search"],
+  :is(.dashboard-container, .transaction-page) button[class*="add-row"],
+  :is(.dashboard-container, .transaction-page) button[class*="add-product"] {
+    border-color: #24549a !important;
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #24549a !important;
+  }
+  :is(.dashboard-container, .transaction-page) button[class*="add-new"] {
+    border-color: #24549a !important;
+    background: #24549a !important;
+    background-image: none !important;
+    color: #ffffff !important;
+  }
+  :is(.dashboard-container, .transaction-page) button[class*="save"],
+  :is(.dashboard-container, .transaction-page) button[class*="update"] {
+    height: 32px !important;
+    min-height: 32px !important;
+    max-height: 32px !important;
+    border-color: #24549a !important;
+    background: #24549a !important;
+    background-image: none !important;
+    color: #ffffff !important;
+  }
+  :is(.dashboard-container, .transaction-page) button[class*="save"]:hover,
+  :is(.dashboard-container, .transaction-page) button[class*="update"]:hover {
+    background: #1d4785 !important;
+    background-image: none !important;
+  }
+}
+
+/* Standard compact red outlined Delete for editable grid row removal only. */
+@media screen {
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-delete-row-button, .billing-row-delete-button,
+         .service-delete-row-button, .grid-row-delete-button) {
+    width: 28px !important;
+    min-width: 28px !important;
+    height: 28px !important;
+    min-height: 28px !important;
+    max-height: 28px !important;
+    padding: 0 !important;
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    border: 1px solid #dc2626 !important;
+    border-radius: 6px !important;
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #dc2626 !important;
+    box-shadow: none !important;
+  }
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-delete-row-button, .billing-row-delete-button,
+         .service-delete-row-button, .grid-row-delete-button) svg {
+    width: 14px !important;
+    height: 14px !important;
+  }
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-delete-row-button, .billing-row-delete-button,
+         .service-delete-row-button, .grid-row-delete-button):hover:not(:disabled) {
+    border-color: #b91c1c !important;
+    background: #fee2e2 !important;
+    color: #b91c1c !important;
+  }
+  :is(.dashboard-container, .transaction-page)
+    :is(.billing-delete-row-button, .billing-row-delete-button,
+         .service-delete-row-button, .grid-row-delete-button):disabled {
+    border-color: #cbd5e1 !important;
+    background: #f1f5f9 !important;
+    color: #94a3b8 !important;
+    cursor: not-allowed;
+    opacity: 1;
+  }
+}
+
+/* Shared transaction-list search icon spacing. Search wrappers reserve a
+   dedicated 34px text start so placeholder and entered text never meet the icon. */
+@media screen {
+  :is(.erp-transaction-list-page, .transaction-page, .bank-reconciliation)
+    :is(.ts-reference-list-search, .ts-load-search-box, .settle-list-page .premium-list-search,
+         .sales-service-list .ts-reference-list-search, .receipt-premium-search-box,
+         .journal-search-box, .payment-search-box, .cheque-bounce-search-box,
+         .pdc-docket-search-box, .contra-search-box, .collection-voucher-search-box,
+         .br-search, .br-input-wrapper) input {
+    box-sizing: border-box !important;
+    height: 32px !important;
+    min-height: 32px !important;
+    padding: 0 12px 0 34px !important;
+    font-family: "Inter", sans-serif !important;
+    font-size: 12px !important;
+  }
+
+  :is(.erp-transaction-list-page, .transaction-page, .bank-reconciliation)
+    :is(.ts-reference-list-search, .ts-load-search-box, .settle-list-page .premium-list-search,
+         .sales-service-list .ts-reference-list-search, .receipt-premium-search-box,
+         .journal-search-box, .payment-search-box, .cheque-bounce-search-box,
+         .pdc-docket-search-box, .contra-search-box, .collection-voucher-search-box,
+         .br-search, .br-input-wrapper) > svg {
+    width: 14px !important;
+    height: 14px !important;
+    left: 12px !important;
+    pointer-events: none;
+  }
+
+  .bank-reconciliation .br-search .br-input-wrap {
+    position: relative;
+  }
+  .bank-reconciliation .br-search .br-input-wrap > svg {
+    position: absolute;
+    left: 12px;
+    top: 50%;
+    width: 14px;
+    height: 14px;
+    transform: translateY(-50%);
+    pointer-events: none;
   }
 }

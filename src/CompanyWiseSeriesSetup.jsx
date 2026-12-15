@@ -2,7 +2,12 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Building2, Pencil, Plus, Save, Search, Trash2, X, ShoppingCart, Warehouse, Settings, Wrench } from "lucide-react";
 import { API_URL } from "./api/config";
 import { secureFetch } from "./SecuritySetup";
+import { useFormExitGuard } from "./components/UnsavedChangesDialog";
 import "./CompanyWiseSeriesSetup.css";
+import { appAlert, appConfirm } from "./components/dialogService";
+import { isBusinessSuccessMessage } from "./components/successFeedback";
+
+const alert = (message) => appAlert({ type: isBusinessSuccessMessage(message) ? "success" : "information", title: isBusinessSuccessMessage(message) ? "Successfully completed" : "Information", message: String(message || ""), confirmText: "OK" });
 
 export const COMPANY_SERIES_COLUMNS = [
   { key: "sales", label: "SAL", title: "Sales" },
@@ -25,6 +30,7 @@ const companyCodeOf = (company) => String(company?.companyCode || company?.code 
 const companyNameOf = (company) => String(company?.companyName || company?.name || companyCodeOf(company)).trim();
 
 export default function CompanyWiseSeriesSetup({ companies = [], onSaved, navigationRequest = null }) {
+  const { markDirty, resetDirty, requestCancel, dialog } = useFormExitGuard();
   const [rows, setRows] = useState([]);
   const [form, setForm] = useState({ companyCode: "", companyName: "", ...emptySeries() });
   const [editingId, setEditingId] = useState("");
@@ -63,8 +69,12 @@ export default function CompanyWiseSeriesSetup({ companies = [], onSaved, naviga
     return rows.filter((row) => !query || String(row.companyCode).toLowerCase().includes(query) || String(row.companyName).toLowerCase().includes(query));
   }, [rows, search]);
 
-  const openNew = useCallback(() => { setEditingId(""); setForm({ companyCode: "", companyName: "", ...emptySeries() }); setView("entry"); }, []);
-  const openEdit = (row) => { setEditingId(String(row._id || "")); setForm({ ...emptySeries(), ...row }); setView("entry"); };
+  const openNew = useCallback(() => { resetDirty(); setEditingId(""); setForm({ companyCode: "", companyName: "", ...emptySeries() }); setView("entry"); }, [resetDirty]);
+  const openEdit = (row) => { resetDirty(); setEditingId(String(row._id || "")); setForm({ ...emptySeries(), ...row }); setView("entry"); };
+  const cancel = () => requestCancel(() => {
+    resetDirty();
+    setView("list");
+  }, { saving });
 
   useEffect(() => {
     if (!navigationRequest?.id) return;
@@ -72,6 +82,7 @@ export default function CompanyWiseSeriesSetup({ companies = [], onSaved, naviga
     else setView("list");
   }, [navigationRequest, openNew]);
   const selectCompany = (companyCode) => {
+    markDirty();
     const selected = companyOptions.find((company) => company.code === companyCode);
     setForm((current) => ({ ...current, companyCode, companyName: selected?.name || "" }));
   };
@@ -86,12 +97,20 @@ export default function CompanyWiseSeriesSetup({ companies = [], onSaved, naviga
       const result = await response.json();
       if (!response.ok || !result.success) throw new Error(result.message || "Unable to save series setup.");
       await loadRows();
+      resetDirty();
       setView("list");
     } catch (error) { alert(error.message); } finally { setSaving(false); }
   };
 
   const remove = async (row) => {
-    if (!window.confirm(`Delete series setup for ${row.companyName || row.companyCode}?`)) return;
+    const confirmed = await appConfirm({
+      type: "danger",
+      title: "Delete series setup?",
+      message: `Delete series setup for ${row.companyName || row.companyCode}?`,
+      confirmText: "Delete Series Setup",
+      cancelText: "Cancel",
+    });
+    if (!confirmed) return;
     try {
       const response = await secureFetch(`${API_URL}/company-wise-series/${row._id}?${new URLSearchParams(scope)}`, { method: "DELETE" });
       const result = await response.json();
@@ -101,10 +120,11 @@ export default function CompanyWiseSeriesSetup({ companies = [], onSaved, naviga
   };
 
   if (view === "entry") {
-    return <div className="compact-master-page company-series-entry">
+    return <>
+      <div className="compact-master-page company-series-entry" onChangeCapture={markDirty}>
       <div className="compact-master-heading">
         <div className="compact-master-title"><span className="compact-master-title-icon"><Building2 size={17} /></span><div><h1>{editingId ? "Edit" : "Add"} Company Wise Series</h1><p>Set voucher series for one company.</p></div></div>
-        <div className="compact-master-actions"><button type="button" className="compact-btn compact-btn-cancel" onClick={() => setView("list")}><X size={15} /> Cancel</button><button type="button" className="compact-btn compact-btn-primary" onClick={save} disabled={saving}><Save size={15} /> {saving ? <><span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true" /> Saving...</> : "Save"}</button></div>
+        <div className="compact-master-actions"><button type="button" className="compact-btn compact-btn-primary" onClick={save} disabled={saving}><Save size={15} /> {saving ? <><span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true" /> Saving...</> : editingId ? "Update" : "Save"}</button><button type="button" className="compact-btn compact-btn-cancel erp-form-cancel-button" onClick={cancel} disabled={saving}><X size={15} /> Cancel</button></div>
       </div>
       <div className="compact-master-form company-series-form">
         <section className="company-series-section"><h2>Details</h2><div className="company-series-section-body"><div className="compact-field company-series-company-field"><label htmlFor="series-company">Company <span>*</span></label><select id="series-company" value={form.companyCode} onChange={(event) => selectCompany(event.target.value)} disabled={Boolean(editingId)}><option value="">Select Company</option>{companyOptions.map((company) => <option key={company.code} value={company.code}>{company.name}</option>)}</select></div></div></section>
@@ -118,7 +138,9 @@ export default function CompanyWiseSeriesSetup({ companies = [], onSaved, naviga
           <div className="company-series-field-grid">{columns.map((column) => <div className="compact-field" key={column.key}><label htmlFor={`series-${column.key}`}>{column.title} ({column.label})</label><input id={`series-${column.key}`} value={form[column.key] || ""} maxLength={20} placeholder="Series" onChange={(event) => setForm((current) => ({ ...current, [column.key]: event.target.value.toUpperCase() }))} /></div>)}</div>
         </section>)}
       </div>
-    </div>;
+      </div>
+      {dialog}
+    </>;
   }
 
   return <div className="erp-transaction-list-page ts-sales-list-page company-series-list-page">

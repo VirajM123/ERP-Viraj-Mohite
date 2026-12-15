@@ -29,24 +29,31 @@ test("sales list filters every page and reports status counts for the filtered f
   const { salesLoadStatusCondition } = await import("../../shared/salesLoadStatus.js");
   const base = { distributorId: "D", firmId: "F", isActive: true, BillStatus: "ACTIVE" };
   const bills = [
-    ...Array.from({ length: 23 }, (_, i) => ({ ...base, BillNo: i + 1, IsLoaded: false, LoadNo: null })),
+    ...Array.from({ length: 23 }, (_, i) => ({ ...base, BillNo: i + 1, PartyName: i === 0 ? "Alpha" : "Other", IsLoaded: false, LoadNo: null })),
     ...Array.from({ length: 4 }, (_, i) => ({ ...base, BillNo: i + 30, IsLoaded: true, LoadNo: 4 })),
     { ...base, BillNo: 50, isActive: false, IsBillCancelled: true, BillStatus: "CANCELLED" },
     { ...base, BillNo: 51, firmId: "OTHER", IsLoaded: false },
   ];
+  function checkNumericLoadNo(filter) {
+    for (const [key, value] of Object.entries(filter)) {
+      if (key === "LoadNo" && typeof value === "string") throw new Error("LoadNo must be numeric");
+      if ((key === "$and" || key === "$or") && Array.isArray(value)) value.forEach(checkNumericLoadNo);
+    }
+  }
   let handler;
   const SalesHeader = {
-    countDocuments: async (filter) => bills.filter((bill) => matches(bill, filter)).length,
+    countDocuments: async (filter) => { checkNumericLoadNo(filter); return bills.filter((bill) => matches(bill, filter)).length; },
     find(filter) {
+      checkNumericLoadNo(filter);
       let skip = 0, limit = 0;
       return { select() { return this; }, sort() { return this; }, skip(n) { skip = n; return this; }, limit(n) { limit = n; return this; }, async lean() { return bills.filter((bill) => matches(bill, filter)).slice(skip, skip + limit); } };
     },
   };
   vm.runInNewContext(source.slice(start, end), { app: { get: (...args) => { handler = args.at(-1); } }, ensureConnection: () => {}, securityRouter: { authorizeRequest: () => () => {} }, SalesHeader, salesLoadStatusCondition, console });
-  async function request(loadStatus, page = 1) {
+  async function request(loadStatus, page = 1, search = "") {
     let result;
     const res = { status() { return this; }, json(data) { result = data; return data; } };
-    await handler({ query: { distributorId: "D", firmId: "F", page: String(page), limit: "10", includeLoadCounts: "1", loadStatus }, auth: { role: "ADMIN" } }, res);
+    await handler({ query: { distributorId: "D", firmId: "F", page: String(page), limit: "10", includeLoadCounts: "1", loadStatus, search }, auth: { role: "ADMIN" } }, res);
     return result;
   }
   const pending = await request("not_loaded", 3);
@@ -60,4 +67,9 @@ test("sales list filters every page and reports status counts for the filtered f
   assert.equal(cancelled.sales[0].BillNo, 50);
   const all = await request("");
   assert.equal(all.pagination.totalRecords, 27);
+  const textSearch = await request("", 1, "a");
+  assert.equal(textSearch.pagination.totalRecords, 1);
+  assert.equal(textSearch.sales[0].PartyName, "Alpha");
+  const numberSearch = await request("", 1, "4");
+  assert.ok(numberSearch.sales.some((bill) => bill.BillNo === 4));
 });

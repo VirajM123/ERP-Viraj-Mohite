@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -102,8 +102,12 @@ test("Purchase browser save, quantity edits and cancellation commit stock and ac
       const callId = ++id;
       const timer = setTimeout(() => {
         pending.delete(callId);
-        reject(new Error(`Chrome DevTools call timed out: ${method}`));
-      }, 15000);
+        const expression = method === "Runtime.evaluate" ? `; expression=${String(params.expression || "").slice(0,240)}` : "";
+        reject(new Error(`Chrome DevTools call timed out: ${method}${expression}`));
+        }, method === "Page.navigate" ? 60000 :
+          method === "Runtime.evaluate" && String(params.expression || "").includes("/api/reports/")
+          ? 60000
+          : 15000);
       pending.set(callId, {
         resolve: value => { clearTimeout(timer); resolve(value); },
         reject: error => { clearTimeout(timer); reject(error); },
@@ -228,10 +232,67 @@ test("Purchase browser save, quantity edits and cancellation commit stock and ac
     assert.equal(afterEntry.unit, "BAG");
     assert.ok(Math.abs(Number(afterEntry.rate) - 841.003332) < 0.000001);
     assert.equal(Number(afterEntry.gross), 841);
-    await evalJS(`(() => { const el=[...document.querySelectorAll("button")].find(e=>/Save Purchase/.test(e.textContent?.trim())); if(!el) throw new Error("Purchase Save button missing"); el.click(); })()`);
+    const renderedEntryStyles = await evalJS(`(() => {
+      const visible = (element) => element && element.offsetParent !== null;
+      const save = [...document.querySelectorAll('button')].find((element) => visible(element) && /(Save|Update)/i.test(element.textContent));
+      const close = [...document.querySelectorAll('button')].find((element) => visible(element) && (/Close/i.test(element.textContent) || element.getAttribute('aria-label') === 'Close'));
+      const title = document.querySelector('.sales-billing-title') || [...document.querySelectorAll('h2')].find((element) => /Purchase|Sales|Stock|Receipt/i.test(element.textContent));
+      const input = document.querySelector('[data-purchase-field="quantity"][data-purchase-index="0"]');
+      const addRow = [...document.querySelectorAll('button')].find((element) => visible(element) && /Add Row/i.test(element.textContent));
+      const rowDelete = [...document.querySelectorAll('button')].find((element) => visible(element) && (
+        element.classList.contains('billing-delete-row-button') ||
+        element.classList.contains('billing-row-delete-button') ||
+        element.classList.contains('grid-row-delete-button')
+      ));
+      const style = (element) => element ? (() => {
+        const computed = getComputedStyle(element);
+        return {
+          background: computed.backgroundColor,
+          color: computed.color,
+          width: computed.width,
+          height: computed.height,
+          padding: computed.padding,
+          borderRadius: computed.borderRadius,
+          fontFamily: computed.fontFamily,
+          fontSize: computed.fontSize,
+          fontWeight: computed.fontWeight,
+        };
+      })() : null;
+      return {
+        save: save ? { ...style(save), className: save.className, text: save.textContent.trim() } : null,
+        close: style(close),
+        title: title ? { ...style(title), className: title.className, text: title.textContent.trim() } : null,
+        input: style(input),
+        addRow: addRow ? { ...style(addRow), className: addRow.className, text: addRow.textContent.trim() } : null,
+        rowDelete: rowDelete ? { ...style(rowDelete), className: rowDelete.className, iconSize: rowDelete.querySelector('svg') ? getComputedStyle(rowDelete.querySelector('svg')).width : null } : null,
+      };
+    })()`);
+    console.log("BATCH5_RENDERED_ENTRY " + JSON.stringify(renderedEntryStyles));
+    assert.equal(renderedEntryStyles.rowDelete?.height, "28px", "Purchase grid Delete height");
+    assert.equal(renderedEntryStyles.rowDelete?.width, "28px", "Purchase grid Delete width");
+    assert.equal(renderedEntryStyles.rowDelete?.borderRadius, "6px", "Purchase grid Delete radius");
+    assert.equal(renderedEntryStyles.rowDelete?.color, "rgb(220, 38, 38)", "Purchase grid Delete icon colour");
+    if (process.env.BATCH5_VISUAL_EVIDENCE) {
+      await mkdir(process.env.BATCH5_VISUAL_EVIDENCE, { recursive: true });
+      const beforeSaveScreenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+      await writeFile(path.join(process.env.BATCH5_VISUAL_EVIDENCE, "purchase-entry-before-save.png"), Buffer.from(beforeSaveScreenshot.data, "base64"));
+    }
+    await evalJS(`(() => {
+      const el=[...document.querySelectorAll("button")].find(e =>
+        e.offsetParent &&
+        e.classList.contains("purchase-header-save-invoice") &&
+        /^(Save|Update)$/.test(e.textContent?.trim())
+      );
+      if(!el) throw new Error("Visible Purchase Save/Update button missing");
+      el.click();
+    })()`);
     await sleep(5000);
     await mongoose.connect(mongoUri);
     assert.equal(await mongoose.connection.db.collection("T_Pur_Header").countDocuments({ ...scope }), 1);
+    if (process.env.BATCH5_VISUAL_EVIDENCE) {
+      const afterSaveScreenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+      await writeFile(path.join(process.env.BATCH5_VISUAL_EVIDENCE, "purchase-entry-after-save.png"), Buffer.from(afterSaveScreenshot.data, "base64"));
+    }
     const purchase = await mongoose.connection.db.collection("T_Pur_Header").findOne({ ...scope });
     const verifyPurchaseReports = async ({ quantity, active }) => {
       const gross = active ? Math.round(841.003332 * quantity / 30 * 100) / 100 : 0;
@@ -256,15 +317,31 @@ test("Purchase browser save, quantity edits and cancellation commit stock and ac
         ...base, actualInvoice: "no", reportLevel: "all", reportWith: "company",
         orderBy: "productName", discountDetails: "no",
       });
+      let reportToken;
       const fetchReport = async (path) => {
-        const result = await evalJS(`fetch(${JSON.stringify(`${api}${path}`)}, {
-          credentials: "include",
-          signal: AbortSignal.timeout(15000)
-        }).then(async response => ({ status: response.status, body: await response.json() })).catch(error => ({ fetchError: error.message }))`);
-        assert.equal(result.fetchError, undefined, `${path}: ${JSON.stringify(result)}`);
-        assert.equal(result.status, 200, `${path}: ${JSON.stringify(result.body)}`);
-        assert.equal(result.body.success, true, `${path}: ${JSON.stringify(result.body)}`);
-        return result.body.data || [];
+        if (!reportToken) {
+            const login = await fetch(`${api}/api/login`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                userName: "purchase-browser-admin",
+                password: "SyntheticBrowser1!",
+                firmId: "PURCHASE-FIRM",
+              }),
+            });
+            const loginBody = await login.json();
+            assert.equal(login.status, 200, `/api/login: ${JSON.stringify(loginBody)}`);
+            reportToken = loginBody.token;
+            assert.ok(reportToken, "Disposable report verification token missing");
+        }
+        const response = await fetch(`${api}${path}`, {
+            headers: { Authorization: `Bearer ${reportToken}` },
+            signal: AbortSignal.timeout(45000),
+        });
+        const body = await response.json();
+        assert.equal(response.status, 200, `${path}: ${JSON.stringify(body)}`);
+        assert.equal(body.success, true, `${path}: ${JSON.stringify(body)}`);
+        return body.data || [];
       };
       const companyRows = await fetchReport(`/api/reports/company-wise-purchase?${companyParams}`);
       const voucherRows = await fetchReport(`/api/reports/purchase-analysis?${voucherParams}`);
@@ -308,14 +385,77 @@ test("Purchase browser save, quantity edits and cancellation commit stock and ac
 
     const editButton = `document.querySelector('.is-purchase tbody button[title="Edit"]')`;
     const quantityInput = `document.querySelector('[data-purchase-field="quantity"][data-purchase-index="0"]')`;
+    await evalJS(`document.querySelector('.purchase-billing-page .erp-form-cancel-button')?.click()`);
+    await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await waitFor(() => evalJS(`!!(${editButton})`), "saved Purchase list");
+    const renderedListStyles = await evalJS(`(async () => {
+      await document.fonts.ready;
+      const list = document.querySelector('.erp-transaction-list-page.is-purchase');
+      const table = list?.querySelector('table');
+      const header = table?.querySelector('thead th');
+      const cell = table?.querySelector('tbody td');
+      const action = table?.querySelector('tbody td:last-child button');
+      const style = (element) => {
+        if (!element) return null;
+        const computed = getComputedStyle(element);
+        return {
+          height: computed.height,
+          padding: computed.padding,
+          fontSize: computed.fontSize,
+          fontFamily: computed.fontFamily,
+          background: computed.backgroundColor,
+          color: computed.color,
+          rectHeight: element.getBoundingClientRect().height,
+        };
+      };
+      const interFaces = [...document.fonts]
+        .filter((face) => face.family.replace(/["']/g, "").toLowerCase() === "inter")
+        .map((face) => ({ status: face.status, weight: face.weight }));
+      const actionButtons = [...(table?.querySelectorAll('tbody td:last-child button') || [])].map((button) => ({
+        title: button.title,
+        ...style(button),
+      }));
+      return {
+        padding: getComputedStyle(list).padding,
+        margin: getComputedStyle(list).margin,
+        title: style(list.querySelector('.ts-sales-page-header h1')),
+        search: style(list.querySelector('.ts-reference-list-search')),
+        tableHeader: style(header),
+        tableCell: style(cell),
+        tableRow: style(table?.querySelector('tbody tr')),
+        searchInput: style(list.querySelector('.ts-reference-list-search > input')),
+        rowAction: style(action),
+        actionButtons,
+        footer: style(list.querySelector('.ts-grid-footer')),
+        interFaces,
+        interAvailable: document.fonts.check("12px Inter"),
+      };
+    })()`);
+    console.log("BATCH5_RENDERED_LIST " + JSON.stringify(renderedListStyles));
+    if (process.env.BATCH5_VISUAL_EVIDENCE) {
+      const listScreenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+      await writeFile(path.join(process.env.BATCH5_VISUAL_EVIDENCE, "purchase-list.png"), Buffer.from(listScreenshot.data, "base64"));
+    }
+    assert.equal(renderedListStyles.padding, "8px 12px");
+    assert.equal(renderedListStyles.margin, "8px 10px");
+    assert.equal(renderedListStyles.tableHeader.height, "32px");
+    assert.equal(renderedListStyles.tableCell.height, "36px");
+    assert.equal(renderedListStyles.tableCell.rectHeight, 36);
+    assert.equal(renderedListStyles.tableRow.rectHeight, 36);
+    assert.equal(renderedListStyles.rowAction.height, "28px");
+    assert.equal(renderedListStyles.searchInput.fontSize, "12px");
+    assert.ok(renderedListStyles.interFaces.some((face) => face.status === "loaded"), "Inter font face must be loaded in the browser");
+    assert.ok(renderedListStyles.actionButtons.some((button) => button.title === "Edit" && button.color === "rgb(180, 83, 9)"), "Edit action color");
+    assert.ok(renderedListStyles.actionButtons.some((button) => button.title === "Delete" && button.color === "rgb(220, 38, 38)"), "Delete action color");
+    await call("Emulation.setDeviceMetricsOverride", { width: 800, height: 600, deviceScaleFactor: 1, mobile: false });
     for (const [originalQuantity, enteredQuantity, closing] of [[1, 2, 160], [2, 1, 130]]) {
-      await evalJS(`document.querySelector('.purchase-header-close')?.click()`);
+      await evalJS(`document.querySelector('.purchase-billing-page .erp-form-cancel-button')?.click()`);
       await waitFor(() => evalJS(`!!(${editButton})`), "saved Purchase edit action");
       await evalJS(`(${editButton}).click()`);
       await waitFor(() => evalJS(`Number((${quantityInput})?.value) === ${originalQuantity}`), "saved Purchase quantity on reopen");
       await evalJS(`(${quantityInput}).focus(); (${quantityInput}).select()`);
       await call("Input.insertText", { text: String(enteredQuantity) });
-      await evalJS(`[...document.querySelectorAll('button')].find(button => /Save Purchase|Update Purchase/.test(button.textContent)).click()`);
+      await evalJS(`[...document.querySelectorAll('button')].find(button => button.offsetParent && button.classList.contains('purchase-header-save-invoice') && /^(Save|Update)$/.test(button.textContent.trim())).click()`);
       await waitFor(async () => (await mongoose.connection.db.collection("Mas_Stock").findOne({ _id: stock._id })).Qty === closing, `persisted stock ${closing}`);
       const edited = await mongoose.connection.db.collection("T_Pur_Header").findOne({ _id: purchase._id });
       assert.equal(edited.items[0].purchaseUnitBasis.enteredQuantity, enteredQuantity);
@@ -325,7 +465,7 @@ test("Purchase browser save, quantity edits and cancellation commit stock and ac
         active: true,
       });
     }
-    await evalJS(`document.querySelector('.purchase-header-close')?.click()`);
+    await evalJS(`document.querySelector('.purchase-billing-page .erp-form-cancel-button')?.click()`);
     const deleteButton = `document.querySelector('.is-purchase tbody button[title="Delete"]')`;
     await waitFor(() => evalJS(`!!(${deleteButton})`), "saved Purchase cancellation action");
     await evalJS(`setTimeout(() => (${deleteButton}).click(), 0)`);

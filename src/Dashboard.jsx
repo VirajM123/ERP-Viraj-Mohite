@@ -18,7 +18,10 @@ import SearchablePartySelect from "./components/SearchablePartySelect";
 import UserProfileModal from "./components/UserProfileModal";
 import ScreenLoading from "./components/ScreenLoading";
 import VisualActivity from "./components/VisualActivity";
+import { useFormExitGuard } from "./components/UnsavedChangesDialog";
 import { showSuccessNotice } from "./components/SuccessNotice";
+import { appAlert, appConfirm } from "./components/dialogService";
+import { isBusinessSuccessMessage } from "./components/successFeedback";
 import { businessDateIST } from "./utils/businessDate";
 import { entryDaysDateRange } from "./utils/entryDaysDateRange";
 import { escapeHtml } from "./utils/escapeHtml";
@@ -437,6 +440,24 @@ const purchaseBillingQuantity = (item) => {
   }
 };
 
+const alert = (message) => appAlert({
+  type: isBusinessSuccessMessage(message) ? "success" : "information",
+  title: isBusinessSuccessMessage(message) ? "Successfully completed" : "Information",
+  message: String(message || ""),
+  confirmText: "OK",
+});
+
+const confirmApplicationAction = (message) => {
+  const deletion = /delete/i.test(message);
+  const destructive = deletion || /reverse|cancel the sales invoice/i.test(message);
+  return appConfirm({
+    type: destructive ? "danger" : "confirmation",
+    title: deletion ? "Delete record?" : destructive ? "Confirm action" : "Confirmation",
+    message,
+    confirmText: deletion ? "Delete" : "Continue",
+  });
+};
+
 const Dashboard = ({ onLogout }) => {
   const loggedInRole = String(
     localStorage.getItem("role") || ""
@@ -453,6 +474,26 @@ const Dashboard = ({ onLogout }) => {
   const navCloseTimerRef = useRef(null);
   const [activeSubMenu, setActiveSubMenu] = useState(null);
   const [openFormFor, setOpenFormFor] = useState(null);
+  const {
+    markDirty: markDashboardFormDirty,
+    resetDirty: resetDashboardFormDirty,
+    requestCancel: requestDashboardFormCancel,
+    dialog: dashboardFormExitDialog,
+  } = useFormExitGuard();
+  const [dashboardSaveBusy, setDashboardSaveBusy] = useState(false);
+  const dashboardSaveInFlightRef = useRef(false);
+  const runDashboardSave = async (saveAction, event) => {
+    event?.preventDefault();
+    if (dashboardSaveInFlightRef.current || typeof saveAction !== "function") return;
+    dashboardSaveInFlightRef.current = true;
+    setDashboardSaveBusy(true);
+    try {
+      await saveAction();
+    } finally {
+      dashboardSaveInFlightRef.current = false;
+      setDashboardSaveBusy(false);
+    }
+  };
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
   const [headerSearch, setHeaderSearch] = useState("");
   const headerSearchRef = useRef(null);
@@ -7426,7 +7467,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
   };
 
 
-  const handleClearInvoiceRows = () => {
+  const handleClearInvoiceRows = async () => {
     if (loadedBillProductReadOnly) {
       return;
     }
@@ -7452,7 +7493,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
     if (hasEnteredData) {
       const shouldClear =
-        window.confirm(
+        await confirmApplicationAction(
           "Clear all products from this invoice?"
         );
 
@@ -8365,6 +8406,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
 
   const closeSettleAdjustInvoice = () => {
+    resetDashboardFormDirty();
     setOpenFormFor(null);
     setActiveSubMenu("Settle Load");
     setShowSettleLoad(true);
@@ -9948,6 +9990,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     companyCode: "",
     companyName: "",
 
+    returnType: "SALES RETURN",
     narr: "Credit Note",
     full: "Full",
     refBy: "",
@@ -10063,7 +10106,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     salesmanCode: "",
     salesmanName: "",
 
-    returnType: "",
+    returnType: "SALES RETURN",
     igst: "N",
     narr: "",
   });
@@ -10900,7 +10943,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         ? "Credit"
         : "Cash";
 
-    const confirmed = window.confirm(
+    const confirmed = await confirmApplicationAction(
       `Change Bill ${billSeries ? `${billSeries}-` : ""}${billNo} from ${currentBillType} to ${newBillType}?`
     );
 
@@ -10966,6 +11009,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
       setSettleLoadItems(updatedItems);
       calculateSettleLoadSummary(updatedItems);
+      markDashboardFormDirty();
 
       alert(
         `Bill type changed from ${currentBillType} to ${newBillType}.`
@@ -10996,7 +11040,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     }
 
     // Confirm with user
-    const ok = window.confirm("Do you want to change bill type?");
+    const ok = await confirmApplicationAction("Do you want to change bill type?");
     if (!ok) return;
 
     try {
@@ -11332,6 +11376,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
         setSettleLoadItems(newItems);
         calculateSettleLoadSummary(newItems);
+        markDashboardFormDirty();
         setShowOtherBillsModal(false);
         alert(`Excess amount of ₹${excessAmount.toFixed(2)} applied to ${adjustedBills.length} other bill(s).`);
       }
@@ -11619,6 +11664,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     const currentItem = settleLoadItems[index];
 
     if (!currentItem) return;
+    if (currentItem[field] === value) return;
     const removingFromLoad = field === "status" && value === "Removed from Load";
     const markingPendingPayment = field === "status" && value === "Pending Payment";
 
@@ -11631,6 +11677,8 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       );
       return;
     }
+
+    markDashboardFormDirty();
 
     const originalBillAmount = Number(
       currentItem.originalBillAmount ??
@@ -12041,6 +12089,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       }
     );
 
+    markDashboardFormDirty();
     setSettleLoadItems(updatedItems);
     calculateSettleLoadSummary(updatedItems);
 
@@ -12635,6 +12684,8 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       ...settleLoadFormData,
       [name]: cleanValue,
     };
+
+    if (settleLoadFormData[name] !== cleanValue) markDashboardFormDirty();
 
     setSettleLoadFormData(updatedForm);
 
@@ -13591,6 +13642,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     }
   };
   const handleSettleLoadOptionChange = (option) => {
+    markDashboardFormDirty();
     setSettleLoadOptions({ ...settleLoadOptions, [option]: !settleLoadOptions[option] });
   };
 
@@ -15359,7 +15411,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
           : `Transfer ${selectedBills.length} selected bills to the destination load?`;
 
       const confirmed =
-        window.confirm(
+        await confirmApplicationAction(
           transferMessage
         );
 
@@ -15526,7 +15578,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       }
     };
   const cancelLoadTransfer =
-    () => {
+    async () => {
       const hasEnteredData =
         Boolean(
           loadTransferBills.length ||
@@ -15540,7 +15592,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
       if (
         hasEnteredData &&
-        !window.confirm(
+        !await confirmApplicationAction(
           "Clear the current Load Transfer details?"
         )
       ) {
@@ -17468,7 +17520,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     const id = firm._id || firm.id;
     if (!id) return alert("Firm ID not found");
 
-    if (!window.confirm(`Delete firm "${firm.firmName}"?`)) return;
+    if (!await confirmApplicationAction(`Delete firm "${firm.firmName}"?`)) return;
 
     try {
       const response = await secureFetch(`${API_URL}/firms/${id}`, {
@@ -18902,7 +18954,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     const id = user._id || user.id;
     if (!id) return alert("User ID not found");
 
-    if (!window.confirm(`Delete user "${user.userName}"?`)) return;
+    if (!await confirmApplicationAction(`Delete user "${user.userName}"?`)) return;
 
     const res = await fetch(`${API_URL}/users/${id}`, {
       method: "DELETE",
@@ -19481,7 +19533,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         : "this godown";
 
     if (
-      !window.confirm(
+      !await confirmApplicationAction(
         `Delete godown ${displayName}?`
       )
     ) {
@@ -19767,7 +19819,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       return alert("Customer Bank ID not found");
     }
 
-    if (!window.confirm(`Delete customer bank "${bankName}"?`)) return;
+    if (!await confirmApplicationAction(`Delete customer bank "${bankName}"?`)) return;
 
     try {
       const res = await secureFetch(`${API_URL}/customer-banks/${id}`, {
@@ -19920,6 +19972,10 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     setActiveSubMenu(item);
     setOpenFormFor(null);
     setActiveTransactionMenu(item);
+    if (!openNew) {
+      setTransactionFormMode((prev) => ({ ...prev, [item]: false }));
+      if (item === "Receipt") setShowReceiptForm(false);
+    }
     if (openNew) {
       setTransactionFormMode((prev) => ({ ...prev, [item]: false }));
       if (item === "Receipt") setShowReceiptForm(false);
@@ -26395,6 +26451,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
           ? "Sales bill updated successfully!"
           : "Sales saved successfully!"
       );
+      resetDashboardFormDirty();
 
       /* =========================================================
         PREPARE SAVED BILL FOR SAVE AND PRINT
@@ -30245,6 +30302,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
 
       window.dispatchEvent(new Event("erp:stock-committed"));
       showSuccessNotice(isEditMode ? "Purchase updated successfully!" : "Purchase saved successfully!");
+      resetDashboardFormDirty();
       /*
   * A new Purchase is sorted at the top,
   * so return to page 1 before reloading.
@@ -31983,6 +32041,28 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
               ""
             ).trim();
 
+            const loadedBasicUnit = String(
+              sourceItem.BasicUnit ??
+              sourceItem.basicUnit ??
+              sourceItem.Unit ??
+              sourceItem.unit ??
+              "PCS"
+            );
+
+            const loadedBoxPack =
+              Number(
+                sourceItem.BoxPack ??
+                sourceItem.boxPack ??
+                1
+              ) || 1;
+
+            const loadedInboxPack =
+              Number(
+                sourceItem.InBoxPack ??
+                sourceItem.inboxPack ??
+                1
+              ) || 1;
+
             const batchNo =
               String(
                 sourceItem.Batch ||
@@ -32135,10 +32215,12 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
               batchNo,
               mrp,
 
-              unit:
-                sourceItem.Unit ||
-                sourceItem.unit ||
-                "PCS",
+              unit: sourceItem.Unit || sourceItem.unit || "PCS",
+
+              basicUnit: loadedBasicUnit,
+              productBasicUnit: loadedBasicUnit,
+              boxPack: loadedBoxPack,
+              inboxPack: loadedInboxPack,
 
               qty,
               free,
@@ -32160,8 +32242,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
                   0
                 ),
 
-              grossAmt:
-                grossAmt.toFixed(2),
+              grossAmt: grossAmt.toFixed(2),
 
               bvDisc1:
                 Number(
@@ -32245,20 +32326,6 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
                   sourceItem.cessPerP ??
                   0
                 ),
-
-              boxPack:
-                Number(
-                  sourceItem.BoxPack ??
-                  sourceItem.boxPack ??
-                  1
-                ) || 1,
-
-              inboxPack:
-                Number(
-                  sourceItem.InBoxPack ??
-                  sourceItem.inboxPack ??
-                  1
-                ) || 1,
             };
           }
         );
@@ -32617,6 +32684,10 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
               0
             );
 
+            const loadedBasicUnit = String(sourceItem.BasicUnit ?? sourceItem.basicUnit ?? sourceItem.Unit ?? sourceItem.unit ?? "PCS");
+            const loadedBoxPack = Number(sourceItem.BoxPack ?? sourceItem.boxPack ?? 1) || 1;
+            const loadedInboxPack = Number(sourceItem.InBoxPack ?? sourceItem.inboxPack ?? 1) || 1;
+
             const purchaseRate = Number(
               sourceItem.PRate ??
               sourceItem.purchaseRate ??
@@ -32739,10 +32810,12 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
               batchNo,
               mrp,
 
-              unit:
-                sourceItem.Unit ||
-                sourceItem.unit ||
-                "PCS",
+              unit: sourceItem.Unit || sourceItem.unit || "PCS",
+
+              basicUnit: loadedBasicUnit,
+              productBasicUnit: loadedBasicUnit,
+              boxPack: loadedBoxPack,
+              inboxPack: loadedInboxPack,
 
               qty,
               free,
@@ -32762,100 +32835,24 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
               grossAmt:
                 grossAmt.toFixed(2),
 
-              schPercent:
-                Number(
-                  sourceItem.SchemePercent ??
-                  sourceItem.schPercent ??
-                  0
-                ),
-
-              schAmt:
-                Number(
-                  sourceItem.SchemeAmount ??
-                  sourceItem.schAmt ??
-                  0
-                ).toFixed(2),
-
-              tprPercent:
-                Number(
-                  sourceItem.TPRPercent ??
-                  sourceItem.tprPercent ??
-                  0
-                ),
-
-              tprAmt:
-                Number(
-                  sourceItem.TPRAmount ??
-                  sourceItem.tprAmt ??
-                  0
-                ).toFixed(2),
-
-              cdPercent:
-                Number(
-                  sourceItem.CashDiscountPercent ??
-                  sourceItem.cdPercent ??
-                  0
-                ),
-
-              cdAmt:
-                Number(
-                  sourceItem.CashDiscountAmount ??
-                  sourceItem.cdAmt ??
-                  0
-                ).toFixed(2),
-
-              starPercent:
-                Number(
-                  sourceItem.StarPercent ??
-                  sourceItem.starPercent ??
-                  0
-                ),
-
-              starAmt:
-                Number(
-                  sourceItem.StarAmount ??
-                  sourceItem.starAmt ??
-                  0
-                ).toFixed(2),
-
-              taxable:
-                taxable.toFixed(2),
+              taxable: taxable.toFixed(2),
 
               gstPercent,
 
-              gstAmt:
-                gstAmt.toFixed(2),
+              gstAmt: gstAmt.toFixed(2),
 
-              gstArt:
-                gstAmt.toFixed(2),
+              gstArt: gstAmt.toFixed(2),
 
-              cgst:
-                cgst.toFixed(2),
+              cgst: cgst.toFixed(2),
 
-              sgst:
-                sgst.toFixed(2),
+              sgst: sgst.toFixed(2),
 
-              igst:
-                igst.toFixed(2),
+              igst: igst.toFixed(2),
 
               hsn:
                 sourceItem.HSN ||
                 sourceItem.hsn ||
                 "",
-
-              boxPack:
-                Number(
-                  sourceItem.BoxPack ??
-                  sourceItem.boxPack ??
-                  1
-                ) || 1,
-
-              inboxPack:
-                Number(
-                  sourceItem.InBoxPack ??
-                  sourceItem.inboxPack ??
-                  1
-                ) || 1,
 
               cessPercent:
                 Number(
@@ -33258,7 +33255,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
           returnType:
             creditNote.ReturnType ||
             creditNote.returnType ||
-            "",
+            "SALES RETURN",
         })
       );
 
@@ -33920,6 +33917,11 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
               .trim()
               .toLowerCase();
 
+          const findPurchaseProduct = (code) => products.find((product) => {
+            const keys = [product.productCode, product.ProductCode, product.ProdCode, product.prodCode, product.itemCode, product.ItemCode, product.code, product.Code];
+            return keys.some((key) => normalizeValue(key) === normalizeValue(code));
+          });
+
           const loadedDebitItems =
             sourceItems.map(
               (
@@ -34070,6 +34072,10 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
                     0
                   ) || 0;
 
+                const basicUnit = String(sourceItem.basicUnit ?? sourceItem.BasicUnit ?? matchedProduct?.basicUnit ?? matchedProduct?.BasicUnit ?? matchedProduct?.unit ?? matchedProduct?.Unit ?? "PCS");
+                const boxPack = Number(sourceItem.BoxPack ?? sourceItem.boxPack ?? matchedProduct?.boxPack ?? matchedProduct?.BoxPack ?? 1) || 1;
+                const inboxPack = Number(sourceItem.InBoxPack ?? sourceItem.inboxPack ?? matchedProduct?.inboxPack ?? matchedProduct?.InBoxPack ?? 1) || 1;
+
                 const gstPercent =
                   Number(
                     sourceItem.tax ??
@@ -34197,6 +34203,11 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
                       matchedProduct?.unit ??
                       "PCS"
                     ),
+
+                  basicUnit,
+                  productBasicUnit: basicUnit,
+                  boxPack,
+                  inboxPack,
 
                   qty,
                   free,
@@ -34682,6 +34693,9 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         batchNo: "",
         hsn: "",
         unit: "PCS",
+        basicUnit: "PCS",
+        productBasicUnit: "PCS",
+        creditRateBasis: "BASIC",
 
         boxPack: 1,
         inboxPack: 1,
@@ -34757,6 +34771,8 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
                 ...row,
                 [field]: value,
               };
+
+              if (field === "unit") changedRow.creditRateBasis = "BASIC";
 
               /*
               * MAS_STOCK and MAS_DAMSTOCK are different
@@ -34876,7 +34892,14 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
     const qty = creditNumber(row.qty);
     const rate = creditNumber(row.rate);
 
-    const grossAmt = qty * rate;
+    const unit = String(row.unit || row.basicUnit || "PCS").trim().toUpperCase();
+    const basicUnit = String(row.basicUnit || row.productBasicUnit || "PCS").trim().toUpperCase();
+    const packFactor = unit === basicUnit ? 1
+      : ["BOX", "BAG", "CASE"].includes(unit) ? creditNumber(row.boxPack || row.BoxPack || 1)
+        : ["INBOX", "INNER"].includes(unit) ? creditNumber(row.inboxPack || row.InBoxPack || 1)
+          : 1;
+    const quantityForRate = row.creditRateBasis === "SELECTED" ? qty : qty * packFactor;
+    const grossAmt = invoiceRound(quantityForRate * rate);
 
     const tprPercent = creditNumber(row.tprPercent);
     const schPercent = creditNumber(row.schPercent);
@@ -34888,35 +34911,28 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
     /*
       Discounts are calculated on gross amount.
     */
-    const tprAmt =
-      grossAmt * tprPercent / 100;
+    const tprAmt = invoiceRound(grossAmt * tprPercent / 100);
 
-    const schAmt =
-      grossAmt * schPercent / 100;
+    const schAmt = invoiceRound(grossAmt * schPercent / 100);
 
-    const cdAmt =
-      grossAmt * cdPercent / 100;
+    const cdAmt = invoiceRound(grossAmt * cdPercent / 100);
 
-    const starAmt =
-      grossAmt * starPercent / 100;
+    const starAmt = invoiceRound(grossAmt * starPercent / 100);
 
     /*
       Deduct all before-tax discounts.
     */
-    const taxable = Math.max(
-      0,
-      grossAmt -
-      tprAmt -
-      schAmt -
-      cdAmt -
-      starAmt
-    );
+    const taxable = calculateInvoiceTaxableBase({
+      gross: grossAmt,
+      tpr: tprAmt,
+      scheme: schAmt,
+      star: starAmt,
+      cashDiscount: cdAmt,
+    });
 
-    const gstAmt =
-      taxable * gstPercent / 100;
+    const gstAmt = invoiceRound(taxable * gstPercent / 100);
 
-    const cessAmt =
-      taxable * cessPercent / 100;
+    const cessAmt = invoiceRound(taxable * cessPercent / 100);
 
     /*
       Credit Note currently uses local CGST/SGST calculation.
@@ -34927,22 +34943,16 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       row.igstApplicable === true ||
       String(row.taxType || "").toUpperCase() === "IGST";
 
-    const cgst = useIgst
-      ? 0
-      : gstAmt / 2;
+    const cgst = useIgst ? 0 : invoiceRound(gstAmt / 2);
 
-    const sgst = useIgst
-      ? 0
-      : gstAmt / 2;
+    const sgst = useIgst ? 0 : invoiceRound(gstAmt - cgst);
 
     const igst = useIgst
       ? gstAmt
       : 0;
 
-    const netAmt =
-      taxable +
-      gstAmt +
-      cessAmt;
+    const commercialNet = invoiceRound(Math.max(0, grossAmt - tprAmt - schAmt - cdAmt - starAmt));
+    const netAmt = invoiceRound(commercialNet + gstAmt + cessAmt);
 
     return {
       ...row,
@@ -35023,7 +35033,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         "";
 
       const confirmed =
-        window.confirm(
+        await confirmApplicationAction(
           `Delete Debit Note ${debitNoteSeries}-${debitNoteNo}?\n\nThe deducted stock will be restored.`
         );
 
@@ -35580,12 +35590,10 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
     ).trim();
 
     const productUnit = String(
-      product.basicUnit ??
-      product.BasicUnit ??
-      product.unit ??
-      product.Unit ??
-      "PCS"
+      product.basicUnit ?? product.BasicUnit ?? product.unit ?? product.Unit ?? "PCS"
     ).trim();
+    const productDefaultUnit = String(product.defaultUnit ?? product.DefaultUnit ?? productUnit).trim();
+    const productBasicUnit = String(product.basicUnit ?? product.BasicUnit ?? product.unit ?? product.Unit ?? "PCS").trim();
 
     const productBoxPack = creditNumber(
       product.boxPack ??
@@ -35684,8 +35692,9 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
               itemName: productName,
 
               hsn: productHsn,
-              unit: productUnit,
-
+              unit: productDefaultUnit,
+              basicUnit: productBasicUnit,
+              productBasicUnit,
               boxPack:
                 productBoxPack || 1,
 
@@ -35755,7 +35764,9 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       productName,
 
       hsn: productHsn,
-      unit: productUnit,
+      unit: productDefaultUnit,
+      basicUnit: productBasicUnit,
+      productBasicUnit,
 
       boxPack:
         productBoxPack || 1,
@@ -36229,13 +36240,14 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       batch.Unit ??
       batch.basicUnit ??
       batch.BasicUnit ??
+      product.defaultUnit ??
+      product.DefaultUnit ??
       product.basicUnit ??
       product.BasicUnit ??
       product.unit ??
       product.Unit ??
       "PCS"
     ).trim();
-
     const boxPack = creditNumber(
       batch.boxPack ??
       batch.BoxPack ??
@@ -36259,11 +36271,16 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         const updatedItems =
           previousItems.map(
             (row, rowIndex) => {
-              if (
+            if (
                 rowIndex !== selectedIndex
               ) {
                 return row;
               }
+
+              const selectedBasicUnit = String(product.basicUnit ?? product.BasicUnit ?? product.unit ?? product.Unit ?? row.basicUnit ?? unit).trim();
+              const selectedBoxPack = creditNumber(batch.boxPack ?? batch.BoxPack ?? product.boxPack ?? product.BoxPack ?? row.boxPack ?? 1);
+              const selectedInboxPack = creditNumber(batch.inboxPack ?? batch.InBoxPack ?? batch.InboxPack ?? product.inboxPack ?? product.InBoxPack ?? row.inboxPack ?? 1);
+              const selectedUnit = String(row.unit || product.defaultUnit || product.DefaultUnit || selectedBasicUnit).trim();
 
               return calculateCreditNoteRow({
                 ...row,
@@ -36404,18 +36421,18 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
                   row.hsn ||
                   "",
 
-                unit:
-                  unit ||
-                  row.unit ||
-                  "PCS",
+                unit: selectedUnit,
+
+                basicUnit: selectedBasicUnit,
+                productBasicUnit: selectedBasicUnit,
 
                 boxPack:
-                  boxPack ||
+                  selectedBoxPack ||
                   row.boxPack ||
                   1,
 
                 inboxPack:
-                  inboxPack ||
+                  selectedInboxPack ||
                   row.inboxPack ||
                   1,
 
@@ -37389,6 +37406,10 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
                 "PCS"
               ),
 
+              basicUnit: String(sourceItem.basicUnit ?? sourceItem.BasicUnit ?? matchedProduct?.basicUnit ?? matchedProduct?.BasicUnit ?? matchedProduct?.unit ?? matchedProduct?.Unit ?? "PCS"),
+              productBasicUnit: String(sourceItem.basicUnit ?? sourceItem.BasicUnit ?? matchedProduct?.basicUnit ?? matchedProduct?.BasicUnit ?? matchedProduct?.unit ?? matchedProduct?.Unit ?? "PCS"),
+              creditRateBasis: "BASIC",
+
               boxPack: creditNumber(
                 sourceItem.boxPack ??
                 sourceItem.BoxPack ??
@@ -37660,6 +37681,69 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         return;
       }
 
+      const requiredCreditNoteFields = [
+        {
+          value: creditNoteFormData.vDate,
+          label: "date",
+          message: "Please enter the credit note date.",
+        },
+        {
+          value:
+            creditNoteFormData.godownCode ||
+            creditNoteFormData.gdCode ||
+            creditNoteFormData.godown,
+          label: "godown",
+          message: "Please select a godown.",
+        },
+        {
+          value: creditNoteFormData.creditNoteSeries,
+          label: "voucher series",
+          message: "Please enter the voucher series.",
+        },
+        {
+          value: creditNoteFormData.creditNoteNo,
+          label: "voucher number",
+          message: "Please enter the voucher number.",
+        },
+        {
+          value:
+            creditNoteFormData.companyCode ||
+            creditNoteFormData.company,
+          label: "company",
+          message: "Please select a company.",
+        },
+        {
+          value:
+            creditNoteFormData.partyCode ||
+            creditNoteFormData.party,
+          label: "party",
+          message: "Please select a party.",
+        },
+        {
+          value:
+            creditNoteFormData.salesmanCode ||
+            creditNoteFormData.salesman,
+          label: "salesman",
+          message: "Please select a salesman.",
+        },
+        {
+          value:
+            creditNoteFormData.returnType ||
+            creditNoteFormData.creditNoteType,
+          label: "return type",
+          message: "Please select a return type.",
+        },
+      ];
+      const missingCreditNoteField =
+        requiredCreditNoteFields.find(
+          (field) => !String(field.value ?? "").trim()
+        );
+
+      if (missingCreditNoteField) {
+        alert(missingCreditNoteField.message);
+        return;
+      }
+
       const validItems =
         creditNoteItems.filter(
           (item) =>
@@ -37718,14 +37802,6 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         creditNoteFormData.godown ||
         ""
       ).trim();
-
-      if (!godownCode) {
-        alert(
-          "Please select a valid godown."
-        );
-
-        return;
-      }
 
       const totalTaxableValue =
         validItems.reduce(
@@ -37984,7 +38060,9 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
                   item.unit ||
                   "PCS",
 
-                Qty:
+                BasicUnit: item.basicUnit || item.productBasicUnit || "PCS",
+
+              Qty:
                   Number(
                     item.qty ||
                     0
@@ -38363,7 +38441,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       }
 
       const confirmed =
-        window.confirm(
+        await confirmApplicationAction(
           `Delete Credit Note ${creditNoteRow.billSeries ||
           ""
           }-${creditNoteRow.billNo ||
@@ -38576,134 +38654,62 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       field === "trn" && newItems[index].trn !== value;
     newItems[index][field] = value;
 
-    if (field === 'qty' && value) {
-      const item = newItems[index];
-      const qty = parseFloat(value) || 0;
-      const rate = parseFloat(item.rate) || 0;
-      const grossAmt = qty * rate;
-      item.grossAmt = grossAmt.toFixed(2);
+    const recalculateDebitNoteRow = (item) => {
+      const selectedUnit = String(item.unit || item.basicUnit || "PCS").trim().toUpperCase();
+      const basicUnit = String(item.basicUnit || item.productBasicUnit || "PCS").trim().toUpperCase();
+      const packFactor = selectedUnit === basicUnit ? 1
+        : ["BOX", "BAG", "CASE"].includes(selectedUnit) ? Number(item.boxPack ?? item.BoxPack ?? 1) || 1
+          : ["INBOX", "INNER"].includes(selectedUnit) ? Number(item.inboxPack ?? item.InBoxPack ?? 1) || 1
+            : 1;
+      const gross = invoiceRound((parseFloat(item.qty) || 0) * packFactor * (parseFloat(item.rate) || 0));
+      const disc1 = Math.max(0, parseFloat(item.bvDisc1) || 0);
+      const disc2 = Math.max(0, parseFloat(item.bvDisc2) || 0);
+      const add1 = parseFloat(item.bvAdd1) || 0;
+      const add2 = parseFloat(item.bvAdd2) || 0;
+      const afterDisc1 = invoiceRound(gross * (1 - disc1 / 100));
+      const afterDisc2 = invoiceRound(afterDisc1 * (1 - disc2 / 100));
+      const taxable = invoiceRound(afterDisc2 + gross * add1 / 100 + gross * add2 / 100);
+      const gstPercent = Math.max(0, parseFloat(item.gstPercent) || 0);
+      const gst = invoiceRound(taxable * gstPercent / 100);
+      const cessPercent = Math.max(0, parseFloat(item.cessPercent) || 0);
+      const cess = invoiceRound(taxable * cessPercent / 100);
+      const igst = String(debitNoteFormData.igst || "").toUpperCase() === "Y";
+      const cgst = igst ? 0 : invoiceRound(gst / 2);
+      const sgst = igst ? 0 : invoiceRound(gst - cgst);
+      return {
+        ...item,
+        grossAmt: gross.toFixed(2),
+        taxable: taxable.toFixed(2),
+        gstArt: gst.toFixed(2),
+        cgst: cgst.toFixed(2),
+        sgst: sgst.toFixed(2),
+        igst: (igst ? gst : 0).toFixed(2),
+        cessAmt: cess.toFixed(2),
+      };
+    };
 
-      let afterDisc1 = grossAmt;
-      if (parseFloat(item.bvDisc1)) {
-        const disc1Amt = grossAmt * (parseFloat(item.bvDisc1) / 100);
-        afterDisc1 = grossAmt - disc1Amt;
+    if (field === "unit") {
+      const productBasicUnit = String(newItems[index].basicUnit || newItems[index].productBasicUnit || "PCS").trim().toUpperCase();
+      const selectedUnit = String(value || "").trim().toUpperCase();
+      const pack = { boxPack: newItems[index].boxPack, inboxPack: newItems[index].inboxPack };
+      const currentUnit = String(newItems[index].unit || productBasicUnit).trim().toUpperCase();
+      const currentIsSelectedRate = currentUnit !== productBasicUnit;
+      try {
+        const converted = convertTransactionRate(
+          newItems[index].rate || newItems[index].salesRate || 0,
+          currentUnit,
+          selectedUnit,
+          productBasicUnit,
+          pack,
+          currentIsSelectedRate ? "SELECTED" : "BASIC"
+        );
+        newItems[index].rate = converted.rate;
+        newItems[index].salesRate = converted.rate;
+        newItems[index].unit = selectedUnit;
+      } catch (error) {
+        alert(error.message);
+        return;
       }
-
-      let afterDisc2 = afterDisc1;
-      if (parseFloat(item.bvDisc2)) {
-        const disc2Amt = afterDisc1 * (parseFloat(item.bvDisc2) / 100);
-        afterDisc2 = afterDisc1 - disc2Amt;
-      }
-
-      let afterAdd1 = afterDisc2;
-      if (parseFloat(item.bvAdd1)) {
-        afterAdd1 = afterDisc2 + (grossAmt * parseFloat(item.bvAdd1) / 100);
-      }
-
-      let afterAdd2 = afterAdd1;
-      if (parseFloat(item.bvAdd2)) {
-        afterAdd2 = afterAdd1 + (grossAmt * parseFloat(item.bvAdd2) / 100);
-      }
-
-      item.taxable = afterAdd2.toFixed(2);
-
-      if (parseFloat(item.gstPercent)) {
-        const gstAmt = afterAdd2 * (parseFloat(item.gstPercent) / 100);
-        item.gstArt = gstAmt.toFixed(2);
-        const halfGst = (gstAmt / 2).toFixed(2);
-        if (debitNoteFormData.igst === 'Y') {
-          item.igst = gstAmt.toFixed(2);
-        } else {
-          item.cgst = halfGst;
-          item.sgst = halfGst;
-        }
-      }
-
-      calcDebitNoteSummary(newItems);
-
-      // Add new row when qty is entered and it's the last row
-
-    } else if (field === 'rate' && value) {
-      const item = newItems[index];
-      const qty = parseFloat(item.qty) || 0;
-      const rate = parseFloat(value) || 0;
-      const grossAmt = qty * rate;
-      item.grossAmt = grossAmt.toFixed(2);
-
-      let afterDisc1 = grossAmt;
-      if (parseFloat(item.bvDisc1)) {
-        const disc1Amt = grossAmt * (parseFloat(item.bvDisc1) / 100);
-        afterDisc1 = grossAmt - disc1Amt;
-      }
-
-      let afterDisc2 = afterDisc1;
-      if (parseFloat(item.bvDisc2)) {
-        const disc2Amt = afterDisc1 * (parseFloat(item.bvDisc2) / 100);
-        afterDisc2 = afterDisc1 - disc2Amt;
-      }
-
-      let afterAdd1 = afterDisc2;
-      if (parseFloat(item.bvAdd1)) {
-        afterAdd1 = afterDisc2 + (grossAmt * parseFloat(item.bvAdd1) / 100);
-      }
-
-      let afterAdd2 = afterAdd1;
-      if (parseFloat(item.bvAdd2)) {
-        afterAdd2 = afterAdd1 + (grossAmt * parseFloat(item.bvAdd2) / 100);
-      }
-
-      item.taxable = afterAdd2.toFixed(2);
-
-      if (parseFloat(item.gstPercent)) {
-        const gstAmt = afterAdd2 * (parseFloat(item.gstPercent) / 100);
-        item.gstArt = gstAmt.toFixed(2);
-        const halfGst = (gstAmt / 2).toFixed(2);
-        if (debitNoteFormData.igst === 'Y') {
-          item.igst = gstAmt.toFixed(2);
-        } else {
-          item.cgst = halfGst;
-          item.sgst = halfGst;
-        }
-      }
-
-      calcDebitNoteSummary(newItems);
-    } else if (field === 'bvDisc1' && value) {
-      const item = newItems[index];
-      const grossAmt = parseFloat(item.grossAmt) || 0;
-      const disc1Amt = grossAmt * (parseFloat(value) / 100);
-      const afterDisc1 = grossAmt - disc1Amt;
-      let afterDisc2 = afterDisc1;
-      if (parseFloat(item.bvDisc2)) {
-        const disc2Amt = afterDisc1 * (parseFloat(item.bvDisc2) / 100);
-        afterDisc2 = afterDisc1 - disc2Amt;
-      }
-      let afterAdd1 = afterDisc2;
-      if (parseFloat(item.bvAdd1)) {
-        afterAdd1 = afterDisc2 + (grossAmt * parseFloat(item.bvAdd1) / 100);
-      }
-      let afterAdd2 = afterAdd1;
-      if (parseFloat(item.bvAdd2)) {
-        afterAdd2 = afterAdd1 + (grossAmt * parseFloat(item.bvAdd2) / 100);
-      }
-      item.taxable = afterAdd2.toFixed(2);
-      if (parseFloat(item.gstPercent)) {
-        const gstAmt = afterAdd2 * (parseFloat(item.gstPercent) / 100);
-        item.gstArt = gstAmt.toFixed(2);
-      }
-      calcDebitNoteSummary(newItems);
-    } else if (field === 'gstPercent' && value) {
-      const item = newItems[index];
-      const taxable = parseFloat(item.taxable) || 0;
-      const gstAmt = taxable * (parseFloat(value) / 100);
-      item.gstArt = gstAmt.toFixed(2);
-      const halfGst = (gstAmt / 2).toFixed(2);
-      if (debitNoteFormData.igst === 'Y') {
-        item.igst = gstAmt.toFixed(2);
-      } else {
-        item.cgst = halfGst;
-        item.sgst = halfGst;
-      }
-      calcDebitNoteSummary(newItems);
     }
 
     /*
@@ -38718,71 +38724,17 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         "stockQty",
         "gstPercent",
         "qty",
+        "unit",
         "bvDisc1",
         "bvDisc2",
         "bvAdd1",
         "bvAdd2",
+        "cessPercent",
       ].includes(field)
     ) {
       const item = newItems[index];
 
-      const qty = parseFloat(item.qty) || 0;
-      const rate = parseFloat(item.rate) || 0;
-
-      const grossAmt = qty * rate;
-      item.grossAmt = grossAmt.toFixed(2);
-
-      let afterDisc1 = grossAmt;
-
-      if (parseFloat(item.bvDisc1)) {
-        afterDisc1 =
-          grossAmt -
-          (grossAmt * parseFloat(item.bvDisc1)) / 100;
-      }
-
-      let afterDisc2 = afterDisc1;
-
-      if (parseFloat(item.bvDisc2)) {
-        afterDisc2 =
-          afterDisc1 -
-          (afterDisc1 * parseFloat(item.bvDisc2)) / 100;
-      }
-
-      let afterAdd1 = afterDisc2;
-
-      if (parseFloat(item.bvAdd1)) {
-        afterAdd1 =
-          afterDisc2 +
-          (grossAmt * parseFloat(item.bvAdd1)) / 100;
-      }
-
-      let afterAdd2 = afterAdd1;
-
-      if (parseFloat(item.bvAdd2)) {
-        afterAdd2 =
-          afterAdd1 +
-          (grossAmt * parseFloat(item.bvAdd2)) / 100;
-      }
-
-      item.taxable = afterAdd2.toFixed(2);
-
-      const gstPercent =
-        parseFloat(item.gstPercent) || 0;
-
-      const gstAmt =
-        afterAdd2 * gstPercent / 100;
-
-      item.gstArt = gstAmt.toFixed(2);
-
-      if (debitNoteFormData.igst === "Y") {
-        item.igst = gstAmt.toFixed(2);
-        item.cgst = "0.00";
-        item.sgst = "0.00";
-      } else {
-        item.igst = "0.00";
-        item.cgst = (gstAmt / 2).toFixed(2);
-        item.sgst = (gstAmt / 2).toFixed(2);
-      }
+      newItems[index] = recalculateDebitNoteRow(item);
 
       calcDebitNoteSummary(newItems);
     }
@@ -38888,20 +38840,29 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
   };
 
   const calcDebitNoteSummary = (currentItems) => {
-    let grossAmt = 0, gstAmt = 0;
+    let grossAmt = 0, taxableAmt = 0, gstAmt = 0, cessAmt = 0;
     currentItems.forEach(item => {
       grossAmt += parseFloat(item.grossAmt || 0);
+      taxableAmt += parseFloat(item.taxable || 0);
       gstAmt += parseFloat(item.gstArt || 0);
+      cessAmt += parseFloat(item.cessAmt || 0);
     });
-    const netAmt = grossAmt + gstAmt;
+    const tcsPercent = parseFloat(debitNoteSummary.tcsPercent) || 0;
+    const tcsAmt = invoiceRound(taxableAmt * tcsPercent / 100);
+    const netAmt = invoiceRound(
+      taxableAmt + gstAmt + cessAmt + tcsAmt +
+      (parseFloat(debitNoteSummary.beforeVatAddAmt) || 0) -
+      (parseFloat(debitNoteSummary.afterVatDiscAmt) || 0) +
+      (parseFloat(debitNoteSummary.rounding) || 0)
+    );
     setDebitNoteSummary({
       ...debitNoteSummary,
       grossAmt,
       gstAmt,
+      beforeVatDiscAmt: taxableAmt,
+      afterVatDiscAmt: taxableAmt,
       netAmt: netAmt.toFixed(2),
-      beforeVatDiscAmt: grossAmt,
-      afterVatDiscAmt: grossAmt,
-      tcsAmt: 0
+      tcsAmt: tcsAmt.toFixed(2)
     });
   };
 
@@ -39081,13 +39042,9 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       ""
     ).trim();
 
-    const productUnit = String(
-      product.basicUnit ??
-      product.BasicUnit ??
-      product.unit ??
-      product.Unit ??
-      "PCS"
-    ).trim();
+    const productUnit = String(product.basicUnit ?? product.BasicUnit ?? product.unit ?? product.Unit ?? "PCS").trim();
+    const productDefaultUnit = String(product.defaultUnit ?? product.DefaultUnit ?? productUnit).trim();
+    const productBasicUnit = String(product.basicUnit ?? product.BasicUnit ?? product.unit ?? product.Unit ?? "PCS").trim();
 
     const productGstPercent = Number(
       product.gstPercent ??
@@ -39123,7 +39080,11 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
           itemName: productName,
 
           hsn: productHsn,
-          unit: productUnit,
+          unit: String(product.defaultUnit ?? product.DefaultUnit ?? productUnit),
+          basicUnit: productBasicUnit,
+          productBasicUnit,
+          boxPack: Number(product.boxPack ?? product.BoxPack ?? 1) || 1,
+          inboxPack: Number(product.inboxPack ?? product.InBoxPack ?? 1) || 1,
           gstPercent: productGstPercent,
 
           batchNo: "",
@@ -39155,7 +39116,11 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       productCode,
       productName,
       hsn: productHsn,
-      unit: productUnit,
+      unit: productDefaultUnit,
+      basicUnit: productBasicUnit,
+      productBasicUnit,
+      boxPack: Number(product.boxPack ?? product.BoxPack ?? 1) || 1,
+      inboxPack: Number(product.inboxPack ?? product.InBoxPack ?? 1) || 1,
       gstPercent: productGstPercent,
     });
 
@@ -39362,7 +39327,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
                 return row;
               }
 
-              return {
+              return recalculateDebitNoteRow({
                 ...row,
 
                 productId:
@@ -39410,6 +39375,9 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
                 ),
 
                 unit: String(
+                  row.unit ??
+                  product.defaultUnit ??
+                  product.DefaultUnit ??
                   batch.unit ??
                   batch.Unit ??
                   product.basicUnit ??
@@ -39420,8 +39388,13 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
                   "PCS"
                 ),
 
+                basicUnit: String(product.basicUnit ?? product.BasicUnit ?? product.unit ?? product.Unit ?? row.basicUnit ?? "PCS"),
+                productBasicUnit: String(product.basicUnit ?? product.BasicUnit ?? product.unit ?? product.Unit ?? row.basicUnit ?? "PCS"),
+                boxPack: Number(batch.boxPack ?? batch.BoxPack ?? product.boxPack ?? product.BoxPack ?? row.boxPack ?? 1) || 1,
+                inboxPack: Number(batch.inboxPack ?? batch.InBoxPack ?? product.inboxPack ?? product.InBoxPack ?? row.inboxPack ?? 1) || 1,
+
                 gstPercent,
-              };
+              });
             }
           );
 
@@ -39995,6 +39968,8 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
               Unit:
                 item.unit ||
                 "PCS",
+
+              BasicUnit: item.basicUnit || item.productBasicUnit || "PCS",
 
               Qty:
                 Number(
@@ -41130,25 +41105,31 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         </div>
         <div className="compact-master-actions">
           <button
-            type="button"
-            className="compact-btn compact-btn-cancel"
-            onClick={closeHandler}
-          >
-            <X size={15} />
-            Cancel
-          </button>
-          <button
             type="submit"
             form={formId}
             className="compact-btn compact-btn-primary"
+            disabled={dashboardSaveBusy}
           >
             <Save size={15} />
             {editId ? 'Update' : 'Save'}
           </button>
+          <button
+            type="button"
+            className="compact-btn compact-btn-cancel erp-form-cancel-button"
+            onClick={() => requestDashboardFormExit(closeHandler)}
+            disabled={dashboardSaveBusy}
+          >
+            <X size={15} />
+            Cancel
+          </button>
         </div>
       </div>
 
-      <form id={formId} className="compact-master-form" onSubmit={saveHandler}>
+      <form
+        id={formId}
+        className="compact-master-form"
+        onSubmit={(event) => runDashboardSave(() => saveHandler(event), event)}
+      >
         <div className={`compact-form-grid ${gridClass}`}>
           {fields.map((field, index) => (
             <div className="compact-field" key={index}>
@@ -45186,6 +45167,7 @@ else if (item === 'Import Data From Desktop') {
         company: '',
         companyCode: '',
         companyName: '',
+        returnType: 'SALES RETURN',
         narr: '',
         full: '',
         refBy: '',
@@ -45923,6 +45905,7 @@ else if (item === 'Import Data From Desktop') {
     return name.trim().length >= 2;
   };
   const closeForm = async () => {
+    resetDashboardFormDirty();
     setIsFormReadOnly(false);
 
     const returnContext =
@@ -45959,11 +45942,20 @@ else if (item === 'Import Data From Desktop') {
 
     setOpenFormFor(null);
 
-    if (openFormFor === "Billing") {
+    if (openFormFor === "Billing" || openFormFor === "Counter Sales" || openFormFor === "Quotation") {
       setShowSalesList(true);
     }
     if (openFormFor === "Purchase") {
       setShowPurchaseList(true);
+    }
+    if (openFormFor === "Credit Note") {
+      setShowCreditNoteList(true);
+    }
+    if (openFormFor === "Debit Note") {
+      setShowDebitNoteList(true);
+    }
+    if (openFormFor === "Create Load") {
+      setShowCreateLoadList(true);
     }
 
     setEditGstId(null);
@@ -45984,6 +45976,17 @@ else if (item === 'Import Data From Desktop') {
     masterReturnContextRef.current = null;
     setMasterReturnContext(null);
   };
+  const requestDashboardFormExit = (onDiscard, saving = false) => {
+    requestDashboardFormCancel(() => {
+      resetDashboardFormDirty();
+      onDiscard();
+    }, {
+      saving: saving || dashboardSaveBusy || dashboardSaveInFlightRef.current,
+    });
+  };
+  useEffect(() => {
+    resetDashboardFormDirty();
+  }, [activeSubMenu, openFormFor, resetDashboardFormDirty]);
   useEffect(() => {
     if (
       (activeSubMenu === 'Billing' ||
@@ -47234,7 +47237,7 @@ else if (item === 'Import Data From Desktop') {
     const id = company.id || company._id;
     if (!id) return alert("Company ID not found");
 
-    if (!window.confirm(`Delete company "${company.name || company.companyName}"?`)) return;
+    if (!await confirmApplicationAction(`Delete company "${company.name || company.companyName}"?`)) return;
 
     try {
       const res = await secureFetch(`${API_URL}/companies/${id}`, {
@@ -47622,7 +47625,7 @@ else if (item === 'Import Data From Desktop') {
 
   // ---------- DELETE FUNCTIONS (Fixed to use API) ----------
   const deleteGroup = async (id) => {
-    if (!window.confirm('Are you sure you want to delete this group?')) return;
+    if (!await confirmApplicationAction('Are you sure you want to delete this group?')) return;
     try {
       const res = await secureFetch(`${API_URL}/groups/${id}`, { method: 'DELETE' });
       const result = await res.json();
@@ -47674,7 +47677,7 @@ else if (item === 'Import Data From Desktop') {
     }
 
     if (
-      !window.confirm(
+      !await confirmApplicationAction(
         "Are you sure you want to delete this category?"
       )
     ) {
@@ -47758,7 +47761,7 @@ else if (item === 'Import Data From Desktop') {
       return alert("Product ID not found");
     }
 
-    if (!window.confirm(`Delete product "${productName}"?`)) return;
+    if (!await confirmApplicationAction(`Delete product "${productName}"?`)) return;
 
     try {
       const res = await secureFetch(`${API_URL}/products/${id}`, {
@@ -47834,7 +47837,7 @@ else if (item === 'Import Data From Desktop') {
     }
 
     if (
-      !window.confirm(
+      !await confirmApplicationAction(
         `Delete account "${accountName}"?`
       )
     ) {
@@ -47929,7 +47932,7 @@ else if (item === 'Import Data From Desktop') {
       }
 
       if (
-        !window.confirm(
+        !await confirmApplicationAction(
           `Delete other account "${accountName}"?`
         )
       ) {
@@ -48025,7 +48028,7 @@ else if (item === 'Import Data From Desktop') {
     }
 
     if (
-      !window.confirm(
+      !await confirmApplicationAction(
         `Delete GST "${gstCode}"?`
       )
     ) {
@@ -48123,7 +48126,7 @@ else if (item === 'Import Data From Desktop') {
     }
 
     if (
-      !window.confirm(
+      !await confirmApplicationAction(
         `Delete salesman "${salesmanName}"?`
       )
     ) {
@@ -48221,7 +48224,7 @@ else if (item === 'Import Data From Desktop') {
         : "this area";
 
     if (
-      !window.confirm(
+      !await confirmApplicationAction(
         `Delete area ${displayName}?`
       )
     ) {
@@ -50400,7 +50403,7 @@ else if (item === 'Import Data From Desktop') {
       : "this record";
 
     // Confirm with the user
-    const confirmed = window.confirm(
+    const confirmed = await confirmApplicationAction(
       `Are you sure you want to permanently delete Settle Load ${displayName}?\n\nThis action cannot be undone!`
     );
 
@@ -58757,7 +58760,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
         }
 
         const confirmed =
-          window.confirm(
+          await confirmApplicationAction(
             "Are you sure you want to permanently delete this load?"
           );
 
@@ -59729,20 +59732,34 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                               <Pencil size={15} />
                             </button>
 )}
-
-                            {String(item.status).toLowerCase() !==
-                              "settled" && (
+                            {settleLoadPermission.add && (() => {
+                              const loadStatus = String(item.status || "").trim().toLowerCase();
+                              const settlementDisabled =
+                                loadStatus === "settled" ||
+                                loadStatus === "cancelled" ||
+                                loadStatus === "locked";
+                              return (
                                 <button
                                   type="button"
                                   className="settle"
-                                  onClick={() =>
-                                    openSettlementFromLoadList(item)
+                                  onClick={() => {
+                                    if (settlementDisabled) return;
+                                    openSettlementFromLoadList(item);
+                                  }}
+                                  disabled={settlementDisabled}
+                                  aria-disabled={settlementDisabled}
+                                  title={
+                                    loadStatus === "settled"
+                                      ? "Load already settled"
+                                      : settlementDisabled
+                                        ? "Load unavailable"
+                                        : "Settle Load"
                                   }
-                                  title="Settle Load"
                                 >
                                   <CheckCircle2 size={15} />
                                 </button>
-                              )}
+                              );
+                            })()}
 
                             <button
                               type="button"
@@ -61496,7 +61513,12 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
   // Replace the entire handleDeleteVoucher function with this:
 
   const handleDeleteVoucher = async (type, id) => {
-    if (!window.confirm(`Are you sure you want to permanently delete this ${type}?\n\nThis action cannot be undone!`)) return;
+    if (!await appConfirm({
+      type: "danger",
+      title: `Delete ${type}?`,
+      message: `Are you sure you want to permanently delete this ${type}?\n\nThis action cannot be undone!`,
+      confirmText: `Delete ${type}`,
+    })) return;
 
     const salesMenuAfterDelete =
       activeSubMenu === "Counter Sales"
@@ -61668,7 +61690,11 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
         setSettleLoadListData(prev => prev.filter(item => item._id !== id && item.id !== id));
       }
 
-      alert(`✅ ${type} permanently deleted from database!`);
+      appAlert({
+        type: "success",
+        title: "Successfully completed",
+        message: `${type} permanently deleted from database!`,
+      });
 
       // ✅ CRITICAL FIX: Reset ALL print/preview states FIRST
       setShowBillPrintPreview(false);
@@ -62462,7 +62488,40 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
 
       <div
         className={`dashboard-container ${sidebarCollapsed ? "sidebar-collapsed" : ""} ${isFormReadOnly ? "is-form-read-only" : ""}`}
+        onChangeCapture={(event) => {
+          if (isFormReadOnly) return;
+          const form = event.target.closest(
+            ".sales-billing-page, .purchase-billing-page, .compact-master-page, .debit-note-credit-style, .premium-create-load-page, .settle-premium-page"
+          );
+          if (!form || form.closest(".sales-service-form, .stock-in-entry-page, .service-master-page")) return;
+          markDashboardFormDirty();
+        }}
         onClickCapture={(event) => {
+          if (!isFormReadOnly) {
+            const button = event.target.closest("button");
+            const form = button?.closest(
+              ".sales-billing-page, .purchase-billing-page, .compact-master-page, .debit-note-credit-style, .premium-create-load-page, .settle-premium-page"
+            );
+            const descriptor = button && `${button.getAttribute("aria-label") || ""} ${button.title || ""} ${button.textContent || ""}`;
+            if (
+              form &&
+              !form.closest(".sales-service-form, .stock-in-entry-page, .service-master-page") &&
+              /\b(add row|add product|remove|delete|clear all|add service)\b/i.test(descriptor)
+            ) {
+              markDashboardFormDirty();
+            }
+          }
+          const selection = event.target.closest(
+            ".billing-product-dropdown-row, [role='option'], .dropdown-item:not(.no-results)"
+          );
+          if (
+            !isFormReadOnly &&
+            selection?.closest(
+                ".sales-billing-page, .purchase-billing-page, .compact-master-page, .debit-note-credit-style, .premium-create-load-page, .settle-premium-page"
+            )
+          ) {
+            markDashboardFormDirty();
+          }
           if (isFormReadOnly && event.target.closest(".settle-premium-page .settle-row-button")) {
             event.preventDefault();
             event.stopPropagation();
@@ -62484,6 +62543,16 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
               event.preventDefault();
               event.stopPropagation();
             }
+          }
+        }}
+        onMouseDownCapture={(event) => {
+          if (
+            !isFormReadOnly &&
+            event.target.closest(".billing-product-dropdown-row")?.closest(
+              ".sales-billing-page, .purchase-billing-page, .debit-note-credit-style"
+            )
+          ) {
+            markDashboardFormDirty();
           }
         }}
         onSubmitCapture={(event) => {
@@ -63818,7 +63887,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                     </div>
                   </div>
                   <div className="compact-master-actions">
-                    <button type="button" className="compact-btn compact-btn-cancel" onClick={closeForm}>
+                    <button type="button" className="compact-btn compact-btn-cancel erp-form-cancel-button" onClick={() => requestDashboardFormExit(closeForm)}>
                       <X size={15} /> Cancel
                     </button>
                     <button type="submit" form="compact-godown-master-form" className="compact-btn compact-btn-primary">
@@ -63828,7 +63897,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   </div>
                 </div>
 
-                <form id="compact-godown-master-form" className="compact-master-form" onSubmit={saveGodown}>
+                <form id="compact-godown-master-form" className="compact-master-form" onSubmit={(event) => runDashboardSave(() => saveGodown(event), event)}>
                   <div className="compact-form-grid compact-form-grid-4">
                     <div className="other-master-section"><Warehouse size={16} /> Godown Details</div>
                     <div className="compact-field">
@@ -65085,16 +65154,15 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                     <button
                       type="button"
                       className="settle-top-button"
-                      onClick={() => {
+                      onClick={() => requestDashboardFormExit(() => {
                         unfinishedSettleLoad.current = false;
                         setIsSettleAdjustMode(false);
                         setSettleAdjustRowIndex(null);
                         closeSettlementReceipt();
                         setCurrentReceiptItem(null);
-                        setShowSettleLoad(false);
-                        setOpenFormFor(null);
-                        setActiveSubMenu(null);
-                      }}
+                        openSettleLoadList();
+                      }, isSavingSettleLoad || settleLoadSaveInFlight.current)}
+                      disabled={isSavingSettleLoad || settleLoadSaveInFlight.current}
                     >
                       <X size={15} />
                       Cancel
@@ -65485,8 +65553,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                       type="button"
                                       className="settle-row-button settle-cancel-button"
                                       disabled={isFormReadOnly || settlementActionFinalized}
-                                      onClick={() => {
-                                        if (!window.confirm("Cancel the sales invoice and reverse its stock and accounting effects when this settlement is saved?")) return;
+                                      onClick={async () => {
+                                        if (!await confirmApplicationAction("Cancel the sales invoice and reverse its stock and accounting effects when this settlement is saved?")) return;
                                         setSelectedSettleBillIndex(index);
 
                                         updateSettleLoadItem(
@@ -66592,56 +66660,24 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       <div className="sales-billing-header-actions">
                         <button
                           type="button"
-                          className="billing-action-button billing-preview-button"
-                        >
-                          <span className="billing-button-icon">
-                            ◉
-                          </span>
-
-                          Preview
-                        </button>
-
-                        <button
-                          type="button"
                           className="billing-action-button billing-save-button"
-                          onClick={saveQuotation}
+                          onClick={() => runDashboardSave(saveQuotation)}
+                          disabled={dashboardSaveBusy}
                         >
                           <span className="billing-button-icon">
                             ▣
                           </span>
 
-                          {editingInvoiceId ? "Update" : "Save"}
+                          {dashboardSaveBusy ? "Saving..." : editingInvoiceId ? "Update" : "Save"}
                         </button>
 
                         <button
                           type="button"
-                          className="billing-action-button billing-save-print-button"
-                          onClick={saveQuotation}
+                          className="erp-form-cancel-button"
+                          disabled={dashboardSaveBusy}
+                          onClick={() => requestDashboardFormExit(closeForm)}
                         >
-                          <span className="billing-button-icon">
-                            ▤
-                          </span>
-
-                          {editingInvoiceId
-                            ? "Update Quotation"
-                            : "Save Quotation"}
-                        </button>
-
-                        <button
-                          type="button"
-                          className="billing-more-button"
-                          aria-label="More actions"
-                        >
-                          ⋮
-                        </button>
-
-                        <button
-                          type="button"
-                          className="billing-close-button"
-                          onClick={closeForm}
-                          aria-label="Close quotation"
-                        >
-                          ✕
+                          <X size={14} /> Cancel
                         </button>
                       </div>
                     </div>
@@ -66704,12 +66740,13 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                             name="godown"
                             className="billing-control"
                             value={
-                              invoiceFormData.godown ||
+                              creditNoteFormData?.godownCode ||
+                              creditNoteFormData?.gdCode ||
+                              creditNoteFormData?.godown ||
                               ""
                             }
-                            onChange={
-                              handleInvoiceInputChange
-                            }
+                            onChange={handleCreditNoteInputChange}
+                            required
                           >
                             <option value="">
                               Select Godown
@@ -68167,7 +68204,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                             : "Delete row"
                                         }
                                       >
-                                        🗑
+                                        <Trash2 size={14} />
                                       </button>
                                     </td>
                                   </tr>
@@ -68795,8 +68832,9 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       </button>
                       <button
                         type="button"
-                        className="premium-load-cancel-button"
-                        onClick={closeForm}
+                        className="premium-load-cancel-button erp-form-cancel-button"
+                        onClick={() => requestDashboardFormExit(closeForm, isSavingCreateLoad)}
+                        disabled={isSavingCreateLoad}
                       >
                         Cancel
                       </button>
@@ -70642,8 +70680,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                     <div className="compact-master-actions">
                       <button
                         type="button"
-                        className="compact-btn compact-btn-cancel"
-                        onClick={closeForm}
+                        className="compact-btn compact-btn-cancel erp-form-cancel-button"
+                        onClick={() => requestDashboardFormExit(closeForm)}
                       >
                         <X size={15} />
                         Cancel
@@ -70663,7 +70701,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   <form
                     id="compact-firm-master-form"
                     className="compact-master-form"
-                    onSubmit={saveFirm}
+                    onSubmit={(event) => runDashboardSave(() => saveFirm(event), event)}
                   >
                     <div className="compact-form-grid compact-form-grid-4">
                       <div className="firm-section-title"><Building2 size={19} /> Firm Details</div>
@@ -71267,8 +71305,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                     <div className="compact-master-actions">
                       <button
                         type="button"
-                        className="compact-btn compact-btn-cancel"
-                        onClick={closeForm}
+                        className="compact-btn compact-btn-cancel erp-form-cancel-button"
+                        onClick={() => requestDashboardFormExit(closeForm)}
                       >
                         <X size={15} />
                         Cancel
@@ -71288,7 +71326,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   <form
                     id="compact-user-master-form"
                     className="compact-master-form compact-user-form"
-                    onSubmit={saveUser}
+                    onSubmit={(event) => runDashboardSave(() => saveUser(event), event)}
                   >
                     <div className="compact-form-grid compact-user-grid">
                       <div className="user-form-section-title"><Users size={16} /> User Details</div>
@@ -72026,7 +72064,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                     </div>
                   </div>
                   <div className="compact-master-actions">
-                    <button type="button" className="compact-btn compact-btn-cancel" onClick={closeForm}>
+                    <button type="button" className="compact-btn compact-btn-cancel erp-form-cancel-button" onClick={() => requestDashboardFormExit(closeForm)}>
                       <X size={15} /> Cancel
                     </button>
                     <button type="submit" form="compact-customer-bank-form" className="compact-btn compact-btn-primary">
@@ -72036,7 +72074,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   </div>
                 </div>
 
-                <form id="compact-customer-bank-form" className="compact-master-form" onSubmit={saveCustomerBank}>
+                <form id="compact-customer-bank-form" className="compact-master-form" onSubmit={(event) => runDashboardSave(() => saveCustomerBank(event), event)}>
                   <div className="compact-form-grid compact-form-grid-4">
                     <div className="compact-field">
                       <label>Bank Code <span>*</span></label>
@@ -72298,8 +72336,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   <div className="compact-master-actions">
                     <button
                       type="button"
-                      className="compact-btn compact-btn-cancel"
-                      onClick={closeForm}
+                      className="compact-btn compact-btn-cancel erp-form-cancel-button"
+                      onClick={() => requestDashboardFormExit(closeForm)}
                     >
                       <X size={15} />
                       Cancel
@@ -72315,7 +72353,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   </div>
                 </div>
 
-                <form id="compact-company-master-form" className="compact-master-form" onSubmit={saveCompany}>
+                <form id="compact-company-master-form" className="compact-master-form" onSubmit={(event) => runDashboardSave(() => saveCompany(event), event)}>
                   <div className="compact-form-grid compact-form-grid-4">
                     <div className="company-form-section-title"><Building2 size={16} /> Company Details</div>
                     <div className="compact-field">
@@ -72728,8 +72766,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   <div className="compact-master-actions">
                     <button
                       type="button"
-                      className="compact-btn compact-btn-cancel"
-                      onClick={closeForm}
+                      className="compact-btn compact-btn-cancel erp-form-cancel-button"
+                      onClick={() => requestDashboardFormExit(closeForm)}
                     >
                       <X size={15} />
                       Cancel
@@ -72745,7 +72783,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   </div>
                 </div>
 
-                <form id="compact-group-master-form" className="compact-master-form" onSubmit={saveGroup}>
+                <form id="compact-group-master-form" className="compact-master-form" onSubmit={(event) => runDashboardSave(() => saveGroup(event), event)}>
                   <div className="compact-form-grid compact-form-grid-4">
                     <div className="classification-form-section"><Package size={16} /> Group Details</div>
                     <div className="compact-field">
@@ -73099,8 +73137,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   <div className="compact-master-actions">
                     <button
                       type="button"
-                      className="compact-btn compact-btn-cancel"
-                      onClick={closeForm}
+                      className="compact-btn compact-btn-cancel erp-form-cancel-button"
+                      onClick={() => requestDashboardFormExit(closeForm)}
                     >
                       <X size={15} />
                       Cancel
@@ -73116,7 +73154,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   </div>
                 </div>
 
-                <form id="compact-category-master-form" className="compact-master-form" onSubmit={saveCategory}>
+                <form id="compact-category-master-form" className="compact-master-form" onSubmit={(event) => runDashboardSave(() => saveCategory(event), event)}>
                   <div className="compact-form-grid compact-form-grid-4">
                     <div className="classification-form-section"><FolderOpen size={16} /> Category Details</div>
                     <div className="compact-field">
@@ -73518,8 +73556,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   <div className="compact-master-actions">
                     <button
                       type="button"
-                      className="compact-btn compact-btn-cancel"
-                      onClick={closeForm}
+                      className="compact-btn compact-btn-cancel erp-form-cancel-button"
+                      onClick={() => requestDashboardFormExit(closeForm)}
                     >
                       <X size={15} />
                       Cancel
@@ -73535,7 +73573,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   </div>
                 </div>
 
-                <form id="compact-product-master-form" className="compact-master-form" onSubmit={saveProduct}>
+                <form id="compact-product-master-form" className="compact-master-form" onSubmit={(event) => runDashboardSave(() => saveProduct(event), event)}>
                   <div className="compact-form-grid compact-form-grid-4">
                     <div className="product-form-section"><Package size={16} /> Product Details</div>
                     <div className="compact-field">
@@ -74323,8 +74361,9 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   <div className="compact-master-actions account-master-actions">
                     <button
                       type="button"
-                      className="compact-btn compact-btn-cancel"
-                      onClick={handleCancelAccountMaster}
+                      className="compact-btn compact-btn-cancel erp-form-cancel-button"
+                      onClick={() => requestDashboardFormExit(handleCancelAccountMaster)}
+                      disabled={dashboardSaveBusy}
                     >
                       <X size={15} />
                       Cancel
@@ -74358,7 +74397,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   </div>
                 </div>
 
-                <form id="compact-account-master-form" className="compact-master-form" onSubmit={saveAccount}>
+                <form id="compact-account-master-form" className="compact-master-form" onSubmit={(event) => runDashboardSave(() => saveAccount(event), event)}>
                   <div className="compact-form-grid compact-form-grid-4">
                     <div className="account-form-section"><Users size={16} /> Account Details</div>
                     <div className="compact-field">
@@ -75156,8 +75195,9 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   <div className="compact-master-actions">
                     <button
                       type="button"
-                      className="compact-btn compact-btn-cancel"
-                      onClick={cancelAccountForm}
+                      className="compact-btn compact-btn-cancel erp-form-cancel-button"
+                      onClick={() => requestDashboardFormExit(cancelAccountForm)}
+                      disabled={dashboardSaveBusy}
                     >
                       <X size={15} />
                       Cancel
@@ -75169,7 +75209,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   </div>
                 </div>
 
-                <form id="compact-other-account-master-form" className="compact-master-form" onSubmit={saveOtherAccount}>
+                <form id="compact-other-account-master-form" className="compact-master-form" onSubmit={(event) => runDashboardSave(() => saveOtherAccount(event), event)}>
                   <div className="compact-form-grid compact-form-grid-4">
                     <div className="other-master-section"><Users size={16} /> Account Details</div>
                     <div className="compact-field">
@@ -75960,7 +76000,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                     </div>
                   </div>
                   <div className="compact-master-actions">
-                    <button type="button" className="compact-btn compact-btn-cancel" onClick={closeForm}>
+                    <button type="button" className="compact-btn compact-btn-cancel erp-form-cancel-button" onClick={() => requestDashboardFormExit(closeForm)}>
                       <X size={15} /> Cancel
                     </button>
                     <button type="submit" form="compact-gst-master-form" className="compact-btn compact-btn-primary">
@@ -75970,7 +76010,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   </div>
                 </div>
 
-                <form id="compact-gst-master-form" className="compact-master-form" onSubmit={saveGst}>
+                <form id="compact-gst-master-form" className="compact-master-form" onSubmit={(event) => runDashboardSave(() => saveGst(event), event)}>
                   <div className="compact-form-grid compact-form-grid-4">
                     <div className="other-master-section"><FileText size={16} /> GST Details</div>
                     <div className="compact-field">
@@ -76454,7 +76494,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                     </div>
                   </div>
                   <div className="compact-master-actions">
-                    <button type="button" className="compact-btn compact-btn-cancel" onClick={closeForm}>
+                    <button type="button" className="compact-btn compact-btn-cancel erp-form-cancel-button" onClick={() => requestDashboardFormExit(closeForm)}>
                       <X size={15} /> Cancel
                     </button>
                     <button type="submit" form="compact-area-master-form" className="compact-btn compact-btn-primary">
@@ -76464,7 +76504,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   </div>
                 </div>
 
-                <form id="compact-area-master-form" className="compact-master-form" onSubmit={saveArea}>
+                <form id="compact-area-master-form" className="compact-master-form" onSubmit={(event) => runDashboardSave(() => saveArea(event), event)}>
                   <div className="compact-form-grid compact-form-grid-4">
                     <div className="other-master-section"><MapPin size={16} /> Area Details</div>
                     <div className="compact-field">
@@ -76930,7 +76970,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                     </div>
                   </div>
                   <div className="compact-master-actions">
-                    <button type="button" className="compact-btn compact-btn-cancel" onClick={closeForm}>
+                    <button type="button" className="compact-btn compact-btn-cancel erp-form-cancel-button" onClick={() => requestDashboardFormExit(closeForm)}>
                       <X size={15} /> Cancel
                     </button>
                     <button type="submit" form="compact-salesman-master-form" className="compact-btn compact-btn-primary">
@@ -76940,7 +76980,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   </div>
                 </div>
 
-                <form id="compact-salesman-master-form" className="compact-master-form" onSubmit={saveSalesman}>
+                <form id="compact-salesman-master-form" className="compact-master-form" onSubmit={(event) => runDashboardSave(() => saveSalesman(event), event)}>
                   <div className="compact-form-grid compact-form-grid-4">
                     <div className="other-master-section"><Users size={16} /> Salesman Details</div>
                     {/* Salesman details */}
@@ -77625,14 +77665,6 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       <div className="sales-billing-header-actions">
                         <button
                           type="button"
-                          className="billing-action-button billing-preview-button"
-                        >
-                          <span className="billing-button-icon">▶</span>
-                          Preview
-                        </button>
-
-                        <button
-                          type="button"
                           className="billing-action-button billing-save-button"
                           onClick={saveInvoice}
                           disabled={invoiceSaving}
@@ -77646,38 +77678,14 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
 
                         <button
                           type="button"
-                          className="billing-action-button billing-save-print-button"
-                          onClick={saveInvoice}
+                          className="erp-form-cancel-button"
                           disabled={invoiceSaving}
+                          onClick={() => requestDashboardFormExit(
+                            isSettleAdjustMode ? closeSettleAdjustInvoice : closeForm,
+                            invoiceSaving
+                          )}
                         >
-                          <span className="billing-button-icon">✓</span>
-
-                          {invoiceSaving
-                            ? "Saving..."
-                            : editingInvoiceId
-                            ? "Update Invoice"
-                            : "Save Invoice"}
-                        </button>
-
-                        <button
-                          type="button"
-                          className="billing-more-button"
-                          aria-label="More actions"
-                        >
-                          ⋮
-                        </button>
-
-                        <button
-                          type="button"
-                          className="billing-close-button"
-                          onClick={
-                            isSettleAdjustMode
-                              ? closeSettleAdjustInvoice
-                              : closeForm
-                          }
-                          aria-label="Close invoice"
-                        >
-                          ×
+                          <X size={14} /> Cancel
                         </button>
                       </div>
                     </div>
@@ -79711,27 +79719,20 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       <button
                         type="button"
                         className="purchase-header-btn purchase-header-save-invoice"
-                        onClick={savePurchase}
+                        onClick={() => runDashboardSave(savePurchase)}
+                        disabled={dashboardSaveBusy}
                       >
                         <Save size={14} />
-                        Save Purchase
+                        {dashboardSaveBusy ? "Saving..." : editingPurchaseId ? "Update" : "Save"}
                       </button>
 
                       <button
                         type="button"
-                        className="purchase-header-icon-btn"
-                        title="More options"
+                        className="erp-form-cancel-button"
+                        disabled={dashboardSaveBusy}
+                        onClick={() => requestDashboardFormExit(closeForm)}
                       >
-                        <MoreVertical size={18} />
-                      </button>
-
-                      <button
-                        type="button"
-                        className="purchase-header-icon-btn purchase-header-close"
-                        onClick={closeForm}
-                        title="Close"
-                      >
-                        <X size={18} />
+                        <X size={14} /> Cancel
                       </button>
                     </div>
                   </header>
@@ -80528,7 +80529,19 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
 
                                 {/* Action */}
                                 <td style={{ position: 'sticky', right: 0, backgroundColor: index === purchaseActiveRow ? '#eff6ff' : 'white', zIndex: 5 }}>
-                                  <button className="btn-delete" onClick={() => deletePurchaseItem(index)}>Delete</button>
+                                  <button
+                                    type="button"
+                                    className="billing-row-delete-button grid-row-delete-button"
+                                    aria-label={`Remove purchase product row ${index + 1}`}
+                                    title="Remove Product"
+                                    onClick={(event) => {
+                                      event.preventDefault();
+                                      event.stopPropagation();
+                                      deletePurchaseItem(index);
+                                    }}
+                                  >
+                                    <Trash2 size={14} />
+                                  </button>
                                 </td>
                               </tr>
                             ))}
@@ -80608,29 +80621,23 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                         <button
                           type="button"
                           className="purchase-header-btn purchase-header-save-invoice"
-                          onClick={saveCreditNote}
+                          onClick={() => runDashboardSave(saveCreditNote)}
+                          disabled={dashboardSaveBusy || creditNoteSaveInFlight.current}
                         >
                           <Save size={14} />
-                          {editingCreditNoteId
-                            ? "Update Credit Note"
-                            : "Save Credit Note"}
+                          {dashboardSaveBusy ? "Saving..." : editingCreditNoteId ? "Update" : "Save"}
                         </button>
 
                         <button
                           type="button"
-                          className="purchase-header-icon-btn"
-                          title="More options"
+                          className="erp-form-cancel-button"
+                          disabled={dashboardSaveBusy || creditNoteSaveInFlight.current}
+                          onClick={() => requestDashboardFormExit(
+                            closeForm,
+                            creditNoteSaveInFlight.current
+                          )}
                         >
-                          <MoreVertical size={18} />
-                        </button>
-
-                        <button
-                          type="button"
-                          className="purchase-header-icon-btn purchase-header-close"
-                          onClick={closeForm}
-                          title="Close"
-                        >
-                          <X size={18} />
+                          <X size={14} /> Cancel
                         </button>
                       </div>
                     </header>
@@ -80688,12 +80695,13 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                             name="godown"
                             className="billing-control"
                             value={
-                              invoiceFormData.godown ||
+                              creditNoteFormData?.godownCode ||
+                              creditNoteFormData?.gdCode ||
+                              creditNoteFormData?.godown ||
                               ""
                             }
-                            onChange={
-                              handleInvoiceInputChange
-                            }
+                            onChange={handleCreditNoteInputChange}
+                            required
                           >
                             <option value="">
                               Select Godown
@@ -80735,7 +80743,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
 
                         {/* 3. Credit Note Series */}
                         <div className="labeled-input">
-                          <label>Vou Ser</label>
+                          <label>Vou Ser <span>*</span></label>
 
                           <input
                             type="text"
@@ -80746,12 +80754,13 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                               creditNoteFormData?.creditNoteSeries || ""
                             }
                             onChange={handleCreditNoteInputChange}
+                            required
                           />
                         </div>
 
                         {/* 4. Credit Note Number */}
                         <div className="labeled-input">
-                          <label>Vou No</label>
+                          <label>Vou No <span>*</span></label>
 
                           <input
                             type="text"
@@ -80760,6 +80769,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                             placeholder="Vou No"
                             value={creditNoteFormData?.creditNoteNo || ""}
                             onChange={handleCreditNoteInputChange}
+                            required
                           />
                         </div>
 
@@ -80864,13 +80874,14 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
 
                         {/* 9. Salesman */}
                         <div className="labeled-input">
-                          <label>Salesman</label>
+                          <label>Salesman <span>*</span></label>
 
                           <select
                             name="salesman"
                             className="erp-select"
                             value={creditNoteFormData?.salesman || ""}
                             onChange={handleCreditNoteInputChange}
+                            required
                           >
                             <option value="">Select Salesman</option>
 
@@ -80896,7 +80907,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
 
                         {/* 10. Return Type */}
                         <div className="labeled-input">
-                          <label>Return Type</label>
+                          <label>Return Type <span>*</span></label>
 
                           <select
                             name="returnType"
@@ -80907,6 +80918,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                               ""
                             }
                             onChange={handleCreditNoteInputChange}
+                            required
                           >
                             <option value="">Select Return Type</option>
                             <option value="SALES RETURN">
@@ -81118,7 +81130,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                       {index + 1}
                                     </td>
 
-                                    <td>
+                                    <td className="billing-trn-column">
                                       <select
                                         className="billing-grid-select"
                                         data-credit-field="trn"
@@ -81145,7 +81157,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                     </td>
 
                                     {/* PRODUCT SEARCH */}
-                                    <td>
+                                    <td className="billing-product-code-column">
                                       <input
                                         type="text"
                                         className="billing-grid-input billing-product-search-input"
@@ -81339,7 +81351,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                       />
                                     </td>
 
-                                    <td>
+                                    <td className="billing-product-name-column">
                                       <input
                                         type="text"
                                         className="billing-grid-input"
@@ -82584,27 +82596,23 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       <button
                         type="button"
                         className="debit-credit-save-note-btn"
-                        onClick={saveDebitNote}
+                        onClick={() => runDashboardSave(saveDebitNote)}
+                        disabled={dashboardSaveBusy || debitNoteSaveInFlight.current}
                       >
                         <Save size={14} />
-                        Save Debit Note
+                        {dashboardSaveBusy ? "Saving..." : editingDebitNoteId ? "Update" : "Save"}
                       </button>
 
                       <button
                         type="button"
-                        className="debit-credit-more-btn"
-                        title="More options"
+                        className="erp-form-cancel-button"
+                        disabled={dashboardSaveBusy || debitNoteSaveInFlight.current}
+                        onClick={() => requestDashboardFormExit(
+                          closeForm,
+                          debitNoteSaveInFlight.current
+                        )}
                       >
-                        <MoreVertical size={18} />
-                      </button>
-
-                      <button
-                        type="button"
-                        className="debit-credit-close-btn"
-                        onClick={closeForm}
-                        title="Close"
-                      >
-                        <X size={18} />
+                        <X size={14} /> Cancel
                       </button>
                     </div>
                   </div>
@@ -83786,8 +83794,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
 
                     <button
                       type="button"
-                      className="debit-credit-cancel-btn"
-                      onClick={closeForm}
+                      className="debit-credit-cancel-btn erp-form-cancel-button"
+                      onClick={() => requestDashboardFormExit(closeForm)}
                     >
                       Cancel
                     </button>
@@ -83896,6 +83904,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
 
                     <div className="mapping-header-actions">
                       <button type="button" className="mapping-button mapping-button-primary" onClick={saveAreaToPartyMapping} disabled={areaToPartySaving || areaToPartyLoading}><Save size={14} />{areaToPartySaving ? "Saving..." : "Save Mapping"}</button>
+                      <button type="button" className="mapping-button erp-form-cancel-button" onClick={() => requestDashboardFormExit(closeForm)} disabled={areaToPartySaving || areaToPartyLoading}><X size={14} />Cancel</button>
                       <button type="button" className="mapping-button mapping-export-button"><FileSpreadsheet size={14} />Export Excel</button>
                       <button type="button" className="mapping-button mapping-export-button"><FileText size={14} />Export PDF</button>
                       <button type="button" className="mapping-button mapping-export-button"><Printer size={14} />Print List</button>
@@ -83925,7 +83934,6 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   <div className="mapping-table-card">
                     <div className="grid-header">
                       <h3>Mapping for {areaToPartyCompany.code} - {areaToPartyCompany.name} ({areaToPartyData.length} accounts)</h3>
-                      <div className="form-actions"><button className="btn-save" onClick={saveAreaToPartyMapping} disabled={areaToPartySaving}>💾 {areaToPartySaving ? "Saving..." : "Save Mapping"}</button><button className="btn-cancel" onClick={resetAreaToPartyMapping} disabled={areaToPartySaving}>🔄 Reset</button></div>
                     </div>
                     <div className="mapping-table-wrap">
                       <table className="mapping-list-table">
@@ -85567,6 +85575,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
           )}
 
       </div>
+      {dashboardFormExitDialog}
     </>
   );
 };

@@ -218,7 +218,7 @@ try {
     method: "PUT",
     body: salePayload(45),
   });
-  assert.equal(saleEdit.success, true);
+  assert.equal(saleEdit.success, true, JSON.stringify(saleEdit));
   assert.equal(await stockQty(), 55);
   assert.equal((await movementCollection.findOne({ ...scope, sourceId: saleId, sourceType: "SALES" }))?.quantityOut, 45);
   const editedSale = await mongoose.connection.db.collection("T_Sal_Header").findOne({ _id: new mongoose.Types.ObjectId(saleId) });

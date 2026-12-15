@@ -2720,9 +2720,14 @@ const Report = ({
         query.set("companyCode", companyCode);
       }
 
-      const response = await secureFetch(
-        `${API_BASE_URL}/api/reports/product-sales/criteria?${query.toString()}`
-      );
+      const [response, areaResponse] = await Promise.all([
+        secureFetch(
+          `${API_BASE_URL}/api/reports/product-sales/criteria?${query.toString()}`
+        ),
+        secureFetch(
+          `${API_BASE_URL}/api/reports/party-sales/criteria?${query.toString()}`
+        ),
+      ]);
 
       const contentType = response.headers.get("content-type") || "";
       const result = contentType.includes("application/json")
@@ -2738,10 +2743,6 @@ const Report = ({
 
       setReportCompanies(Array.isArray(result.companies) ? result.companies : []);
       setReportProductList(Array.isArray(result.products) ? result.products : []);
-
-      const areaResponse = await secureFetch(
-        `${API_BASE_URL}/api/reports/party-sales/criteria?${query.toString()}`
-      );
 
       const areaContentType = areaResponse.headers.get("content-type") || "";
       const areaResult = areaContentType.includes("application/json")

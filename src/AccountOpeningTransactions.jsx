@@ -6,8 +6,10 @@ import { OPENING_TRANSACTION_TYPES, openingTransactionTotals, validateOpeningTra
 import './AccountOpeningTransactions.css';
 import { secureFetch } from './SecuritySetup';
 import { API_URL } from './api/config';
+import { useFormExitGuard } from './components/UnsavedChangesDialog';
 
 export default function AccountOpeningTransactions({ account, accountId, onApply }) {
+  const { markDirty, resetDirty, requestCancel, dialog: exitDialog } = useFormExitGuard();
   const dialog = useRef(null);
   const [rows, setRows] = useState([]);
   const [error, setError] = useState('');
@@ -19,14 +21,15 @@ export default function AccountOpeningTransactions({ account, accountId, onApply
   const decorate = row => ({ ...row, clientKey: globalThis.crypto.randomUUID() });
   const totals = openingTransactionTotals(rows);
   const openingTotals = openingTransactionTotals(rows.filter(row => row.mode !== 'EXISTING'));
-  const addRow = () => setRows(previous => [...previous, decorate({
+  const addRow = () => { markDirty(); setRows(previous => [...previous, decorate({
     transactionType: 'SAL', transactionSeries: '', transactionNo: '',
     date: account.openingDate || businessDateIST(), originalAmount: '', balanceAmount: '',
     balanceType: 'Dr', company: '', salesman: '', areaName: account.town || '',
     adjusted: 'N', appeared: 'M',
     mode: 'OPENING',
-  })]);
+  })]); };
   const updateRow = (index, field, value) => {
+    if (rows[index]?.[field] !== value) markDirty();
     setRows(previous => previous.map((row, position) => position === index ? {
       ...row, [field]: value,
       ...(['transactionType', 'transactionSeries', 'transactionNo'].includes(field) ? { mode: 'OPENING', sourceId: '', lookupMessage: '' } : {}),
@@ -34,6 +37,7 @@ export default function AccountOpeningTransactions({ account, accountId, onApply
     setError('');
   };
   const open = async () => {
+    resetDirty();
     const currentGeneration = ++generation.current;
     requests.current.clear();
     setRows((account.openingTransactions || []).map(decorate));
@@ -79,8 +83,14 @@ export default function AccountOpeningTransactions({ account, accountId, onApply
     applied.current = true;
     const updateBalance = rows.some(row => row.mode !== 'EXISTING') || (account.openingTransactions || []).some(row => row.mode === 'OPENING');
     onApply(rows.map(({ clientKey, lookupMessage, ...row }) => ({ ...row, originalAmount: Number(row.originalAmount), balanceAmount: Number(row.balanceAmount) })), updateBalance ? openingTotals : null);
+    resetDirty();
     dialog.current.close();
   };
+  const closeWithGuard = () => requestCancel(() => {
+    generation.current += 1;
+    requests.current.clear();
+    dialog.current?.close();
+  }, { saving: loading || requests.current.size > 0 });
   const fields = [
     ['transactionType', 'Trn', OPENING_TRANSACTION_TYPES], ['transactionSeries', 'Trn Series'],
     ['transactionNo', 'Trn No'], ['date', 'Date'], ['originalAmount', 'Original Amt'],
@@ -93,12 +103,13 @@ export default function AccountOpeningTransactions({ account, accountId, onApply
       <ReceiptText size={15} /> Set Opening Balance Transaction Wise
     </button>
     {createPortal(<dialog ref={dialog} className="account-opening-dialog" aria-labelledby="account-opening-title"
+      onCancel={event => { event.preventDefault(); closeWithGuard(); }}
       onKeyDown={event => event.stopPropagation()}>
       <form onSubmit={apply}>
         <header>
           <div><h2 id="account-opening-title">Opening Transactions</h2>
             <p>Party: {account.accountCode || 'New account'} — {account.accountName || 'Enter account name'}</p></div>
-          <button type="button" className="account-opening-icon" aria-label="Close opening transactions" onClick={() => dialog.current.close()}><X size={18} /></button>
+          <button type="button" className="account-opening-icon" aria-label="Close opening transactions" onClick={closeWithGuard} disabled={loading || requests.current.size > 0}><X size={18} /></button>
         </header>
         <div className="account-opening-content">
           <p className="account-opening-hint">Enter Trn, Series and No, then press Tab or Load to fetch an existing document for this account. Existing bills are saved as opening references without posting twice. Bills before the ledger From Date contribute to its opening balance. Unmatched references are brought-forward balances posted on the account Opening Date: <strong>{account.openingDate || 'not set'}</strong>.</p>
@@ -121,7 +132,7 @@ export default function AccountOpeningTransactions({ account, accountId, onApply
                     onChange={event => updateRow(index, field, event.target.value)} />}
                 </td>)}
                 <td className="account-opening-lookup"><button type="button" className="compact-btn account-opening-trigger" onClick={() => lookup(row)} disabled={row.transactionType === 'OPB'}>Load</button><small>{row.mode === 'EXISTING' ? 'Existing document — no new posting' : 'Brought forward'}{Number(row.allocatedAmount) > 0 ? ` · Allocated: ${Number(row.allocatedAmount).toFixed(2)}` : ''}</small><small role="status">{row.lookupMessage}</small></td>
-                <td><button type="button" className="account-opening-icon" aria-label={`Remove transaction ${index + 1}`} onClick={() => setRows(previous => previous.filter((_, position) => position !== index))}><Trash2 size={15} /></button></td>
+                <td><button type="button" className="account-opening-icon grid-row-delete-button" aria-label={`Remove transaction ${index + 1}`} onClick={() => { markDirty(); setRows(previous => previous.filter((_, position) => position !== index)); }}><Trash2 size={14} /></button></td>
               </tr>)}</tbody></table>
           </div>
           <button type="button" className="compact-btn account-opening-trigger" onClick={addRow}><Plus size={15} /> Add Transaction</button>
@@ -136,9 +147,10 @@ export default function AccountOpeningTransactions({ account, accountId, onApply
           <p><strong>New brought-forward balance to post: {Math.abs(openingTotals.net).toFixed(2)} {openingTotals.net < 0 ? 'Cr' : 'Dr'}</strong> (excludes linked documents)</p>
           {error && <p role="alert" className="account-opening-error">{error}</p>}
         </div>
-        <footer><button type="button" className="compact-btn compact-btn-cancel" onClick={() => dialog.current.close()}>Cancel</button>
-          <button type="submit" className="compact-btn compact-btn-primary">Apply Transactions</button></footer>
+        <footer><button type="button" className="compact-btn compact-btn-cancel" onClick={closeWithGuard} disabled={loading || requests.current.size > 0}>Cancel</button>
+          <button type="submit" className="compact-btn compact-btn-primary" disabled={loading || requests.current.size > 0}>Apply Transactions</button></footer>
       </form>
     </dialog>, document.body)}
+    {exitDialog}
   </>;
 }

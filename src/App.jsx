@@ -6,6 +6,8 @@ import "./components/LogoutDialog.css";
 import ScreenLoading from "./components/ScreenLoading";
 import GlobalLoading from "./components/GlobalLoading";
 import SuccessNotice from "./components/SuccessNotice";
+import AppDialog from "./components/AppDialog";
+import { appAlert } from "./components/dialogService";
 import { useSortableListTables } from "./hooks/useSortableListTables";
 import { API_URL } from "./api/config";
 import { setCsrfToken } from "./api/client";
@@ -48,7 +50,12 @@ function App() {
         const response = await fetch(`${API_URL}/logout`, { method: "POST" });
         if (!response.ok) throw new Error("Logout failed");
       } catch {
-        alert("Server logout could not be confirmed. Reconnect and log out again to revoke the session.");
+        await appAlert({
+          type: "error",
+          title: "Unable to complete logout",
+          message: "Server logout could not be confirmed. Reconnect and log out again to revoke the session.",
+          confirmText: "OK",
+        });
         return;
       } finally {
         setSigningOut(false);
@@ -70,6 +77,7 @@ function App() {
     <>
       <GlobalLoading />
       <SuccessNotice />
+      <AppDialog />
       {showLogoutDialog && <div className="logout-dialog-backdrop" onClick={() => { if (!signingOut) setShowLogoutDialog(false); }}>
         <div className="logout-dialog" role="dialog" aria-modal="true" aria-labelledby="logout-dialog-title" aria-describedby="logout-dialog-description" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => { if (event.key === "Escape" && !signingOut) setShowLogoutDialog(false); }}>
           <div className="logout-dialog-icon" aria-hidden="true"><LogOut size={40} strokeWidth={1.8} /></div>

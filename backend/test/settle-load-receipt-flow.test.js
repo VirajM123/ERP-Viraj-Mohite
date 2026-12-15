@@ -25,6 +25,16 @@ test("settle-load receipts allow payment corrections and synchronize the settlem
   assert.match(transactionSource, /collection\("T_SettleLoad"\)/);
 });
 
+test("settle-load receipt reversal reopens only the linked settlement bill atomically", () => {
+  assert.doesNotMatch(
+    transactionSource,
+    /receipt\.receiptSource === "SETTLE_LOAD"\) throw Object\.assign/
+  );
+  assert.match(transactionSource, /"bills\.\$\.receiptAmount": 0/);
+  assert.match(transactionSource, /"bills\.\$\.status": "Pending"/);
+  assert.match(transactionSource, /totalReceiptAmount: -Number\(receipt\.receiptAmount/);
+});
+
 test("taking a settlement receipt does not show the temporary-receipt alert", () => {
   assert.doesNotMatch(
     dashboardSource,

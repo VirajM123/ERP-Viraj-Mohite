@@ -4222,7 +4222,7 @@ textarea[name="narration"] {
 }
 
 .ts-pm-save {
-  background: #16a34a;
+  background: #24549a;
   color: #fff;
 }
 
@@ -12761,25 +12761,25 @@ input[type="radio"]:focus {
 }
 
 .billing-save-button {
-  border: 1px solid #2563eb;
-  background: linear-gradient(135deg, #3b82f6, #2563eb);
+  border: 1px solid #24549a;
+  background: #24549a;
   color: #ffffff;
-  box-shadow: 0 4px 10px rgba(37, 99, 235, 0.17);
+  box-shadow: none;
 }
 
 .billing-save-button:hover {
-  background: linear-gradient(135deg, #2563eb, #1d4ed8);
+  background: #1d4785;
 }
 
 .billing-save-print-button {
-  border: 1px solid #159447;
-  background: linear-gradient(135deg, #16a34a, #07843a);
+  border: 1px solid #24549a;
+  background: #24549a;
   color: #ffffff;
-  box-shadow: 0 4px 10px rgba(22, 163, 74, 0.17);
+  box-shadow: none;
 }
 
 .billing-save-print-button:hover {
-  background: linear-gradient(135deg, #15803d, #05712f);
+  background: #1d4785;
 }
 
 .billing-more-button,
@@ -14577,11 +14577,14 @@ select.billing-table-control {
 }
 
 .billing-grid-small-button {
-  min-height: 24px !important;
-  height: 24px !important;
-  padding: 0 8px !important;
-  border-radius: 4px !important;
-  font-size: 8.5px !important;
+  min-height: 32px !important;
+  height: 32px !important;
+  padding: 0 12px !important;
+  border: 1px solid #a8bee3 !important;
+  border-radius: 6px !important;
+  background: #ffffff !important;
+  color: #24549a !important;
+  font-size: 12px !important;
 }
 
 .billing-clear-all-button {
@@ -31482,6 +31485,24 @@ button.premium-sales-apply-button {
   background: #f2edff;
 }
 
+.ts-load-action-buttons .settle:disabled,
+.ts-load-action-buttons .settle[aria-disabled="true"] {
+  border-color: #d8dee8;
+  background: #f1f5f9;
+  color: #94a3b8;
+  cursor: not-allowed;
+  opacity: 0.72;
+  box-shadow: none;
+  transform: none;
+}
+
+.ts-load-action-buttons .settle:disabled:hover,
+.ts-load-action-buttons .settle[aria-disabled="true"]:hover {
+  background: #f1f5f9;
+  box-shadow: none;
+  transform: none;
+}
+
 .ts-load-action-buttons .print {
   border: 1px solid #ccd4e2;
   color: #66738b;
@@ -31733,6 +31754,44 @@ button.premium-sales-apply-button {
   flex-shrink: 0;
 }
 
+.purchase-billing-page .purchase-billing-title-wrap h2 {
+  font-size: 17px !important;
+  font-weight: 700 !important;
+  line-height: 1.25 !important;
+}
+
+.purchase-billing-page h2 {
+  font-size: 15px !important;
+  font-weight: 700 !important;
+  line-height: 1.25 !important;
+}
+
+.purchase-billing-page .billing-toolbar-button {
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 12px !important;
+  border: 1px solid #a8bee3 !important;
+  border-radius: 6px !important;
+  background: #ffffff !important;
+  color: #24549a !important;
+  font-size: 12px !important;
+  font-weight: 700 !important;
+  font-size: 12px !important;
+  font-weight: 700 !important;
+}
+
+.purchase-billing-page :is(.billing-grid-small-button, .purchase-toolbar-btn) {
+  height: 32px !important;
+  min-height: 32px !important;
+  padding: 0 12px !important;
+  border: 1px solid #a8bee3 !important;
+  border-radius: 6px !important;
+  background: #ffffff !important;
+  color: #24549a !important;
+  font-size: 12px !important;
+  font-weight: 700 !important;
+}
+
 .purchase-header-btn,
 .purchase-header-icon-btn,
 .purchase-toolbar-btn,
@@ -31745,8 +31804,8 @@ button.premium-sales-apply-button {
 }
 
 .purchase-header-btn {
-  height: 30px;
-  padding: 0 11px;
+  height: 36px;
+  padding: 0 12px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -31754,27 +31813,27 @@ button.premium-sales-apply-button {
   border: 1px solid transparent;
   border-radius: 6px;
   color: #ffffff;
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 800;
   white-space: nowrap;
 }
 
 .purchase-header-save {
-  background: #3861eb;
-  border-color: #3861eb;
+  background: #24549a;
+  border-color: #24549a;
 }
 
 .purchase-header-save:hover {
-  background: #2f55d4;
+  background: #1d4785;
 }
 
 .purchase-header-save-invoice {
-  background: #159447;
-  border-color: #159447;
+  background: #24549a;
+  border-color: #24549a;
 }
 
 .purchase-header-save-invoice:hover {
-  background: #117a3a;
+  background: #1d4785;
 }
 
 .purchase-header-icon-btn {
@@ -31944,8 +32003,8 @@ button.premium-sales-apply-button {
 }
 
 .purchase-toolbar-btn {
-  height: 30px;
-  padding: 0 11px;
+  height: 32px;
+  padding: 0 12px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -31954,7 +32013,7 @@ button.premium-sales-apply-button {
   border-radius: 6px;
   background: #ffffff;
   color: #2563eb;
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 800;
 }
 
@@ -32448,7 +32507,7 @@ body > .billing-product-dropdown {
   display: block !important;
   margin: 0 !important;
   color: #25324a !important;
-  font-size: 11px !important;
+  font-size: 12px !important;
   font-weight: 650 !important;
   line-height: 1.2 !important;
   letter-spacing: 0 !important;
@@ -32470,9 +32529,9 @@ body > .billing-product-dropdown {
 .purchase-billing-page .labeled-input textarea {
   width: 100% !important;
   min-width: 0 !important;
-  height: 34px !important;
-  min-height: 34px !important;
-  max-height: 34px !important;
+  height: 36px !important;
+  min-height: 36px !important;
+  max-height: 36px !important;
 
   margin: 0 !important;
   padding: 0 10px !important;
@@ -32484,7 +32543,7 @@ body > .billing-product-dropdown {
   background: #ffffff !important;
   color: #26334d !important;
 
-  font-size: 11px !important;
+  font-size: 12px !important;
   font-weight: 500 !important;
   line-height: 32px !important;
 
@@ -33583,20 +33642,27 @@ body > .billing-product-dropdown {
   text-align: center;
 }
 
-.credit-billing-page .billing-trn-column,
-.credit-billing-page .billing-unit-column {
+.purchase-billing-page.credit-note-purchase-layout .credit-product-table .billing-trn-column {
+  width: 80px !important;
+  min-width: 80px !important;
+  max-width: 80px !important;
+}
+
+.credit-billing-page .credit-product-table .billing-unit-column {
   width: 70px;
   min-width: 70px;
 }
 
-.credit-billing-page .billing-product-code-column {
-  width: 145px;
-  min-width: 145px;
+.purchase-billing-page.credit-note-purchase-layout .credit-product-table .billing-product-code-column {
+  width: 160px !important;
+  min-width: 160px !important;
+  max-width: 160px !important;
 }
 
-.credit-billing-page .billing-product-name-column {
-  width: 220px;
-  min-width: 220px;
+.purchase-billing-page.credit-note-purchase-layout .credit-product-table .billing-product-name-column {
+  width: 260px !important;
+  min-width: 260px !important;
+  max-width: 260px !important;
 }
 
 .credit-billing-page .billing-batch-column {
@@ -34698,8 +34764,8 @@ body > .credit-product-dropdown {
 }
 
 .debit-note-credit-style .debit-credit-save-note-btn {
-  border: 1px solid #15803d;
-  background: #15803d;
+  border: 1px solid #24549a;
+  background: #24549a;
 }
 
 .debit-note-credit-style .debit-credit-save-btn:hover,
@@ -50165,8 +50231,8 @@ td {
 }
 .purchase-billing-page .purchase-billing-title-wrap h2,
 .debit-note-credit-style .debit-credit-title-wrap h2 {
-  font-size: 16px !important;
-  font-weight: 750 !important;
+  font-size: 15px !important;
+  font-weight: 700 !important;
   letter-spacing: -0.02em;
 }
 .purchase-billing-page .purchase-billing-badge,
@@ -50190,8 +50256,8 @@ td {
 .debit-note-credit-style .invoice-header-grid .labeled-input label {
   margin: 0 !important;
   color: #263655 !important;
-  font-size: 10px !important;
-  font-weight: 700 !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
   letter-spacing: 0 !important;
   text-transform: none !important;
 }
@@ -50227,14 +50293,14 @@ td {
 .purchase-billing-page .billing-toolbar-button,
 .credit-note-purchase-layout .billing-toolbar-button,
 .debit-note-credit-style .debit-credit-add-product-btn {
-  height: 26px !important;
-  min-height: 26px !important;
-  padding: 0 9px !important;
-  border: 1px solid #cbd9ee !important;
-  border-radius: 5px !important;
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 12px !important;
+  border: 1px solid #a8bee3 !important;
+  border-radius: 6px !important;
   background: #fff !important;
-  color: #2563eb !important;
-  font-size: 10px !important;
+  color: #24549a !important;
+  font-size: 12px !important;
 }
 .purchase-billing-page .purchase-product-scroll,
 .credit-note-purchase-layout .billing-product-table-shell,
@@ -50345,14 +50411,6 @@ td {
   .debit-note-credit-style .invoice-header-grid > .narration-field {
     grid-column: span 2 !important;
   }
-}
-
-/* Keep the named save action when two buttons invoke the same save handler. */
-.sales-billing-header-actions > .billing-save-button,
-.purchase-billing-header-actions > .purchase-header-save,
-.debit-credit-header-actions > .debit-credit-save-btn,
-.receipt-billing-header-actions > .receipt-save-draft-btn {
-  display: none !important;
 }
 
 /* Purchase invoice only: compact layout matching the sales entry workspace. */
@@ -51092,6 +51150,24 @@ td {
   }
   .compact-account-page .account-form-section { min-height: 22px; margin-top: 2px; }
   .compact-account-page .compact-master-form { padding-top: 8px; padding-bottom: 8px; }
+}
+.compact-account-page .compact-master-form .compact-field:has(> [name="accountName"]),
+.compact-account-page .compact-master-form .compact-field:has(> [name="billToAdd1"]),
+.compact-account-page .compact-master-form .compact-field:has(> [name="add2"]),
+.compact-account-page .compact-master-form .compact-field:has(> [name="contactPerson"]),
+.compact-account-page .compact-master-form .compact-field:has(> [name="emailId"]),
+.compact-account-page .compact-master-form .compact-field:has(> [name="address"]) {
+  grid-column: span 2;
+}
+@media (max-width: 600px) {
+  .compact-account-page .compact-master-form .compact-field:has(> [name="accountName"]),
+  .compact-account-page .compact-master-form .compact-field:has(> [name="billToAdd1"]),
+  .compact-account-page .compact-master-form .compact-field:has(> [name="add2"]),
+  .compact-account-page .compact-master-form .compact-field:has(> [name="contactPerson"]),
+  .compact-account-page .compact-master-form .compact-field:has(> [name="emailId"]),
+  .compact-account-page .compact-master-form .compact-field:has(> [name="address"]) {
+    grid-column: span 1;
+  }
 }
 .compact-account-page .account-master-actions { flex-wrap: wrap; gap: 8px; }
 .compact-account-page .account-master-actions > .compact-btn {
@@ -52175,6 +52251,111 @@ td {
 .report-catalog-detail :is(.party-report-table, .common-report-grid-table) thead th { background: #0b4cde !important; color: #fff !important; font-weight: 600 !important; }
 .report-catalog-detail :is(.party-report-table, .common-report-grid-table) tfoot td { background: #dce9fc !important; color: #102d58 !important; border-top: 2px solid #7aa5e8 !important; font-weight: 700 !important; }
 .report-catalog-detail .party-report-statusbar { min-height: 32px !important; padding: 4px 10px !important; border: 1px solid #dbe5f3 !important; border-radius: 5px !important; background: #edf2f9 !important; color: #102b59 !important; font-size: 11px !important; }
+.report-catalog-detail .party-wise-sales-report-page
+  .party-report-filter-panel.party-criteria-collapsed {
+  min-height: 32px !important;
+  height: 32px !important;
+  padding: 0 8px !important;
+  border-bottom: 0 !important;
+}
+.report-catalog-detail .party-wise-sales-report-page
+  .party-criteria-collapsed .party-filter-group,
+.report-catalog-detail .party-wise-sales-report-page
+  .party-criteria-collapsed .party-report-filter-heading {
+  min-height: 32px !important;
+  height: 32px !important;
+  margin: 0 !important;
+  padding: 0 6px !important;
+  border: 0 !important;
+}
+.report-catalog-detail .party-wise-sales-report-page
+  .party-criteria-collapsed + .party-report-results
+  .party-report-grid-container {
+  height: clamp(320px, calc(100dvh - 330px), 900px) !important;
+  min-height: 320px !important;
+  max-height: none !important;
+}
+
+/* Viewport utilization: let the Party Wise report workspace fill the content
+   body, then split the remaining height between criteria/results naturally. */
+@media screen and (min-width: 801px) {
+  .dashboard-container .content-body:has(.report-catalog-detail) {
+    min-height: 0 !important;
+  }
+  .report-catalog-detail:has(.party-wise-sales-report-page) {
+    height: calc(100dvh - 88px) !important;
+    min-height: 0 !important;
+  }
+  .report-catalog-detail
+    .party-wise-sales-report-page,
+  .report-catalog-detail
+    .party-wise-sales-report-page
+    .party-classic-report-window {
+    height: 100% !important;
+    min-height: 0 !important;
+  }
+  .report-catalog-detail
+    .party-wise-sales-report-page
+    .party-report-content-layout {
+    min-height: 0 !important;
+    flex: 1 1 auto !important;
+    overflow: hidden !important;
+  }
+  .report-catalog-detail
+    .party-wise-sales-report-page
+    .party-report-main-column {
+    height: 100% !important;
+    min-height: 0 !important;
+  }
+  .report-catalog-detail
+    .party-wise-sales-report-page
+    .party-report-filter-panel {
+    flex: 0 0 auto !important;
+  }
+  .report-catalog-detail
+    .party-wise-sales-report-page
+    .party-report-filter-panel.party-criteria-collapsed {
+    height: 32px !important;
+    min-height: 32px !important;
+    padding: 0 8px !important;
+  }
+  .report-catalog-detail
+    .party-wise-sales-report-page
+    .party-criteria-collapsed
+    .party-filter-group,
+  .report-catalog-detail
+    .party-wise-sales-report-page
+    .party-criteria-collapsed
+    .party-report-filter-heading {
+    height: 32px !important;
+    min-height: 32px !important;
+    margin: 0 !important;
+    padding: 0 6px !important;
+  }
+  .report-catalog-detail
+    .party-wise-sales-report-page
+    .party-report-results {
+    height: auto !important;
+    min-height: 0 !important;
+    flex: 1 1 auto !important;
+  }
+  .report-catalog-detail
+    .party-wise-sales-report-page
+    .party-report-toolbar,
+  .report-catalog-detail
+    .party-wise-sales-report-page
+    .party-report-statusbar {
+    flex: 0 0 auto !important;
+  }
+  .report-catalog-detail
+    .party-wise-sales-report-page
+    .party-report-grid-container {
+    height: auto !important;
+    min-height: 180px !important;
+    max-height: none !important;
+    flex: 1 1 auto !important;
+  }
+}
 .report-catalog-detail :is(.party-report-grid-container, .common-report-grid-column-menu) { scrollbar-width: thin; scrollbar-color: #aabbd0 #edf3fa; }
 .report-catalog-detail :is(.party-report-grid-container, .common-report-grid-column-menu)::-webkit-scrollbar { width: 6px; height: 6px; }
 .report-catalog-detail :is(.party-report-grid-container, .common-report-grid-column-menu)::-webkit-scrollbar-thumb { background: #aabbd0; border-radius: 6px; }

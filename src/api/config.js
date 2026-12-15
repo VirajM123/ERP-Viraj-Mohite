@@ -2,8 +2,8 @@ const configuredRoot = String(import.meta.env.VITE_API_ROOT || "").trim();
 if (import.meta.env.PROD && !configuredRoot) {
   throw new Error("Production requires VITE_API_ROOT to identify the HTTPS backend origin.");
 }
-//const defaultRoot = "http://localhost:5000";
-const defaultRoot = "https://total-solution-backend.onrender.com";
+const defaultRoot = "http://localhost:5000";
+//const defaultRoot = "https://total-solution-backend.onrender.com";
 
 let parsedRoot;
 try {

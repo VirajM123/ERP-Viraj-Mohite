@@ -577,8 +577,8 @@
   border-right: 0;
 }
 .sales-billing-page.stock-in-entry-page .billing-save-button {
-  background: #159447 !important;
-  border-color: #159447 !important;
+  background: #24549a !important;
+  border-color: #24549a !important;
   color: #fff !important;
 }
 @media (max-width: 900px) {
@@ -671,9 +671,9 @@
   width: 94px !important;
   min-width: 94px !important;
   max-width: 94px !important;
-  height: 34px !important;
-  min-height: 34px !important;
-  max-height: 34px !important;
+  height: 36px !important;
+  min-height: 36px !important;
+  max-height: 36px !important;
   padding: 0 9px !important;
   gap: 5px !important;
   font-size: 12px !important;
@@ -698,8 +698,9 @@
   align-items: center;
   justify-content: center;
   gap: 4px;
-  height: 28px;
-  padding: 0 10px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 12px;
   border: 1px solid #cbdcf5;
   border-radius: 5px;
   background: #fff;
@@ -718,7 +719,7 @@
   cursor: default;
 }
 .sales-billing-page.stock-in-entry-page .sales-billing-title {
-  font-size: 18px !important;
+  font-size: 17px !important;
 }
 .sales-billing-page.stock-in-entry-page .billing-field label,
 .sales-billing-page.stock-in-entry-page .billing-product-table th,

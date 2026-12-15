@@ -161,12 +161,37 @@ if (!MONGODB_URI) {
   process.exit(1);
 }
 
+const disposableMongoUri = String(process.env.DISPOSABLE_MONGODB_URI || "").trim();
+if (disposableMongoUri) {
+  let disposableUrl;
+  try {
+    disposableUrl = new URL(disposableMongoUri);
+  } catch {
+    console.error("❌ Disposable MongoDB URI is invalid.");
+    process.exit(1);
+  }
+  if (MONGODB_URI !== disposableMongoUri ||
+      !["127.0.0.1", "localhost", "::1"].includes(disposableUrl.hostname)) {
+    console.error("❌ Refusing to start an integration process outside the disposable MongoDB boundary.");
+    process.exit(1);
+  }
+}
+if (process.env.NODE_ENV === "test" && !/^(mongodb:\/\/)?(?:127\.0\.0\.1|localhost|\[?::1\]?)(?:[:/]|$)/i.test(MONGODB_URI)) {
+  console.error("❌ Test database configuration must use a loopback MongoDB URI.");
+  process.exit(1);
+}
+
 console.log("✅ ENV loaded");
 mongoose.set("strictQuery", false);
 
 const connectDB = async () => {
   try {
-    console.log("🔄 Connecting to MongoDB Atlas...");
+    let loopbackDatabase = false;
+    try {
+      const databaseUrl = new URL(MONGODB_URI);
+      loopbackDatabase = ["127.0.0.1", "localhost", "::1"].includes(databaseUrl.hostname);
+    } catch {}
+    console.log(loopbackDatabase ? "🔄 Connecting to disposable MongoDB..." : "🔄 Connecting to configured MongoDB...");
 
     await mongoose.connect(process.env.MONGODB_URI, {
       serverSelectionTimeoutMS: 30000,
@@ -6062,14 +6087,9 @@ app.get(
   ),
   async (req, res) => {
   try {
-    const { distributorId, firmId, companyCode = "", companyName = "" } = req.query;
-
-    if (!distributorId || !firmId) {
-      return res.status(400).json({
-        success: false,
-        message: "distributorId and firmId are required",
-      });
-    }
+    const distributorId = req.auth.distributorId;
+    const firmId = req.auth.firmId;
+    const { companyCode = "", companyName = "" } = req.query;
 
     const filter = {
       distributorId,
@@ -8752,6 +8772,11 @@ app.put(
     }).session(session);
 
     if (!oldBill) throw new Error("Original sales bill not found");
+    const generalSetup = await loadFirmGeneralSetup({
+      distributorId,
+      firmId,
+      session,
+    });
     const billingHeaderError = salesBillingHeaderError({
       areaCode: AreaCode, salesmanCode: SalesmanCode,
       entryType: SalesEntryType || oldBill.SalesEntryType,
@@ -8760,11 +8785,6 @@ app.put(
     /*
 * Read General Setup for this firm.
 */
-    const generalSetup = await loadFirmGeneralSetup({
-      distributorId,
-      firmId,
-      session,
-    });
     assertSalesDateAllowed({ setup: generalSetup, existingDate: oldBill.BillDate, documentDate: BillDate, action: "edit" });
     await checkInvoicePeriods(req, session, oldBill.BillDate, BillDate);
     await applyProductMasterTaxRates({ items, distributorId, firmId, session, captureLoadWeightBasis: true });
@@ -10888,6 +10908,10 @@ app.post(
         throw new Error("At least one product is required");
       }
       const purchaseSetup = await loadFirmGeneralSetup({ distributorId, firmId, session });
+      const lastPurchaseForCounter = await PurchaseHeader.findOne({ distributorId, firmId, vouSer: String(vouSer || "").trim() }).sort({ vouNo: -1 }).session(session).lean();
+      const purchaseSupplier = await OtherAccount.findOne(purchaseSupplierFilter(req.body)).session(session).lean();
+      const purchaseCompany = await Company.findOne({ distributorId, firmId, isActive: { $ne: false }, $or: [{ companyCode: company }, { companyName: company }] }).session(session).lean();
+      const purchaseGodown = await GodownModel.findOne({ distributorId, firmId, godownCode: gdCode, isActive: { $ne: false } }).session(session).lean();
       assertSalesDateAllowed({ setup: purchaseSetup, documentDate: invoiceDate, action: "create" });
       await checkInvoicePeriods(req, session, invoiceDate);
       if (req.body.purchaseUnitVersion !== undefined &&
@@ -10902,13 +10926,9 @@ app.post(
       const canonicalPurchase = validateFinancialEnvelope(req.body, items, { type: "purchase", purchaseUnitConversion: true });
       items.splice(0, items.length, ...canonicalPurchase.items);
       Object.assign(req.body, canonicalPurchase);
-      const lastPurchaseForCounter = await PurchaseHeader.findOne({ distributorId, firmId, vouSer: String(vouSer || "").trim() }).sort({ vouNo: -1 }).session(session).lean();
       const assignedVouNo = req.body._desktopImport === true && Number(vouNo) > 0
         ? Number(vouNo)
         : await nextDocumentNumber({ distributorId, firmId, documentType: "PURCHASE", series: String(vouSer || "").trim(), documentDate: invoiceDate, session, minimumValue: Number(lastPurchaseForCounter?.vouNo || 0) });
-      const purchaseSupplier = await OtherAccount.findOne(purchaseSupplierFilter(req.body)).session(session).lean();
-      const purchaseCompany = await Company.findOne({ distributorId, firmId, isActive: { $ne: false }, $or: [{ companyCode: company }, { companyName: company }] }).session(session).lean();
-      const purchaseGodown = await GodownModel.findOne({ distributorId, firmId, godownCode: gdCode, isActive: { $ne: false } }).session(session).lean();
       if (!purchaseSupplier) throw Object.assign(new Error("Invalid or inactive supplier account."), { statusCode: 400 });
       if (!purchaseCompany) throw Object.assign(new Error("Invalid or inactive company."), { statusCode: 400 });
       if (!purchaseGodown) throw Object.assign(new Error("Invalid or inactive godown."), { statusCode: 400 });
@@ -11603,6 +11623,10 @@ app.put(
       if (!gdCode) throw new Error("Godown code is required");
       if (!items.length) throw new Error("At least one product is required");
       const oldPurchase = await PurchaseHeader.findOne({ _id: id, distributorId, firmId, isActive: true }).session(session);
+      const purchaseSetup = await loadFirmGeneralSetup({ distributorId, firmId, session });
+      const purchaseSupplier = await OtherAccount.findOne(purchaseSupplierFilter(req.body)).session(session).lean();
+      const purchaseCompany = await Company.findOne({ distributorId, firmId, isActive: { $ne: false }, $or: [{ companyCode: company }, { companyName: company }] }).session(session).lean();
+      const purchaseGodown = await GodownModel.findOne({ distributorId, firmId, godownCode: gdCode, isActive: { $ne: false } }).session(session).lean();
       if (!oldPurchase) throw new Error("Original purchase not found");
       if (oldPurchase.items?.length && oldPurchase.items.every((item) => item.purchaseUnitBasis) &&
         (req.body._desktopImport === true || items.some((item) => !item.purchaseUnitBasis))) {
@@ -11617,9 +11641,6 @@ app.put(
       const canonicalPurchase = validateFinancialEnvelope(req.body, items, { type: "purchase", purchaseUnitConversion: true });
       items.splice(0, items.length, ...canonicalPurchase.items);
       Object.assign(req.body, canonicalPurchase);
-      const purchaseSupplier = await OtherAccount.findOne(purchaseSupplierFilter(req.body)).session(session).lean();
-      const purchaseCompany = await Company.findOne({ distributorId, firmId, isActive: { $ne: false }, $or: [{ companyCode: company }, { companyName: company }] }).session(session).lean();
-      const purchaseGodown = await GodownModel.findOne({ distributorId, firmId, godownCode: gdCode, isActive: { $ne: false } }).session(session).lean();
       if (!purchaseSupplier) throw Object.assign(new Error("Invalid or inactive supplier account."), { statusCode: 400 });
       if (!purchaseCompany) throw Object.assign(new Error("Invalid or inactive company."), { statusCode: 400 });
       if (!purchaseGodown) throw Object.assign(new Error("Invalid or inactive godown."), { statusCode: 400 });
@@ -11630,7 +11651,6 @@ app.put(
       }
       const purchaseSnapshot = { capturedAt: new Date(), supplier: { code: supplierCode || "", name: supplierName || "" }, company: { name: company || "" }, products: items.map((item) => ({ code: item.productCode || item.code || "", name: item.productName || "", hsn: item.hsn || "", gstRate: Number(item.gst || 0), mrp: Number(item.mrp || 0), rate: Number(item.purRate ?? item.purchaseRate ?? 0) })) };
 
-      const purchaseSetup = await loadFirmGeneralSetup({ distributorId, firmId, session });
       assertSalesDateAllowed({ setup: purchaseSetup, existingDate: oldPurchase.invoiceDate, documentDate: invoiceDate, action: "edit" });
       await checkInvoicePeriods(req, session, oldPurchase.invoiceDate, invoiceDate);
 
@@ -15012,20 +15032,6 @@ app.get(
             }
           );
         }
-
-        /*
-        * Also allow string LoadNo searches.
-        */
-        searchConditions.push(
-          {
-            LoadNo:
-              search,
-          },
-          {
-            loadNo:
-              search,
-          }
-        );
 
         andConditions.push({
           $or:
@@ -22121,6 +22127,21 @@ const saveLoadSettlement = (mode) => async (req, res) => {
       const newRemovals = normalizedItems.filter((item) =>
         item.cancel === "Y" && previousSnapshotByBill.get(`${item.billSeries}|${item.billNo}`)?.cancel !== "Y"
       );
+      const referencedInvoiceIds = new Set();
+      for (const item of normalizedItems) {
+        const snapshot = loadSnapshotByBill.get(`${item.billSeries}|${item.billNo}`);
+        const invoiceId = String(snapshot?.SalesBillId || snapshot?.salesBillId || "").trim();
+        if (/^[0-9a-f]{24}$/i.test(invoiceId)) referencedInvoiceIds.add(invoiceId);
+      }
+      const resolvedLoadedInvoices = referencedInvoiceIds.size
+        ? await readLoadedSalesInvoices({
+            sales: SalesHeader,
+            scope,
+            load,
+            ids: [...referencedInvoiceIds],
+            session,
+          })
+        : new Map();
       if (newRemovals.some((item) => item.invoiceAction === "CANCEL_INVOICE")) {
         const { userId, role } = req.auth;
         const canCancel = await securityRouter.authorize(distributorId, firmId, userId, role, "SALES", "SALES_BILLING", "delete");
@@ -22131,9 +22152,11 @@ const saveLoadSettlement = (mode) => async (req, res) => {
       for (const item of newRemovals) {
         const snapshot = loadSnapshotByBill.get(`${item.billSeries}|${item.billNo}`);
         if (!snapshot) throw Object.assign(new Error("The invoice is absent from the current load."), { statusCode: 409 });
-        const bill = await resolveLoadedSalesInvoice({
-          sales: SalesHeader, scope: { distributorId, firmId }, load, snapshot, session,
-        });
+        const snapshotId = String(snapshot.SalesBillId || snapshot.salesBillId || "").trim();
+        const bill = resolvedLoadedInvoices.get(snapshotId) ??
+          await resolveLoadedSalesInvoice({
+            sales: SalesHeader, scope: { distributorId, firmId }, load, snapshot, session,
+          });
         item.SalesBillId = String(bill._id);
         if (item.invoiceAction === "CANCEL_INVOICE") {
           await cancelSalesBill({
@@ -22156,7 +22179,9 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         if (item.cancel === "Y" || item.SalesBillId) continue;
         const snapshot = loadSnapshotByBill.get(`${item.billSeries}|${item.billNo}`);
         if (!snapshot) continue;
-        const invoice = await resolveLoadedSalesInvoice({ sales: SalesHeader, scope, load, snapshot, session });
+        const snapshotId = String(snapshot.SalesBillId || snapshot.salesBillId || "").trim();
+        const invoice = resolvedLoadedInvoices.get(snapshotId) ??
+          await resolveLoadedSalesInvoice({ sales: SalesHeader, scope, load, snapshot, session });
         item.SalesBillId = String(invoice._id);
       }
 
@@ -24935,13 +24960,8 @@ app.get(
   ensureConnection,
   async (req, res) => {
     try {
-      const distributorId = String(
-        req.query.distributorId || ""
-      ).trim();
-
-      const firmId = String(
-        req.query.firmId || ""
-      ).trim();
+      const distributorId = String(req.auth.distributorId || "").trim();
+      const firmId = String(req.auth.firmId || "").trim();
 
       const debitNoteSeries =
         String(
@@ -25026,13 +25046,8 @@ app.get(
     securityRouter.authorizeRequest("VOUCHERS", "DEBIT_NOTE", "view"),   
   async (req, res) => {
     try {
-      const distributorId = String(
-        req.query.distributorId || ""
-      ).trim();
-
-      const firmId = String(
-        req.query.firmId || ""
-      ).trim();
+      const distributorId = String(req.auth.distributorId || "").trim();
+      const firmId = String(req.auth.firmId || "").trim();
 
       if (
         !distributorId ||
@@ -25091,13 +25106,8 @@ app.get(
   securityRouter.authorizeRequest("VOUCHERS", "DEBIT_NOTE", "view"),   // ADD THIS
   async (req, res) => {
     try {
-      const distributorId = String(
-        req.query.distributorId || ""
-      ).trim();
-
-      const firmId = String(
-        req.query.firmId || ""
-      ).trim();
+      const distributorId = String(req.auth.distributorId || "").trim();
+      const firmId = String(req.auth.firmId || "").trim();
 
       const search = String(
         req.query.search || ""
@@ -25600,6 +25610,7 @@ app.get(
       ]);
       const totalPages = Math.max(1, Math.ceil(totalRecords / limit));
       const currentPage = Math.min(page, totalPages);
+      const skip = (currentPage - 1) * limit;
       const debitNotes =
         currentPage === page
           ? requestedDebitNotes
@@ -26380,19 +26391,8 @@ app.delete(
           req.params.id || ""
         ).trim();
 
-      const distributorId =
-        String(
-          req.body.distributorId ||
-          req.query.distributorId ||
-          ""
-        ).trim();
-
-      const firmId =
-        String(
-          req.body.firmId ||
-          req.query.firmId ||
-          ""
-        ).trim();
+      const distributorId = String(req.auth.distributorId || "").trim();
+      const firmId = String(req.auth.firmId || "").trim();
 
       const debitNote =
         await DebitNote.findOne({
@@ -26407,9 +26407,11 @@ app.delete(
         }).session(session);
 
       if (!debitNote) {
-        throw new Error(
-          "Debit Note not found."
-        );
+        await session.abortTransaction();
+        return res.status(404).json({
+          success: false,
+          message: "Debit Note not found.",
+        });
       }
 
       const items =
@@ -26959,8 +26961,8 @@ const findReferencedSalesBill =
 
 app.get("/api/credit-note/sales-bill", ensureConnection, async (req, res) => {
   try {
-    const distributorId = String(req.query.distributorId || "").trim();
-    const firmId = String(req.query.firmId || "").trim();
+    const distributorId = String(req.auth.distributorId || "").trim();
+    const firmId = String(req.auth.firmId || "").trim();
     const billSeries = String(req.query.billSeries || "").trim();
     const billNo = Number(req.query.billNo || 0);
 
@@ -27037,8 +27039,8 @@ app.get(
 // Get next credit note bill number
 app.get("/api/credit-note/next-bill-no", ensureConnection, async (req, res) => {
   try {
-    const distributorId = String(req.query.distributorId || "").trim();
-    const firmId = String(req.query.firmId || "").trim();
+    const distributorId = String(req.auth.distributorId || "").trim();
+    const firmId = String(req.auth.firmId || "").trim();
     const creditNoteSeries = String(req.query.creditNoteSeries || "CN").trim();
 
     if (!distributorId || !firmId) {
@@ -28000,11 +28002,11 @@ app.put(
       const noteCompany = companyCode
         ? await Company.findOne({ distributorId, firmId, companyCode, isActive: { $ne: false } }).session(session).lean()
         : null;
+      const noteSetup = await loadFirmGeneralSetup({ distributorId, firmId, session });
       if (!noteParty) throw Object.assign(new Error("Invalid or inactive customer account."), { statusCode: 400 });
       if (!noteGodown) throw Object.assign(new Error("Invalid or inactive godown."), { statusCode: 400 });
       if (companyCode && !noteCompany) throw Object.assign(new Error("Invalid or inactive company."), { statusCode: 400 });
       await applyProductMasterTaxRates({ items: newItems, distributorId, firmId, session });
-      const noteSetup = await loadFirmGeneralSetup({ distributorId, firmId, session });
       const calculatedCredit = validateFinancialEnvelope(req.body, newItems.map((item) => ({ ...item, rate: item.Rate })), { vatMode: noteSetup?.vatOn });
       newItems.splice(0, newItems.length, ...calculatedCredit.items.map((item) => ({
         ...item, GrossAmount: item.grossAmt, TaxableValue: item.taxable,
@@ -28300,13 +28302,8 @@ app.get(
   securityRouter.authorizeRequest("VOUCHERS", "CREDIT_NOTE", "view"),  // 2nd
   async (req, res) => {
     try {
-      const distributorId = String(
-        req.query.distributorId || ""
-      ).trim();
-
-      const firmId = String(
-        req.query.firmId || ""
-      ).trim();
+      const distributorId = String(req.auth.distributorId || "").trim();
+      const firmId = String(req.auth.firmId || "").trim();
 
       const paginated = req.query.page !== undefined || req.query.limit !== undefined;
 
@@ -30902,19 +30899,8 @@ app.delete(
         req.params.id || ""
       ).trim();
 
-      const distributorId =
-        String(
-          req.body.distributorId ||
-          req.query.distributorId ||
-          ""
-        ).trim();
-
-      const firmId =
-        String(
-          req.body.firmId ||
-          req.query.firmId ||
-          ""
-        ).trim();
+      const distributorId = String(req.auth.distributorId || "").trim();
+      const firmId = String(req.auth.firmId || "").trim();
 
       if (
         !mongoose.Types.ObjectId.isValid(
@@ -33507,9 +33493,10 @@ app.get(
             getItemValue(item, "free", "Free", "freeQty", "FreeQty")
           );
 
-          // Reports and stock ledgers use the persisted basic-unit quantity.
-          const qty = toNumber(item.salesUnitBasis?.basicQuantity, enteredQty);
-          const freeQty = toNumber(item.salesUnitBasis?.freeBasicQuantity, enteredFreeQty);
+          // Unit-valued reports preserve the quantity entered in the selected transaction unit.
+          // Stock ledgers remain responsible for the persisted basic-unit quantity.
+          const qty = enteredQty;
+          const freeQty = enteredFreeQty;
 
           const enteredRate = toNumber(
             getItemValue(item, "rate", "Rate", "salesRate", "SalesRate", "sRate", "SRate")
@@ -34106,8 +34093,8 @@ app.get(
 
           const enteredQty = toNumber(getItemValue(item, "qty", "Qty", "quantity", "Quantity"));
           const enteredFreeQty = toNumber(getItemValue(item, "free", "Free", "freeQty", "FreeQty"));
-          const qty = toNumber(item.salesUnitBasis?.basicQuantity, enteredQty);
-          const freeQty = toNumber(item.salesUnitBasis?.freeBasicQuantity, enteredFreeQty);
+          const qty = enteredQty;
+          const freeQty = enteredFreeQty;
 
           const billedQty = item.salesUnitBasis?.rateBasis === "SELECTED" ? enteredQty : qty;
           const grossAmount = toNumber(
@@ -34190,7 +34177,7 @@ app.get(
           const difference = rate - basicRate;
 
           // Skip if showing zero sales is "no" and qty is 0
-          if (showZeroSales === "no" && qty === 0 && freeQty === 0) {
+          if (showZeroSales === "no" && enteredQty === 0 && enteredFreeQty === 0) {
             continue;
           }
 
@@ -34371,8 +34358,8 @@ app.get(
               (productCandidates.length === 1 ? productCandidates[0] : {});
             const enteredQty = toNumber(getItemValue(item, "qty", "Qty", "quantity", "Quantity"));
             const enteredFreeQty = toNumber(getItemValue(item, "free", "Free", "freeQty", "FreeQty"));
-            const qty = toNumber(item.salesUnitBasis?.basicQuantity, enteredQty);
-            const freeQty = toNumber(item.salesUnitBasis?.freeBasicQuantity, enteredFreeQty);
+            const qty = enteredQty;
+            const freeQty = enteredFreeQty;
             const starAmount = toNumber(getItemValue(item, "starAmt", "StarAmt", "starAmount", "StarAmount", "StarProdLevel"));
             const discount = toNumber(getItemValue(item, "discount", "Discount", "discountAmount", "DiscountAmount", "discAmount", "DiscAmount", "discAmt", "DiscAmt"));
             resultData.push({

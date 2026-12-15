@@ -13,6 +13,10 @@ import {
   SlidersHorizontal,
   Trash2,
 } from "lucide-react";
+import { appAlert } from "./components/dialogService";
+import { isBusinessSuccessMessage } from "./components/successFeedback";
+
+const alert = (message) => appAlert({ type: isBusinessSuccessMessage(message) ? "success" : "information", title: isBusinessSuccessMessage(message) ? "Successfully completed" : "Information", message: String(message || ""), confirmText: "OK" });
 import { API_URL } from "./api/config";
 import { secureFetch } from "./SecuritySetup";
 import "./Mapping.css";
@@ -374,7 +378,7 @@ const SalesmanToAreaMapping = ({ companies = [], areas = [], salesmen = [] }) =>
                       <div className="mapping-row-actions">
                         <button type="button" aria-label={`View ${row.areaName}`}><Eye size={14} /></button>
                         <button type="button" aria-label={`Edit ${row.areaName}`} onClick={(event) => event.currentTarget.closest("tr")?.querySelector("select")?.focus()}><Pencil size={14} /></button>
-                        <button type="button" className="is-delete" disabled={saving || loading} aria-label={`Clear ${row.areaName}`} onClick={() => handleSalesmanChange(originalIndex, "")}><Trash2 size={14} /></button>
+                        <button type="button" className="is-delete grid-row-delete-button" disabled={saving || loading} aria-label={`Clear ${row.areaName}`} onClick={() => handleSalesmanChange(originalIndex, "")}><Trash2 size={14} /></button>
                       </div>
                     </td>
                   </tr>

@@ -14,6 +14,39 @@ export const validateEInvoicePayload = (payload) => {
       !Array.isArray(invoice.ItemList) || !invoice.ItemList.length)) {
     throw new Error("Select a valid E-Invoice JSON file containing at least one invoice.");
   }
+  const gstinPattern = /^\d{2}[A-Z0-9]{13}$/;
+  const datePattern = /^(0[1-9]|[12]\d|3[01])\/(0[1-9]|1[0-2])\/\d{4}$/;
+  const close = (left, right) => Math.abs(Number(left || 0) - Number(right || 0)) <= 0.01;
+  for (const invoice of payload) {
+    const documentNumber = String(invoice.DocDtls.No).trim();
+    const documentDate = String(invoice.DocDtls.Dt).trim();
+    const sellerGstin = String(invoice.SellerDtls.Gstin).trim().toUpperCase();
+    const buyerGstin = String(invoice.BuyerDtls.Gstin).trim().toUpperCase();
+    if (!documentNumber || !datePattern.test(documentDate)) {
+      throw new Error("E-Invoice JSON contains an invalid document number or date.");
+    }
+    if (!gstinPattern.test(sellerGstin) || !gstinPattern.test(buyerGstin)) {
+      throw new Error("E-Invoice JSON contains an invalid seller or buyer GSTIN.");
+    }
+    for (const [index, item] of invoice.ItemList.entries()) {
+      if (!item || typeof item !== "object") throw new Error(`E-Invoice item ${index + 1} is invalid.`);
+      const hsn = String(item.HsnCd || "").trim();
+      if (!/^\d{4,8}$/.test(hsn)) throw new Error(`E-Invoice item ${index + 1} contains an invalid HSN code.`);
+      if (!String(item.PrdDesc || "").trim()) throw new Error(`E-Invoice item ${index + 1} contains no product description.`);
+    }
+    if (invoice.ValDtls && typeof invoice.ValDtls === "object") {
+      const itemAssessed = invoice.ItemList.reduce((total, item) => total + Number(item.AssAmt || 0), 0);
+      const itemCgst = invoice.ItemList.reduce((total, item) => total + Number(item.CgstAmt || 0), 0);
+      const itemSgst = invoice.ItemList.reduce((total, item) => total + Number(item.SgstAmt || 0), 0);
+      const itemIgst = invoice.ItemList.reduce((total, item) => total + Number(item.IgstAmt || 0), 0);
+      if (!close(itemAssessed, invoice.ValDtls.AssVal) ||
+          !close(itemCgst, invoice.ValDtls.CgstVal) ||
+          !close(itemSgst, invoice.ValDtls.SgstVal) ||
+          !close(itemIgst, invoice.ValDtls.IgstVal)) {
+        throw new Error("E-Invoice item and invoice tax totals do not reconcile.");
+      }
+    }
+  }
   return payload;
 };
 

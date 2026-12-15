@@ -27,11 +27,11 @@ function navigate(openNew) {
   return state;
 }
 
-test("returning to a transaction keeps its unfinished form open", () => {
+test("text menu navigation opens the transaction list", () => {
   const state = navigate(false);
   assert.equal(state.opened, true);
-  assert.equal(state.transactionFormMode.Receipt, true);
-  assert.equal(state.showReceiptForm, true);
+  assert.equal(state.transactionFormMode.Receipt, false);
+  assert.equal(state.showReceiptForm, false);
   assert.equal(state.request, null);
 });
 

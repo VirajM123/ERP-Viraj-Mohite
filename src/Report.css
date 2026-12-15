@@ -10047,3 +10047,115 @@ input[placeholder="Search reports..."]::placeholder {
   .party-classic-report-page.party-wise-sales-report-page .party-grid-controls-target .common-report-grid-menu { position: relative; }
   .party-classic-report-page.party-wise-sales-report-page .party-grid-controls-target .common-report-grid-column-menu { z-index: 30; }
 }
+
+@media screen and (min-width: 801px) {
+  .report-catalog-detail:has(.party-wise-sales-report-page) {
+    height: calc(100dvh - 88px) !important;
+    min-height: 0 !important;
+  }
+  .party-classic-report-page.party-wise-sales-report-page,
+  .party-classic-report-page.party-wise-sales-report-page .party-classic-report-window {
+    height: 100% !important;
+    min-height: 0 !important;
+  }
+  .party-classic-report-page.party-wise-sales-report-page .party-report-content-layout {
+    min-height: 0 !important;
+    flex: 1 1 auto !important;
+    overflow: hidden !important;
+  }
+  .party-classic-report-page.party-wise-sales-report-page .party-report-main-column {
+    height: 100% !important;
+    min-height: 0 !important;
+  }
+  .party-classic-report-page.party-wise-sales-report-page .party-report-filter-panel {
+    flex: 0 0 auto !important;
+  }
+  .party-classic-report-page.party-wise-sales-report-page .party-report-filter-panel.party-criteria-collapsed {
+    height: 32px !important;
+    min-height: 32px !important;
+    padding: 0 8px !important;
+  }
+  .party-classic-report-page.party-wise-sales-report-page .party-criteria-collapsed .party-filter-group,
+  .party-classic-report-page.party-wise-sales-report-page .party-criteria-collapsed .party-report-filter-heading {
+    height: 32px !important;
+    min-height: 32px !important;
+    margin: 0 !important;
+    padding: 0 6px !important;
+  }
+  .party-classic-report-page.party-wise-sales-report-page .party-report-results {
+    min-height: 0 !important;
+    flex: 1 1 auto !important;
+  }
+  .party-classic-report-page.party-wise-sales-report-page .party-report-toolbar,
+  .party-classic-report-page.party-wise-sales-report-page .party-report-statusbar {
+    flex: 0 0 auto !important;
+  }
+  .party-classic-report-page.party-wise-sales-report-page .party-report-grid-container {
+    height: auto !important;
+    min-height: 180px !important;
+    max-height: none !important;
+    flex: 1 1 auto !important;
+  }
+}
+
+/* Final compact criteria correction for party-wise reports.
+   Collapsed criteria retain only their 32px heading and the results grid
+   receives the released viewport height. */
+@media screen and (min-width: 801px) {
+  .report-catalog-detail:has(.party-classic-report-page) {
+    height: calc(100dvh - 88px) !important;
+    min-height: 0 !important;
+  }
+  .party-classic-report-page,
+  .party-classic-report-page .party-classic-report-window {
+    height: 100% !important;
+    min-height: 0 !important;
+  }
+  .party-classic-report-page .party-report-content-layout {
+    min-height: 0 !important;
+    flex: 1 1 auto !important;
+    overflow: hidden !important;
+  }
+  .party-classic-report-page .party-report-main-column {
+    height: 100% !important;
+    min-height: 0 !important;
+  }
+  .party-classic-report-page .party-report-filter-panel {
+    flex: 0 0 auto !important;
+  }
+  .party-classic-report-page .party-report-results {
+    min-height: 0 !important;
+    flex: 1 1 auto !important;
+  }
+  .party-classic-report-page .party-report-toolbar,
+  .party-classic-report-page .party-report-statusbar {
+    flex: 0 0 auto !important;
+  }
+  .party-classic-report-page .party-report-grid-container {
+    height: auto !important;
+    min-height: 180px !important;
+    max-height: none !important;
+    flex: 1 1 auto !important;
+  }
+  .party-classic-report-page.party-wise-sales-report-page
+    .party-report-filter-panel.party-criteria-collapsed {
+    min-height: 32px !important;
+    height: 32px !important;
+    padding: 0 8px !important;
+    border-bottom: 0 !important;
+  }
+  .party-classic-report-page.party-wise-sales-report-page
+    .party-criteria-collapsed .party-filter-group {
+    min-height: 32px !important;
+    height: 32px !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  .party-classic-report-page.party-wise-sales-report-page
+    .party-criteria-collapsed .party-report-filter-heading {
+    min-height: 32px !important;
+    height: 32px !important;
+    margin: 0 !important;
+    padding: 0 6px !important;
+  }
+}

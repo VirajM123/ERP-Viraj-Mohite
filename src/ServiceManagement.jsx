@@ -1,10 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import SearchablePartySelect from "./components/SearchablePartySelect";
-import { ClipboardList, Eye, MoreVertical, Pencil, Plus, ReceiptText, Save, Search, Trash2, X } from "lucide-react";
+import { ClipboardList, Pencil, Plus, ReceiptText, Save, Search, Trash2, X } from "lucide-react";
 import { API_URL } from "./api/config";
 import { secureFetch } from "./SecuritySetup";
 import { businessDateIST } from "./utils/businessDate";
+import { useFormExitGuard } from "./components/UnsavedChangesDialog";
 import "./ServiceManagement.css";
+import { appAlert, appConfirm } from "./components/dialogService";
+import { isBusinessSuccessMessage } from "./components/successFeedback";
+
+const alert = (message) => appAlert({ type: isBusinessSuccessMessage(message) ? "success" : "information", title: isBusinessSuccessMessage(message) ? "Successfully completed" : "Information", message: String(message || ""), confirmText: "OK" });
 
 const sessionScope = () => ({
   distributorId: localStorage.getItem("distributorId") || "",
@@ -21,12 +26,16 @@ function Pager({ page, pages, total, onChange }) {
 }
 
 export function ServiceMaster({ isFormOpen, onOpenForm, onCloseForm, onSaved }) {
+  const { markDirty, resetDirty, requestCancel, dialog } = useFormExitGuard();
   const [rows, setRows] = useState([]), [gstList, setGstList] = useState([]);
   const [form, setForm] = useState(emptyService), [editingId, setEditingId] = useState(null);
   const [search, setSearch] = useState(""), [page, setPage] = useState(1), [pages, setPages] = useState(1), [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false), [saving, setSaving] = useState(false);
   const [debouncedSearch, setDebouncedSearch] = useState(search);
   const listRequestId = useRef(0);
+  useEffect(() => {
+    resetDirty();
+  }, [isFormOpen, editingId, resetDirty]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedSearch(search), 300);
@@ -63,7 +72,8 @@ export function ServiceMaster({ isFormOpen, onOpenForm, onCloseForm, onSaved }) 
     loadGst();
   }, [isFormOpen]);
 
-  const close = () => { setForm(emptyService); setEditingId(null); onCloseForm(); };
+  const discard = () => { resetDirty(); setForm(emptyService); setEditingId(null); onCloseForm(); };
+  const close = () => requestCancel(discard, { saving });
   const add = () => { setForm(emptyService); setEditingId(null); onOpenForm(); };
   const edit = (record) => { setEditingId(record._id); setForm({ serviceCode: record.serviceCode || "", serviceName: record.serviceName || "", gstId: String(record.gstId || ""), hsnCode: record.hsnCode || "", description: record.description || "" }); onOpenForm(); };
   const save = async (event) => {
@@ -74,11 +84,18 @@ export function ServiceMaster({ isFormOpen, onOpenForm, onCloseForm, onSaved }) 
       }), result = await response.json();
       if (!response.ok || result.success === false) throw new Error(result.message || "Service save failed.");
       await onSaved?.(result.service);
-      alert(result.message); close();
+      alert(result.message); discard();
     } catch (error) { alert(error.message); } finally { setSaving(false); }
   };
   const remove = async (record) => {
-    if (!window.confirm(`Delete service "${record.serviceName}"?`)) return;
+    const confirmed = await appConfirm({
+      type: "danger",
+      title: "Delete service?",
+      message: `Delete service "${record.serviceName}"?`,
+      confirmText: "Delete Service",
+      cancelText: "Cancel",
+    });
+    if (!confirmed) return;
     try {
       const scope = sessionScope(), params = new URLSearchParams({ distributorId: scope.distributorId, firmId: scope.firmId });
       const response = await secureFetch(`${API_URL}/services/${record._id}?${params}`, { method: "DELETE" }), result = await response.json();
@@ -87,20 +104,24 @@ export function ServiceMaster({ isFormOpen, onOpenForm, onCloseForm, onSaved }) 
     } catch (error) { alert(error.message); }
   };
 
-  if (isFormOpen) return <div className="compact-master-page service-master-page"><div className="compact-master-heading"><div className="compact-master-title"><div className="compact-master-title-icon"><ReceiptText size={21} /></div><div><h1>Service Master</h1><p>{editingId ? "Edit service details" : "Add a new service"}</p></div></div><div className="compact-master-actions"><button type="button" className="compact-btn compact-btn-cancel" onClick={close}><X size={15} />Cancel</button><button type="submit" form="service-master-form" disabled={saving} className="compact-btn compact-btn-primary"><Save size={15} />{saving ? <><span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true" /> Saving...</> : editingId ? "Update Service" : "Save Service"}</button></div></div>
+  if (isFormOpen) return <><div className="compact-master-page service-master-page" onChangeCapture={markDirty} onClickCapture={(event) => {
+    const button = event.target.closest("button");
+    if (button && /\b(add|remove|delete|clear)\b/i.test(`${button.textContent || ""} ${button.title || ""} ${button.getAttribute("aria-label") || ""}`)) markDirty();
+  }}><div className="compact-master-heading"><div className="compact-master-title"><div className="compact-master-title-icon"><ReceiptText size={21} /></div><div><h1>Service Master</h1><p>{editingId ? "Edit service details" : "Add a new service"}</p></div></div><div className="compact-master-actions"><button type="submit" form="service-master-form" disabled={saving} className="compact-btn compact-btn-primary"><Save size={15} />{saving ? <><span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true" /> Saving...</> : editingId ? "Update Service" : "Save Service"}</button><button type="button" className="compact-btn compact-btn-cancel erp-form-cancel-button" disabled={saving} onClick={close}><X size={15} />Cancel</button></div></div>
     <form id="service-master-form" className="compact-master-form service-master-form" onSubmit={save}><div className="compact-form-grid compact-form-grid-4 service-master-grid">
       <div className="compact-field"><label>Service Code <span>*</span></label><input value={form.serviceCode} maxLength={30} readOnly={!!editingId} onChange={(e) => setForm({ ...form, serviceCode: e.target.value.toUpperCase() })} placeholder="Service Code" required /></div>
       <div className="compact-field service-name-field"><label>Service Name <span>*</span></label><input value={form.serviceName} maxLength={150} onChange={(e) => setForm({ ...form, serviceName: e.target.value })} placeholder="Service Name" required /></div>
       <div className="compact-field service-gst-field"><label>GST <span>*</span></label><select value={form.gstId} onChange={(e) => setForm({ ...form, gstId: e.target.value })} required><option value="">Select GST from GST Master</option>{gstList.map((gst) => <option key={gst._id} value={gst._id}>{Number(gst.vatPercent || 0).toFixed(2)}% | {String(gst.purchaseType || '').replace(/\bVAT\b/gi, 'GST')} | {String(gst.salesType || '').replace(/\bVAT\b/gi, 'GST')}</option>)}</select></div>
       <div className="compact-field"><label>HSN / SAC Code</label><input value={form.hsnCode} maxLength={20} onChange={(e) => setForm({ ...form, hsnCode: e.target.value })} placeholder="HSN / SAC Code" /></div>
       <div className="compact-field service-description-field"><label>Description</label><textarea rows="3" value={form.description} maxLength={500} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder="Service description" /></div>
-    </div></form></div>;
+    </div></form></div>{dialog}</>;
 
   return <div className="firm-ui-page firm-ui-list-page erp-master-list-page service-master-list"><div className="firm-ui-page-heading firm-ui-list-heading erp-list-page-header"><div><h1>Service Master</h1><p>Maintain service accounts, GST and HSN/SAC details.</p></div><div className="firm-ui-list-toolbar erp-list-toolbar"><div className="firm-ui-search-box erp-list-search"><Search size={17} /><input placeholder="Search code, name or HSN..." value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }} /></div><button type="button" className="firm-ui-btn firm-ui-btn-primary" onClick={add}><Plus size={17} />Add New Service</button></div></div><div className="firm-ui-table-card erp-list-card">
     <div className="firm-ui-table-scroll erp-list-table-scroll"><table className="firm-ui-table firm-ui-table-compact erp-list-table"><thead><tr><th className="firm-ui-sno-column">S.No</th><th>Service Code</th><th>Service Name</th><th>GST %</th><th>HSN / SAC</th><th>Description</th><th className="firm-ui-action-column">Actions</th></tr></thead><tbody>{loading ? <tr><td colSpan="7" className="empty"><span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true" /> Loading service records...</td></tr> : rows.length ? rows.map((row, index) => <tr key={row._id}><td className="firm-ui-sno-column">{(page - 1) * 20 + index + 1}</td><td><strong>{row.serviceCode}</strong></td><td>{row.serviceName}</td><td><span className="firm-ui-status-badge active">{Number(row.gstPercent || 0).toFixed(2)}%</span></td><td>{row.hsnCode || "—"}</td><td>{row.description || "—"}</td><td className="firm-ui-action-column"><div className="firm-ui-row-actions"><button type="button" className="firm-ui-action-btn edit" title="Edit service" onClick={() => edit(row)}><Pencil size={15} /></button><button type="button" className="firm-ui-action-btn delete" title="Delete service" onClick={() => remove(row)}><Trash2 size={15} /></button></div></td></tr>) : <tr><td colSpan="7" className="empty">No services found. Click Add New Service to create one.</td></tr>}</tbody></table></div><Pager page={page} pages={pages} total={total} onChange={setPage} /></div></div>;
 }
 
 export function SalesService({ isFormOpen, onOpenForm, onCloseForm }) {
+  const { markDirty, resetDirty, requestCancel, dialog } = useFormExitGuard();
   const [vouchers, setVouchers] = useState([]), [services, setServices] = useState([]), [parties, setParties] = useState([]);
   const [form, setForm] = useState(emptyVoucher), [items, setItems] = useState([emptyRow()]), [editingId, setEditingId] = useState(null);
   const [search, setSearch] = useState(""), [page, setPage] = useState(1), [pages, setPages] = useState(1), [total, setTotal] = useState(0);
@@ -108,6 +129,9 @@ export function SalesService({ isFormOpen, onOpenForm, onCloseForm }) {
   const [debouncedSearch, setDebouncedSearch] = useState(search);
   const listRequestId = useRef(0);
   const [serviceDropdownIndex, setServiceDropdownIndex] = useState(-1);
+  useEffect(() => {
+    resetDirty();
+  }, [isFormOpen, editingId, resetDirty]);
   const [showServiceMaster, setShowServiceMaster] = useState(false);
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedSearch(search), 300);
@@ -160,18 +184,23 @@ export function SalesService({ isFormOpen, onOpenForm, onCloseForm }) {
     return () => window.clearTimeout(timer);
   }, [form.voucherSeries, isFormOpen, editingId, showServiceMaster]);
 
-  const close = () => { setEditingId(null); setForm(emptyVoucher()); setItems([emptyRow()]); setServiceDropdownIndex(-1); setShowServiceMaster(false); onCloseForm(); };
+  const discard = () => { resetDirty(); setEditingId(null); setForm(emptyVoucher()); setItems([emptyRow()]); setServiceDropdownIndex(-1); setShowServiceMaster(false); onCloseForm(); };
+  const close = () => requestCancel(discard, { saving });
   const add = () => { setEditingId(null); setForm(emptyVoucher()); setItems([emptyRow()]); setServiceDropdownIndex(-1); setShowServiceMaster(false); onOpenForm(); };
   const chooseService = (index, id) => {
+    markDirty();
     const interstate = isCstParty(form.partyId);
     setItems((current) => current.map((row, rowIndex) => { if (rowIndex !== index) return row; const service = services.find((entry) => entry._id === id); if (!service) return { ...row, serviceId: "", serviceCode: "", serviceName: "", serviceSearch: "", gstPercent: 0, gstAmount: 0, cgstAmount: 0, sgstAmount: 0, igstAmount: 0 }; const amount = Number(row.amount || 0), gstAmount = amount * Number(service.gstPercent || 0) / 100; return { ...row, serviceId: id, serviceCode: service.serviceCode, serviceName: service.serviceName, serviceSearch: service.serviceName, gstPercent: service.gstPercent, taxMode: interstate ? "IGST" : "LOCAL", gstAmount, cgstAmount: interstate ? 0 : gstAmount / 2, sgstAmount: interstate ? 0 : gstAmount / 2, igstAmount: interstate ? gstAmount : 0 }; }));
     setServiceDropdownIndex(-1);
   };
-  const searchService = (index, value) => setItems((current) => current.map((row, rowIndex) => {
+  const searchService = (index, value) => {
+    markDirty();
+    setItems((current) => current.map((row, rowIndex) => {
     if (rowIndex !== index) return row;
     if (value === row.serviceName) return { ...row, serviceSearch: value };
     return { ...row, serviceSearch: value, serviceId: "", serviceCode: "", serviceName: "", gstPercent: 0, gstAmount: 0, cgstAmount: 0, sgstAmount: 0, igstAmount: 0 };
-  }));
+    }));
+  };
   const matchingServices = (value) => {
     const term = String(value || "").trim().toLowerCase();
     return services.filter((service) => !term || String(service.serviceName || "").toLowerCase().includes(term) || String(service.serviceCode || "").toLowerCase().includes(term)).slice(0, 12);
@@ -182,6 +211,7 @@ export function SalesService({ isFormOpen, onOpenForm, onCloseForm }) {
     return invType === "CST" || invType === "IGST" || invType === "INTERSTATE" || invType.includes("CST") || invType.includes("IGST");
   };
   const changeParty = (partyId) => {
+    markDirty();
     const interstate = isCstParty(partyId);
     setForm((current) => ({ ...current, partyId }));
     setItems((current) => current.map((row) => {
@@ -189,20 +219,35 @@ export function SalesService({ isFormOpen, onOpenForm, onCloseForm }) {
       return { ...row, taxMode: interstate ? "IGST" : "LOCAL", gstAmount, igstAmount: interstate ? gstAmount : 0, cgstAmount: interstate ? 0 : gstAmount / 2, sgstAmount: interstate ? 0 : gstAmount / 2 };
     }));
   };
-  const changeAmount = (index, value) => setItems((current) => current.map((row, rowIndex) => { if (rowIndex !== index) return row; const gstAmount = Number(value || 0) * Number(row.gstPercent || 0) / 100; return { ...row, amount: value, gstAmount, cgstAmount: row.taxMode === "IGST" ? 0 : gstAmount / 2, sgstAmount: row.taxMode === "IGST" ? 0 : gstAmount / 2, igstAmount: row.taxMode === "IGST" ? gstAmount : 0 }; }));
+  const changeAmount = (index, value) => {
+    markDirty();
+    setItems((current) => current.map((row, rowIndex) => { if (rowIndex !== index) return row; const gstAmount = Number(value || 0) * Number(row.gstPercent || 0) / 100; return { ...row, amount: value, gstAmount, cgstAmount: row.taxMode === "IGST" ? 0 : gstAmount / 2, sgstAmount: row.taxMode === "IGST" ? 0 : gstAmount / 2, igstAmount: row.taxMode === "IGST" ? gstAmount : 0 }; }));
+  };
   const edit = (voucher) => { setEditingId(voucher._id); setForm({ voucherDate: voucher.voucherDate, voucherSeries: voucher.voucherSeries, voucherNo: voucher.voucherNo, partyId: String(voucher.partyId), narration: voucher.narration || "", fromDate: voucher.fromDate || "", toDate: voucher.toDate || "", acknowledgementNo: voucher.acknowledgementNo || "", ewayBillNo: voucher.ewayBillNo || "", irnNo: voucher.irnNo || "", acknowledgementDate: voucher.acknowledgementDate || "", addAmount: voucher.addAmount, lessAmount: voucher.lessAmount }); setItems((voucher.items || []).map((row) => ({ ...row, serviceId: String(row.serviceId), serviceSearch: row.serviceName || "", taxMode: Number(row.igstAmount) > 0 ? "IGST" : "LOCAL" }))); setServiceDropdownIndex(-1); setShowServiceMaster(false); onOpenForm(); };
   const save = async (event) => { event.preventDefault(); const validItems = items.filter((row) => row.serviceId || Number(row.amount)).map(({ serviceSearch: _serviceSearch, ...row }) => row); setSaving(true);
     try { const scope = sessionScope(), response = await secureFetch(`${API_URL}/sales-services${editingId ? `/${editingId}` : ""}`, { method: editingId ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...form, ...scope, items: validItems }) }), result = await response.json();
-      if (!response.ok || result.success === false) throw new Error(result.message || "Sales Service save failed."); alert(`${result.message} Voucher No: ${result.voucher?.voucherSeries || "SS"}-${result.voucher?.voucherNo}`); close();
+      if (!response.ok || result.success === false) throw new Error(result.message || "Sales Service save failed."); alert(`${result.message} Voucher No: ${result.voucher?.voucherSeries || "SS"}-${result.voucher?.voucherNo}`); discard();
     } catch (error) { alert(error.message); } finally { setSaving(false); } };
-  const remove = async (voucher) => { if (!window.confirm(`Delete Sales Service ${voucher.voucherSeries}-${voucher.voucherNo}?`)) return; try { const scope = sessionScope(), query = new URLSearchParams({ distributorId: scope.distributorId, firmId: scope.firmId }); const response = await secureFetch(`${API_URL}/sales-services/${voucher._id}?${query}`, { method: "DELETE" }), result = await response.json(); if (!response.ok) throw new Error(result.message); await loadList(); } catch (error) { alert(error.message); } };
+  const remove = async (voucher) => {
+    const confirmed = await appConfirm({
+      type: "danger",
+      title: "Delete Sales Service?",
+      message: `Delete Sales Service ${voucher.voucherSeries}-${voucher.voucherNo}?`,
+      confirmText: "Delete Sales Service",
+      cancelText: "Cancel",
+    });
+    if (!confirmed) return;
+    try { const scope = sessionScope(), query = new URLSearchParams({ distributorId: scope.distributorId, firmId: scope.firmId }); const response = await secureFetch(`${API_URL}/sales-services/${voucher._id}?${query}`, { method: "DELETE" }), result = await response.json(); if (!response.ok) throw new Error(result.message); await loadList(); } catch (error) { alert(error.message); } };
 
   if (isFormOpen && showServiceMaster) return <ServiceMaster isFormOpen onOpenForm={() => setShowServiceMaster(true)} onCloseForm={() => setShowServiceMaster(false)} onSaved={loadLookups} />;
 
   if (!isFormOpen) return <div className="erp-transaction-list-page ts-sales-list-page sales-invoice-modern sales-service-list"><div className="ts-sales-page-header"><div><span className="sales-invoice-heading-icon" aria-hidden="true"><ReceiptText size={18} /></span><h1>Sales Service List</h1><p>Review and manage customer service vouchers.</p></div><div className="ts-sales-page-actions"><button type="button" className="ts-btn primary" onClick={add}><Plus size={16} />New Sales Service</button></div></div><div className="ts-filter-launch-row ts-reference-list-toolbar"><div className="ts-reference-list-search"><Search size={15} /><input placeholder="Search voucher or party..." value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }} /></div></div><div className="ts-grid-card"><div className="ts-grid-scroll"><table className="ts-sales-grid sales-service-list-table"><thead><tr><th className="serial-column">S.No</th><th>Voucher Date</th><th>Voucher No.</th><th>Party Code</th><th className="party-column">Party Name</th><th className="amount-column">Total</th><th className="amount-column">GST</th><th className="amount-column">Net Amount</th><th className="actions-column actions-col">Actions</th></tr></thead><tbody>{loading ? <tr><td colSpan="9" className="sales-billing-empty"><span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true" /> Loading Sales Service records...</td></tr> : vouchers.length ? vouchers.map((voucher, index) => <tr key={voucher._id}><td className="serial-column">{(page - 1) * 20 + index + 1}</td><td className="nowrap">{voucher.voucherDate}</td><td className="bill-number-cell">{voucher.voucherSeries}-{voucher.voucherNo}</td><td>{voucher.partyCode}</td><td className="party-column"><strong>{voucher.partyName}</strong></td><td className="amount-column">{asMoney(voucher.totalAmount)}</td><td className="amount-column">{asMoney(voucher.gstAmount)}</td><td className="amount-column"><strong>{asMoney(voucher.netAmount)}</strong></td><td className="actions-column actions-col"><div className="ts-row-actions"><button type="button" className="edit" title="Edit Sales Service" onClick={() => edit(voucher)}><Pencil size={15} /></button><button type="button" className="delete" title="Delete Sales Service" onClick={() => remove(voucher)}><Trash2 size={15} /></button></div></td></tr>) : <tr><td colSpan="9" className="sales-billing-empty"><ClipboardList size={28} /><strong>No Sales Service vouchers found</strong><span>Create your first service voucher to get started.</span></td></tr>}</tbody></table></div><div className="ts-grid-footer service-sales-footer"><span>Showing {total ? (page - 1) * 20 + 1 : 0} to {Math.min(page * 20, total)} of {total} entries</span><div className="ts-pagination"><button type="button" aria-label="Previous page" disabled={page <= 1} onClick={() => setPage(page - 1)}>?</button><button type="button" className="active" aria-current="page">{page}</button><button type="button" aria-label="Next page" disabled={page >= pages} onClick={() => setPage(page + 1)}>?</button></div></div></div></div>;
 
-  return <div className="sales-billing-page sales-service-form"><div className="sales-billing-card">
-    <div className="sales-billing-page-header"><div className="sales-billing-title-wrapper"><h2 className="sales-billing-title">Sales Service</h2><span className="sales-billing-status-badge">{editingId ? "Editing Voucher" : "New Voucher"}</span></div><div className="sales-billing-header-actions"><button type="button" className="billing-action-button billing-preview-button"><Eye size={14} />Preview</button><button type="submit" form="sales-service-voucher-form" className="billing-action-button billing-save-button" disabled={saving}><Save size={14} />{saving ? <><span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true" /> Saving...</> : editingId ? "Update" : "Save"}</button><button type="button" className="billing-more-button" aria-label="More actions"><MoreVertical size={17} /></button><button type="button" className="billing-close-button" onClick={close} aria-label="Close Sales Service"><X size={18} /></button></div></div>
+  return <div className="sales-billing-page sales-service-form" onChangeCapture={markDirty} onClickCapture={(event) => {
+    const button = event.target.closest("button");
+    if (button && /\b(add row|add service|remove|delete|clear all)\b/i.test(`${button.textContent || ""} ${button.title || ""} ${button.getAttribute("aria-label") || ""}`)) markDirty();
+  }}><div className="sales-billing-card">
+    <div className="sales-billing-page-header"><div className="sales-billing-title-wrapper"><h2 className="sales-billing-title">Sales Service</h2><span className="sales-billing-status-badge">{editingId ? "Editing Voucher" : "New Voucher"}</span></div><div className="sales-billing-header-actions"><button type="submit" form="sales-service-voucher-form" className="billing-action-button billing-save-button" disabled={saving}><Save size={14} />{saving ? <><span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true" /> Saving...</> : editingId ? "Update" : "Save"}</button><button type="button" className="erp-form-cancel-button" disabled={saving} onClick={close}><X size={14} /> Cancel</button></div></div>
     <form id="sales-service-voucher-form" onSubmit={save}>
     <section className="billing-form-section billing-header-section service-voucher-header-section"><div className="billing-section-heading"><div className="billing-section-title"><h3>Service Header</h3></div><div className="billing-header-information"><span>Voucher No: <strong>{form.voucherNo === "Auto" ? "Auto" : `${form.voucherSeries}-${form.voucherNo}`}</strong></span><span className="billing-info-divider" /><span>Type: <strong>Sales Service</strong></span></div></div><div className="billing-header-fields service-header-fields">
       <div className="billing-field"><label>Voucher Date <span>*</span></label><input className="billing-control" type="date" value={form.voucherDate} onChange={(e) => setForm({ ...form, voucherDate: e.target.value })} required /></div>
@@ -231,5 +276,5 @@ export function SalesService({ isFormOpen, onOpenForm, onCloseForm }) {
       <div className="billing-field service-irn-field"><label>IRN No.</label><input className="billing-control" value={form.irnNo} onChange={(e) => setForm({ ...form, irnNo: e.target.value })} placeholder="Enter IRN" /></div>
       <div className="billing-field"><label>Ack Date</label><input className="billing-control" type="date" value={form.acknowledgementDate} onChange={(e) => setForm({ ...form, acknowledgementDate: e.target.value })} /></div>
     </div></section>
-  </form></div></div>;
+  </form>  </div>{dialog}</div>;
 }

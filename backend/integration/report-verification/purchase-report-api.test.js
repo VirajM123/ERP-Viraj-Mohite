@@ -3,8 +3,13 @@ import test from "node:test";
 import { MongoClient } from "mongodb";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { mkdtemp } from "node:fs/promises";
 import net from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { hashPassword } from "../../auth.js";
+import { parseReportSelection, registerReportCase } from "./report-case-selection.mjs";
 
 const port = Number(process.env.PURCHASE_REPORT_TEST_MONGO_PORT);
 const freePort = async () => {
@@ -55,11 +60,17 @@ test("authenticated Purchase report APIs compare independent fixture totals", { 
   ]);
   const apiPort = await freePort();
   let logs = "";
-  const child = spawn(process.execPath, ["server.js"], {
-    cwd: new URL("../../", import.meta.url),
+  const testCwd = await mkdtemp(path.join(tmpdir(), "erp-purchase-report-server-"));
+  const serverEntry = fileURLToPath(new URL("../../server.js", import.meta.url));
+  const child = spawn(process.execPath, [serverEntry], {
+    cwd: testCwd,
     env: {
-      ...process.env,
+      PATH: process.env.PATH,
+      SystemRoot: process.env.SystemRoot,
+      TEMP: process.env.TEMP,
+      TMP: process.env.TMP,
       MONGODB_URI: uri,
+      DISPOSABLE_MONGODB_URI: uri,
       PORT: String(apiPort),
       JWT_SECRET: "purchase-report-fixture-secret-0123456789",
       NODE_ENV: "test",
@@ -113,7 +124,9 @@ test("authenticated Purchase report APIs compare independent fixture totals", { 
     return body;
   };
 
-  await t.test("SP006 Company Wise Purchase", async () => {
+  const selectedReports = parseReportSelection(process.env.REPORT_TEST_IDS, new Set(["SP006", "SP007", "SP008"]));
+  const reportCase = (reportId, name, run) => registerReportCase(t, selectedReports, reportId, name, run, "calculation", process.env.REPORT_TEST_KIND || "all");
+  await reportCase("SP006", "SP006 Company Wise Purchase", async () => {
     const body = await request("SP006", "/api/reports/company-wise-purchase", {
       reportLevel: "details",
       selectedSupplierCodes: "SUP1",
@@ -128,7 +141,7 @@ test("authenticated Purchase report APIs compare independent fixture totals", { 
     assert.equal((body.data || []).reduce((sum, row) => sum + Number(row.Qty || 0), 0), 360, JSON.stringify(body));
     assert.equal((body.data || []).reduce((sum, row) => sum + Number(row.NetAmount || 0), 0), 7200, JSON.stringify(body));
   });
-  await t.test("SP007 Company and Bill Wise Purchase", async () => {
+  await reportCase("SP007", "SP007 Company and Bill Wise Purchase", async () => {
     const body = await request("SP007", "/api/reports/purchase-analysis", {
       actualInvoice: "no",
       reportLevel: "all",
@@ -141,7 +154,7 @@ test("authenticated Purchase report APIs compare independent fixture totals", { 
     assert.equal((body.data || []).reduce((sum, row) => sum + Number(row.Qty || 0), 0), 360, JSON.stringify(body));
     assert.equal((body.data || []).reduce((sum, row) => sum + Number(row.Amount || 0), 0), 7200, JSON.stringify(body));
   });
-  await t.test("SP008 Product Wise Purchase", async () => {
+  await reportCase("SP008", "SP008 Product Wise Purchase", async () => {
     const body = await request("SP008", "/api/reports/purchase-analysis", {
       actualInvoice: "no",
       reportLevel: "all",

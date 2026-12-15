@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { MapPinned, Save, X } from 'lucide-react';
 import './AccountCompanyAreaMappings.css';
+import { useFormExitGuard } from './components/UnsavedChangesDialog';
 
 const companyCode = company => String(company?.companyCode || company?.code || '').trim();
 const companyName = company => String(company?.companyName || company?.name || '').trim();
@@ -8,6 +9,7 @@ const areaCode = area => String(area?.areaCode || area?.code || area?.value || '
 const areaName = area => String(area?.areaName || area?.name || area?.label || '').trim();
 
 export default function AccountCompanyAreaMappings({ account, accountId, companies, areas, apiUrl, secureFetch, onApply }) {
+  const { markDirty, resetDirty, requestCancel, dialog: exitDialog } = useFormExitGuard();
   const dialog = useRef(null);
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -29,6 +31,7 @@ export default function AccountCompanyAreaMappings({ account, accountId, compani
     });
 
   const open = async () => {
+    resetDirty();
     setError('');
     dialog.current?.showModal();
     if (Array.isArray(account.companyAreaMappings)) {
@@ -53,18 +56,28 @@ export default function AccountCompanyAreaMappings({ account, accountId, compani
     }
   };
 
-  const updateRow = (index, field, value) => setRows(previous => previous.map((row, rowIndex) => {
+  const updateRow = (index, field, value) => {
+    const current = rows[index];
+    const selected = field === 'areaCode' ? areas.find(area => areaCode(area) === value) : null;
+    const nextValue = field === 'areaCode' ? areaName(selected) : value;
+    if (current && (current[field] !== value || (field === 'areaCode' && current.areaName !== nextValue))) markDirty();
+    setRows(previous => previous.map((row, rowIndex) => {
     if (rowIndex !== index) return row;
     if (field === 'areaCode') {
-      const selected = areas.find(area => areaCode(area) === value);
       return { ...row, areaCode: value, areaName: selected ? areaName(selected) : '' };
     }
     return { ...row, [field]: value };
-  }));
+    }));
+  };
 
-  const clearRow = index => setRows(previous => previous.map((row, rowIndex) => rowIndex === index
-    ? { ...row, areaCode: '', areaName: '', compaccode: '', compacname: '' }
-    : row));
+  const clearRow = index => {
+    const row = rows[index];
+    if (row && (row.areaCode || row.areaName || row.compaccode || row.compacname)) markDirty();
+    setRows(previous => previous.map((item, rowIndex) => rowIndex === index
+      ? { ...item, areaCode: '', areaName: '', compaccode: '', compacname: '' }
+      : item));
+  };
+  const closeWithGuard = () => requestCancel(() => dialog.current?.close(), { saving: loading });
 
   const apply = () => {
     const mapped = rows.filter(row => row.areaCode || row.compaccode || row.compacname);
@@ -74,6 +87,7 @@ export default function AccountCompanyAreaMappings({ account, accountId, compani
       return;
     }
     onApply(mapped);
+    resetDirty();
     dialog.current?.close();
   };
 
@@ -81,13 +95,13 @@ export default function AccountCompanyAreaMappings({ account, accountId, compani
     <button type="button" className="compact-btn account-area-trigger" onClick={open}>
       <MapPinned size={15} /> Area
     </button>
-    <dialog ref={dialog} className="account-area-dialog" aria-labelledby="account-area-title" onCancel={() => setError('')}>
+    <dialog ref={dialog} className="account-area-dialog" aria-labelledby="account-area-title" onCancel={event => { event.preventDefault(); closeWithGuard(); }}>
       <header>
         <div>
           <h2 id="account-area-title">Company Area Mapping</h2>
           <p>{account.accountCode || 'New account'} - {account.accountName || 'Enter account details'}</p>
         </div>
-        <button type="button" aria-label="Close company area mapping" onClick={() => dialog.current?.close()}><X size={18} /></button>
+        <button type="button" aria-label="Close company area mapping" onClick={closeWithGuard} disabled={loading}><X size={18} /></button>
       </header>
       <div className="account-area-body">
         <p className="account-area-help">Map this customer to an area and to the account code/name used by each company.</p>
@@ -113,9 +127,10 @@ export default function AccountCompanyAreaMappings({ account, accountId, compani
         {error && <p className="account-area-error" role="alert">{error}</p>}
       </div>
       <footer>
-        <button type="button" className="compact-btn compact-btn-cancel" onClick={() => dialog.current?.close()}>Cancel</button>
+        <button type="button" className="compact-btn compact-btn-cancel" onClick={closeWithGuard} disabled={loading}>Cancel</button>
         <button type="button" className="compact-btn compact-btn-primary" disabled={loading || Boolean(error && rows.length === 0)} onClick={apply}><Save size={15} /> Apply Mapping</button>
       </footer>
     </dialog>
+    {exitDialog}
   </>;
 }

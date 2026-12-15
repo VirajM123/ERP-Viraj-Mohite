@@ -3,6 +3,7 @@ import { FileText, PackageSearch, ClipboardCheck, FileSearch } from "lucide-reac
 import { getLoadingSnapshot, subscribeLoading } from "./loadingTracker";
 import "./ReportLoading.css";
 import LoginSpeedLoader from "./LoginSpeedLoader";
+import GradientSpinner from "./GradientSpinner";
 
 export default function GlobalLoading() {
   const current = useSyncExternalStore(subscribeLoading, getLoadingSnapshot);
@@ -23,7 +24,7 @@ export default function GlobalLoading() {
   const ActivityIcon = { invoices: FileText, batches: PackageSearch, validation: ClipboardCheck, preview: FileSearch, saving: ClipboardCheck }[current.variant];
   return <div className="erp-global-loading" role="status" aria-live="polite">
     <div className="erp-loading-panel">
-      {current.variant === "login-dashboard" ? <LoginSpeedLoader /> : ActivityIcon ? <span className="erp-activity-icon" aria-hidden="true"><ActivityIcon size={40} strokeWidth={1.6} /><span className="erp-activity-dots"><i /><i /><i /></span></span> : <div className={current.variant === "module" ? "erp-module-loader" : "erp-dashboard-loader"} aria-hidden="true" />}
+      {current.variant === "login-dashboard" ? <LoginSpeedLoader /> : ActivityIcon ? <GradientSpinner size="medium" /> : <GradientSpinner size={current.variant === "module" ? "module" : "large"} />}
       <strong>{current.title}</strong><span>{current.message}</span>
     </div>
   </div>;

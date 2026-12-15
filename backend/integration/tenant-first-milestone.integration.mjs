@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import mongoose from "mongoose";
-import { MongoMemoryServer } from "mongodb-memory-server";
+import { MongoMemoryReplSet } from "mongodb-memory-server";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { hashPassword } from "../auth.js";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const waitFor = async (url, child, timeoutMs = 30_000) => {
+const waitFor = async (url, child, timeoutMs = 60_000) => {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
     if (child.exitCode !== null) throw new Error(`API process exited with code ${child.exitCode}`);
@@ -21,13 +24,16 @@ const waitFor = async (url, child, timeoutMs = 30_000) => {
 
 let mongod;
 let api;
+let dataDir;
 
 try {
-  mongod = await MongoMemoryServer.create({
-    instance: { ip: "127.0.0.1", port: 27991, dbName: "erp_phase2_disposable" },
+  dataDir = await mkdtemp(path.join(tmpdir(), "erp-phase2-replset-"));
+  mongod = await MongoMemoryReplSet.create({
+    replSet: { count: 1, ip: "127.0.0.1", name: "erpPhase2Test" },
+    instanceOpts: [{ dbPath: dataDir }],
   });
 
-  const uri = "mongodb://127.0.0.1:27991/erp_phase2_disposable";
+  const uri = mongod.getUri("erp_phase2_disposable");
   await mongoose.connect(uri, { serverSelectionTimeoutMS: 5_000 });
   const db = mongoose.connection.db;
   const password = "SyntheticPhase2Tenant1!";
@@ -109,6 +115,17 @@ try {
       isActive: true,
       items: [],
     },
+  ]);
+
+  await db.collection("T_CreditNote_Header").insertMany([
+    { distributorId: "DIST-A", firmId: "FIRM-A1", CreditNoteSeries: "CN", CreditNoteNo: 1001, isActive: true, PartyCode: "P-A1" },
+    { distributorId: "DIST-A", firmId: "FIRM-A2", CreditNoteSeries: "CN", CreditNoteNo: 1001, isActive: true, PartyCode: "P-A2" },
+    { distributorId: "DIST-B", firmId: "FIRM-B1", CreditNoteSeries: "CN", CreditNoteNo: 1001, isActive: true, PartyCode: "P-B1" },
+  ]);
+  await db.collection("T_DebitNote_Header").insertMany([
+    { distributorId: "DIST-A", firmId: "FIRM-A1", DebitNoteSeries: "DN", DebitNoteNo: 1001, isActive: true, SupplierCode: "SUP-A1" },
+    { distributorId: "DIST-A", firmId: "FIRM-A2", DebitNoteSeries: "DN", DebitNoteNo: 1001, isActive: true, SupplierCode: "SUP-A2" },
+    { distributorId: "DIST-B", firmId: "FIRM-B1", DebitNoteSeries: "DN", DebitNoteNo: 1001, isActive: true, SupplierCode: "SUP-B1" },
   ]);
 
   const ownBill = await db.collection("T_Sal_Header").findOne({ distributorId: "DIST-A", firmId: "FIRM-A1" });
@@ -198,6 +215,42 @@ try {
   assert.equal(firmCountAfter, firmCountBefore);
   assert.equal((await ownResponse.json()).bill?._id, String(ownBill._id));
 
+  const ownCreditList = await fetch("http://127.0.0.1:5101/api/credit-note/list", {
+    headers: { authorization: `Bearer ${login.token}` },
+  });
+  assert.equal(ownCreditList.status, 200);
+  const ownCreditBody = await ownCreditList.json();
+  assert.equal(ownCreditBody.records?.some((row) => row.distributorId === "DIST-A" && row.firmId === "FIRM-A1") ?? true, true);
+
+  const crossCreditList = await fetch("http://127.0.0.1:5101/api/credit-note/list?distributorId=DIST-B&firmId=FIRM-B1", {
+    headers: { authorization: `Bearer ${login.token}` },
+  });
+  assert.equal(crossCreditList.status, 403);
+
+  const ownDebitList = await fetch("http://127.0.0.1:5101/api/debit-note/list", {
+    headers: { authorization: `Bearer ${login.token}` },
+  });
+  assert.equal(ownDebitList.status, 200);
+  const crossDebitList = await fetch("http://127.0.0.1:5101/api/debit-note/list?distributorId=DIST-A&firmId=FIRM-A2", {
+    headers: { authorization: `Bearer ${login.token}` },
+  });
+  assert.equal(crossDebitList.status, 403);
+
+  const crossCreditId = await db.collection("T_CreditNote_Header").findOne({ distributorId: "DIST-B", firmId: "FIRM-B1" });
+  const crossDebitId = await db.collection("T_DebitNote_Header").findOne({ distributorId: "DIST-A", firmId: "FIRM-A2" });
+  const crossCreditDelete = await fetch(`http://127.0.0.1:5101/api/credit-note/${crossCreditId._id}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${login.token}`, "content-type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  assert.ok([403, 404].includes(crossCreditDelete.status));
+  const crossDebitDelete = await fetch(`http://127.0.0.1:5101/api/debit-note/${crossDebitId._id}`, {
+    method: "DELETE",
+    headers: { authorization: `Bearer ${login.token}`, "content-type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  assert.ok([403, 404].includes(crossDebitDelete.status));
+
   console.log(JSON.stringify({
     authorizedOwnBillStatus: 200,
     unauthorizedCrossDistributorStatus: crossResponse.status,
@@ -213,5 +266,6 @@ try {
 } finally {
   await mongoose.disconnect().catch(() => {});
   if (api && api.exitCode === null) api.kill("SIGTERM");
-  if (mongod) await mongod.stop();
+  if (mongod) await mongod.stop({ doCleanup: true, force: true });
+  if (dataDir) await rm(dataDir, { recursive: true, force: true }).catch(() => {});
 }

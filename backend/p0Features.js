@@ -731,9 +731,9 @@ export default function createP0FeaturesRouter(securityRouter) {
         }
         const grouped = new Map();
         const dimensionFor = (bill) => {
-          if (report === "salesman-sales") return [dimension(bill.SalesmanCode), dimension(bill.SalesmanName)];
-          if (report === "area-sales") return [dimension(bill.AreaCode), dimension(bill.AreaName)];
-          if (report === "company-sales") return [dimension(bill.CompanyCode), dimension(bill.CompanyName)];
+          if (report === "salesman-sales") return [dimension(bill.SalesmanCode), dimension(bill.SalesmanName, bill.SalesmanCode)];
+          if (report === "area-sales") return [dimension(bill.AreaCode), dimension(bill.AreaName, bill.AreaCode)];
+          if (report === "company-sales") return [dimension(bill.CompanyCode), dimension(bill.CompanyName, bill.CompanyCode)];
           if (report === "daily-sales") return [text(bill.BillDate) || "No date", ""];
           if (report === "monthly-sales") return [text(bill.BillDate).slice(0, 7) || "No date", ""];
           if (report === "counter-sales-summary") return [text(bill.BillDate) || "No date", "Counter Sales"];

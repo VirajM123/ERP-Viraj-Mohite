@@ -16,6 +16,17 @@
     "test:tenant-first-milestone": "node integration/tenant-first-milestone.integration.mjs",
     "test:master-tenant-authorization": "node integration/master-tenant-authorization.integration.mjs",
     "test:inventory-api-lifecycle": "node integration/inventory-api-lifecycle.integration.js",
+    "test:persisted-payment-receipt": "node integration/persisted-payment-receipt.integration.mjs",
+    "test:persisted-voucher-journal": "node integration/persisted-voucher-journal.integration.mjs",
+    "test:report-verification": "node integration/report-verification/runner.mjs --mode all",
+    "test:report-verification:browser": "node integration/report-verification/runner.mjs --mode browser",
+    "test:report-verification:filters": "node integration/report-verification/runner.mjs --mode filters",
+    "test:report-verification:exports": "node integration/report-verification/runner.mjs --mode exports",
+    "test:report-verification:resume": "node integration/report-verification/runner.mjs --mode all --resume",
+    "test:report-verification:acceptance": "node integration/report-verification/runner.mjs --mode acceptance",
+    "test:report-verification:final": "node integration/report-verification/runner.mjs --mode final",
+    "test:report-verification:acceptance:test": "node --test integration/report-verification/acceptance.test.mjs",
+    "backup:disposable": "node scripts/disposable-backup-restore.mjs",
     "security:audit": "npm audit --omit=dev"
   },
   "dependencies": {
@@ -34,6 +45,7 @@
   },
   "devDependencies": {
     "mongodb-memory-server": "^11.4.0",
+    "pdf-parse": "^2.4.5",
     "vite": "^7.0.0"
   },
   "overrides": {

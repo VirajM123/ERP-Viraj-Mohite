@@ -111,6 +111,34 @@ test("GSTR1 report creates every reference workbook section", () => {
   assert.equal(sections.find((section) => section.name === "HSNU").rows.filter((row) => row.RowType !== "total").length, 0);
 });
 
+test("GSTR1 Cdnur uses Credit Note fields for unregistered customers", () => {
+  const unregistered = buildAccountMap([{
+    accountCode: "U1",
+    accountName: "Unregistered Buyer",
+    gstNo: "",
+  }]);
+  const sections = buildGstr1Sections([], [{
+    isActive: true,
+    VDate: "2026-08-03",
+    CreditNoteSeries: "CN",
+    CreditNoteNo: 44,
+    PartyCode: "U1",
+    PartyName: "Unregistered Buyer",
+    NetAmt: 118,
+    items: [{ taxable: 100, gstPercent: 18, cgst: 9, sgst: 9, hsn: "1001", unit: "PCS" }],
+  }], unregistered, { fromDate: "2026-08-01", toDate: "2026-08-31" });
+  const cdnur = sections.find((section) => section.name === "Cdnur");
+  const row = cdnur.rows.find((candidate) => candidate.RowType !== "total");
+  assert.equal(row.CreditNoteNo, "44");
+  assert.equal(row.CreditNoteDate, "03-Aug-2026");
+  assert.equal(row.CreditNoteValue, 118);
+  assert.equal(row.DocumentType, "C");
+  assert.equal(Object.hasOwn(row, "DebitNoteNo"), false);
+  const total = cdnur.rows.find((candidate) => candidate.RowType === "total");
+  assert.equal(total.CreditNoteNo, "Total");
+  assert.equal(Object.hasOwn(total, "DebitNoteNo"), false);
+});
+
 test("optimized route preserves legacy invoice results with projected documents and referenced accounts", async () => {
   const sales = [
     { BillDate: "2026-08-02", BillSeries: "S", BillNo: 21, PartyCode: "A1", PartyName: "Buyer", isActive: true, TaxableValue: 100.005, CGSTAmount: 2.5, SGSTAmount: 2.5, OriginalNetAmount: 105.01, GrossAmount: 105.01, items: [{ hsn: "1001", qty: 1, taxable: 50.005, gstPercent: 5, cgst: 1.25, sgst: 1.25 }, { hsn: "1002", qty: 1, taxable: 50, gstPercent: 5, cgst: 1.25, sgst: 1.25 }] },

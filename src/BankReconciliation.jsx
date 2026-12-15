@@ -107,7 +107,7 @@ export default function BankReconciliation() {
         <label className="br-field"><span>Cheque Date From</span><div className="br-input-wrap"><input type="date" value={fromDate} onChange={event => setFromDate(event.target.value)} disabled={!canView} /></div></label>
         <label className="br-field"><span>Cheque Date To</span><div className="br-input-wrap"><input type="date" value={toDate} min={fromDate || undefined} onChange={event => setToDate(event.target.value)} disabled={!canView} /></div></label>
         <label className="br-field"><span>Status</span><div className="br-input-wrap"><select value={filter} onChange={event => setFilter(event.target.value)} disabled={!canView}>{STATUSES.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></div></label>
-        <label className="br-field br-search"><span>Search</span><div className="br-input-wrap"><Search size={16} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Receipt, party, cheque or reference" disabled={!canView} /></div></label>
+        <label className="br-field br-search"><span>Search</span><div className="br-input-wrap" style={{ position: "relative" }}><Search size={14} style={{ position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)", pointerEvents: "none", zIndex: 1 }} /><input className="br-search-input" style={{ height: 32, minHeight: 32, padding: "0 12px 0 34px", fontFamily: "Inter, sans-serif", fontSize: 12 }} value={search} onChange={event => setSearch(event.target.value)} placeholder="Receipt, party, cheque or reference" disabled={!canView} /></div></label>
       </div>
     </div>
 

@@ -1,4 +1,4 @@
-@import url("https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap");
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap");
 
 /*
  * Fleet Command Hub visual layer
@@ -29,7 +29,7 @@ html, body, #root { min-height: 100%; }
 body {
   color: var(--fleet-ink);
   background: var(--fleet-bg);
-  font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, sans-serif;
+  font-family: "Inter", sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -159,7 +159,7 @@ tbody tr:hover { background: #f7faff !important; }
 }
 
 /* Exact Fleet typography and the authentic Total Solution brand asset. */
-.sidebar, .sidebar * { font-family: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif !important; }
+.sidebar, .sidebar * { font-family: "Inter", sans-serif !important; }
 .sidebar .logo-section, .sidebar .lovable-logo-section { gap: 0 !important; }
 .sidebar .lovable-brand-logo-wrapper {
   width: 172px !important;
@@ -182,7 +182,7 @@ tbody tr:hover { background: #f7faff !important; }
 
 /* Fleet Drivers list treatment — applies to the existing Sales Invoice list only. */
 .ts-sales-list-page.is-sales,
-.ts-sales-list-page.is-sales * { font-family: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif !important; }
+.ts-sales-list-page.is-sales * { font-family: "Inter", sans-serif !important; }
 .ts-sales-list-page.is-sales {
   padding: 20px 20px 32px !important;
   background: #f7f8fa !important;
@@ -556,7 +556,7 @@ tbody tr:hover { background: #f7faff !important; }
   padding: 20px !important;
   background: var(--bg-app) !important;
   color: var(--text-primary) !important;
-  font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, sans-serif !important;
+  font-family: "Inter", sans-serif !important;
 }
 .main-content :is(.general-setup-toolbar,.security-page-header,.import-data-header) {
   min-height: 52px;
@@ -627,7 +627,7 @@ tbody tr:hover { background: #f7faff !important; }
 :is(.modal-header,.popup-header,.modal-footer,.popup-footer) { border-color: var(--border-light) !important; }
 
 /* Login belongs to the same product but retains its dedicated, uncluttered layout. */
-.auth-page { background: var(--bg-app) !important; font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, sans-serif !important; }
+.auth-page { background: var(--bg-app) !important; font-family: "Inter", sans-serif !important; }
 .auth-card { max-width: 1120px !important; border: 1px solid var(--border-light) !important; border-radius: var(--radius-lg) !important; box-shadow: var(--shadow-lg) !important; }
 .auth-left { background: #fff !important; }
 .auth-page :is(.input-box,input,select) { border-color: var(--border-light) !important; border-radius: var(--radius-sm) !important; }
@@ -681,7 +681,7 @@ tbody tr:hover { background: #f7faff !important; }
     scrollbar-width: thin;
   }
   .main-content :is(.firm-ui-table,.user-ui-table,.ts-sales-grid,.party-report-table,.classic-report-table,.receipt-premium-table,.journal-premium-table) {
-    font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, sans-serif !important;
+    font-family: "Inter", sans-serif !important;
     font-size: 12px !important;
     font-variant-numeric: tabular-nums !important;
   }
@@ -772,11 +772,11 @@ tbody tr:hover { background: #f7faff !important; }
   display: inline-flex !important; align-items: center !important; justify-content: center !important; gap: 6px !important;
   min-height: 32px !important; padding: 7px 10px !important; border: 1px solid var(--border-light) !important;
   border-radius: var(--radius-sm) !important; background: #fff !important; color: #4c5a6e !important; box-shadow: none !important;
-  font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, sans-serif !important; font-size: 12px !important; font-weight: 600 !important; cursor: pointer;
+  font-family: "Inter", sans-serif !important; font-size: 12px !important; font-weight: 600 !important; cursor: pointer;
 }
-.billing-save-button,.billing-save-print-button { border-color: var(--fleet-blue) !important; background: var(--fleet-blue) !important; color: #fff !important; }
+.billing-save-button,.billing-save-print-button { border-color: #24549a !important; background: #24549a !important; color: #fff !important; }
 .billing-action-button:hover,.billing-more-button:hover,.billing-close-button:hover { background: #f4f7fa !important; color: var(--fleet-blue) !important; }
-.billing-save-button:hover,.billing-save-print-button:hover { background: #1e568f !important; color: #fff !important; }
+.billing-save-button:hover,.billing-save-print-button:hover { background: #1d4785 !important; color: #fff !important; }
 .billing-more-button,.billing-close-button { width: 32px; padding: 0 !important; }
 .billing-form-section {
   width: 100% !important; margin: 0 0 14px !important; padding: 14px !important;

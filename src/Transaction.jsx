@@ -8,6 +8,9 @@ import { useERP } from "./context/ERPContext";
 import { API_URL } from "./api/config";
 import { businessDateIST } from "./utils/businessDate";
 import { renderPdcDocketPrint } from "./utils/pdcDocketPrint";
+import { useFormExitGuard } from "./components/UnsavedChangesDialog";
+import { appAlert, appConfirm, appPrompt } from "./components/dialogService";
+import { isBusinessSuccessMessage } from "./components/successFeedback";
 import {
   Plus,
   FileSpreadsheet,
@@ -40,6 +43,13 @@ import {
   IndianRupee,
 } from "lucide-react";
 
+const alert = (message) => appAlert({
+  type: isBusinessSuccessMessage(message) ? "success" : "information",
+  title: isBusinessSuccessMessage(message) ? "Successfully completed" : "Information",
+  message: String(message || ""),
+  confirmText: "OK",
+});
+
 const notifyReceiptCommitted = () => {
   window.dispatchEvent(new Event("erp:receipt-committed"));
   if (typeof BroadcastChannel === "function") {
@@ -67,6 +77,45 @@ const Transaction = ({
   setTransactionFormMode,
   autoVoucherNo = true,
 }) => {
+  const {
+    markDirty: markTransactionFormDirty,
+    resetDirty: resetTransactionFormDirty,
+    requestCancel: requestTransactionFormCancel,
+    dialog: transactionFormExitDialog,
+  } = useFormExitGuard();
+  const [transactionSaveBusy, setTransactionSaveBusy] = useState(false);
+  const transactionSaveInFlightRef = useRef(false);
+  const activeTransactionRef = useRef(activeTransaction);
+  activeTransactionRef.current = activeTransaction;
+  const paginatedListRequestRef = useRef({
+    Receipt: 0,
+    "Cheque Bounce": 0,
+    "PDC Docket": 0,
+    Contra: 0,
+    "Collection Voucher": 0,
+  });
+  const isActiveTransactionForm = transactionFormMode?.[activeTransaction] === true;
+  const runTransactionSave = async (saveAction) => {
+    if (transactionSaveInFlightRef.current || typeof saveAction !== "function") return;
+    transactionSaveInFlightRef.current = true;
+    setTransactionSaveBusy(true);
+    try {
+      await saveAction();
+    } finally {
+      transactionSaveInFlightRef.current = false;
+      setTransactionSaveBusy(false);
+    }
+  };
+  const requestTransactionFormExit = (onDiscard) => {
+    requestTransactionFormCancel(() => {
+      resetTransactionFormDirty();
+      onDiscard();
+    }, { saving: transactionSaveBusy || transactionSaveInFlightRef.current });
+  };
+  useEffect(() => {
+    resetTransactionFormDirty();
+  }, [activeTransaction, isActiveTransactionForm, resetTransactionFormDirty]);
+
   const receiptPermission = usePermission("TRANSACTIONS", "RECEIPT");
   const paymentPermission = usePermission("TRANSACTIONS", "PAYMENT");
   const journalPermission = usePermission("TRANSACTIONS", "JOURNAL_VOUCHER");
@@ -144,6 +193,7 @@ const { state, dispatch } = useERP();
   };
 
   const openTransactionList = (menu) => {
+    resetTransactionFormDirty();
     setIsFormReadOnly(false);
     setActiveTransaction(menu);
     setTransactionFormMode((prev) => ({
@@ -3910,6 +3960,10 @@ const selectParty = (
         "Receipt"
       );
     } catch (error) {
+      if (
+        requestId !== paginatedListRequestRef.current["Collection Voucher"] ||
+        activeTransactionRef.current !== "Collection Voucher"
+      ) return [];
       console.error(
         "RECEIPT SAVE/UPDATE ERROR =",
         error
@@ -4321,16 +4375,19 @@ const selectParty = (
     id
   ) => {
     if (!id) {
-      alert(
+      await appAlert(
         "Receipt ID was not found."
       );
       return;
     }
 
-    const confirmed =
-      window.confirm(
-        "Are you sure you want to delete this receipt?"
-      );
+    const confirmed = await appConfirm({
+      type: "danger",
+      title: "Delete receipt?",
+      message: "Are you sure you want to delete this receipt?",
+      confirmText: "Delete Receipt",
+      cancelText: "Cancel",
+    });
 
     if (!confirmed) {
       return;
@@ -4412,19 +4469,26 @@ const selectParty = (
        */
       await loadReceipts();
 
-      alert(
-        "Receipt deleted successfully."
-      );
+      await appAlert({
+        type: "success",
+        title: "Successfully deleted",
+        message: "Receipt deleted successfully.",
+        confirmText: "OK",
+      });
     } catch (error) {
       console.error(
         "Receipt delete error:",
         error
       );
 
-      alert(
-        error.message ||
-        "Unable to delete Receipt."
-      );
+      await appAlert({
+        type: "error",
+        title: "Unable to complete operation",
+        message:
+          error.message ||
+          "Unable to delete Receipt.",
+        confirmText: "OK",
+      });
     }
   };
   // =========================
@@ -4707,7 +4771,7 @@ const editJournal = (journal) => {
 
 const deleteJournal = async (id) => {
   if (!id) return alert("This legacy local Journal Voucher cannot be cancelled on the server.");
-  const reason = window.prompt("Enter Journal Voucher cancellation reason:");
+  const reason = await appPrompt({ title: "Cancel Journal Voucher", message: "Enter Journal Voucher cancellation reason:" });
   if (reason === null) return;
   if (!reason.trim()) return alert("Cancellation reason is required.");
   try {
@@ -4886,7 +4950,7 @@ const resetJournalForm = () => {
       alert("This legacy local payment cannot be cancelled on the server.");
       return;
     }
-    const reason = window.prompt("Enter payment cancellation reason:");
+    const reason = await appPrompt({ title: "Cancel Payment", message: "Enter payment cancellation reason:" });
     if (reason === null) return;
     if (!reason.trim()) {
       alert("Cancellation reason is required.");
@@ -5501,9 +5565,9 @@ const saveChequeBounce =
       }
 
       const confirmed =
-        window.confirm(
+        await appConfirm({ type: "danger", title: "Delete Cheque Bounce?", message:
           "Are you sure you want to delete this Cheque Bounce record?"
-        );
+        });
 
       if (!confirmed) {
         return;
@@ -5918,6 +5982,7 @@ const response = await secureFetch(url, {
       filters =
       pdcDocketAppliedFilters,
     } = {}) => {
+      const requestId = ++paginatedListRequestRef.current["PDC Docket"];
       try {
         const distributorId =
           localStorage.getItem(
@@ -6060,6 +6125,11 @@ const response = await secureFetch(url, {
           );
         }
 
+        if (
+          requestId !== paginatedListRequestRef.current["PDC Docket"] ||
+          activeTransactionRef.current !== "PDC Docket"
+        ) return [];
+
         const rawRecords =
           Array.isArray(
             result.records
@@ -6160,6 +6230,10 @@ const response = await secureFetch(url, {
 
         return mappedRecords;
       } catch (error) {
+        if (
+          requestId !== paginatedListRequestRef.current["PDC Docket"] ||
+          activeTransactionRef.current !== "PDC Docket"
+        ) return [];
         console.error(
           "PDC Docket list load error:",
           error
@@ -6295,6 +6369,7 @@ const response = await secureFetch(url, {
       filters =
       contraAppliedFilters,
     } = {}) => {
+      const requestId = ++paginatedListRequestRef.current.Contra;
       try {
         const distributorId =
           localStorage.getItem(
@@ -6436,6 +6511,11 @@ const response = await secureFetch(url, {
           );
         }
 
+        if (
+          requestId !== paginatedListRequestRef.current.Contra ||
+          activeTransactionRef.current !== "Contra"
+        ) return [];
+
         const rawRecords =
           Array.isArray(
             result.records
@@ -6531,6 +6611,10 @@ const response = await secureFetch(url, {
 
         return mappedRecords;
       } catch (error) {
+        if (
+          requestId !== paginatedListRequestRef.current.Contra ||
+          activeTransactionRef.current !== "Contra"
+        ) return [];
         console.error(
           "Contra list load error:",
           error
@@ -6770,9 +6854,9 @@ setTransactionFormMode((prev) => ({
       }
 
       const confirmed =
-        window.confirm(
+        await appConfirm({ type: "danger", title: "Delete PDC Docket?", message:
           "Are you sure you want to delete this PDC Docket?"
-        );
+        });
 
       if (!confirmed) {
         return;
@@ -7219,9 +7303,9 @@ const editContra = (contra) => {
       }
 
       const confirmed =
-        window.confirm(
+        await appConfirm({ type: "danger", title: "Delete Contra?", message:
           "Are you sure you want to delete this Contra transaction?"
-        );
+        });
 
       if (!confirmed) {
         return;
@@ -7756,6 +7840,7 @@ const response = await secureFetch(
         filters =
         collectionVoucherAppliedFilters,
       } = {}) => {
+        const requestId = ++paginatedListRequestRef.current["Collection Voucher"];
         try {
           const distributorId =
             localStorage.getItem(
@@ -7898,6 +7983,11 @@ const response = await secureFetch(
               "Failed to load Collection Voucher list."
             );
           }
+
+          if (
+            requestId !== paginatedListRequestRef.current["Collection Voucher"] ||
+            activeTransactionRef.current !== "Collection Voucher"
+          ) return [];
 
           const rawRecords =
             Array.isArray(
@@ -8339,9 +8429,9 @@ setTransactionFormMode((prev) => ({
       }
 
       const confirmed =
-        window.confirm(
+        await appConfirm({ type: "danger", title: "Delete Collection Voucher?", message:
           "Are you sure you want to delete this Collection Voucher?"
-        );
+        });
 
       if (!confirmed) {
         return;
@@ -8504,6 +8594,7 @@ setTransactionFormMode((prev) => ({
       search = receiptListSearchDebounced,
       filters = receiptAppliedFilters,
     } = {}) => {
+      const requestId = ++paginatedListRequestRef.current.Receipt;
       try {
         const distributorId =
           localStorage.getItem("distributorId");
@@ -8594,6 +8685,11 @@ setTransactionFormMode((prev) => ({
             "Failed to load Receipt list."
           );
         }
+
+        if (
+          requestId !== paginatedListRequestRef.current.Receipt ||
+          activeTransactionRef.current !== "Receipt"
+        ) return [];
 
         const pagination =
           result.pagination || {};
@@ -8854,6 +8950,10 @@ setTransactionFormMode((prev) => ({
           )
         );
       } catch (error) {
+        if (
+          requestId !== paginatedListRequestRef.current.Receipt ||
+          activeTransactionRef.current !== "Receipt"
+        ) return [];
         console.error(
           "Receipt list load error:",
           error
@@ -9046,6 +9146,7 @@ setTransactionFormMode((prev) => ({
       filters =
       chequeBounceAppliedFilters,
     } = {}) => {
+      const requestId = ++paginatedListRequestRef.current["Cheque Bounce"];
       try {
         const distributorId =
           localStorage.getItem(
@@ -9180,6 +9281,11 @@ setTransactionFormMode((prev) => ({
           );
         }
 
+        if (
+          requestId !== paginatedListRequestRef.current["Cheque Bounce"] ||
+          activeTransactionRef.current !== "Cheque Bounce"
+        ) return [];
+
         const pagination =
           result.pagination || {};
 
@@ -9287,6 +9393,10 @@ setTransactionFormMode((prev) => ({
           )
         );
       } catch (error) {
+        if (
+          requestId !== paginatedListRequestRef.current["Cheque Bounce"] ||
+          activeTransactionRef.current !== "Cheque Bounce"
+        ) return [];
         console.error(
           "Cheque Bounce list load error:",
           error
@@ -10528,9 +10638,15 @@ setTransactionFormMode((prev) => ({
     }
   };
 
-  const verifyPdcCheques = (rows) => {
+  const verifyPdcCheques = async (rows) => {
     const references = rows.map(row => `receipt ${row.receiptNo}, cheque ${row.chequeNo}`).join("\n");
-    const reason = window.prompt(`Confirm that each physical cheque below is in hand and has never been deposited, cleared or returned. Enter the verification reason (at least 8 characters).\n\n${references}`);
+    const reason = await appPrompt({
+      title: "Verify physical cheques",
+      message: `Confirm that each physical cheque below is in hand and has never been deposited, cleared or returned. Enter the verification reason (at least 8 characters).\n\n${references}`,
+      defaultValue: "",
+      cancelText: "Cancel",
+      confirmText: "Verify",
+    });
     if (!reason?.trim()) return;
     return runPdcAction("legacy-cheques/verify", {
       receiptIds: rows.map(row => row.receiptId), confirmedHeld: true, reason,
@@ -10540,8 +10656,14 @@ setTransactionFormMode((prev) => ({
     });
   };
 
-  const presentPdcDocket = (docket) => {
-    const presentedDate = window.prompt("Enter the date this docket was presented to the bank (YYYY-MM-DD).", docket.depositDate || "");
+  const presentPdcDocket = async (docket) => {
+    const presentedDate = await appPrompt({
+      title: "Mark docket as presented",
+      message: "Enter the date this docket was presented to the bank (YYYY-MM-DD).",
+      defaultValue: docket.depositDate || "",
+      cancelText: "Cancel",
+      confirmText: "Continue",
+    });
     if (!presentedDate) return;
     return runPdcAction(`${docket._id}/present`, { presentedDate }, async () => {
       alert("Docket marked as presented.");
@@ -10608,7 +10730,7 @@ setTransactionFormMode((prev) => ({
   // RECEIPT FORM - BILLING STYLE UI
   // ======================================================
   const renderReceiptForm = () => (
-    <div className="receipt-billing-page">
+    <div className="receipt-billing-page" data-erp-editable-form="receipt">
       {/* ================= HEADER ================= */}
       <div className="receipt-billing-topbar">
         <div className="receipt-billing-title-wrap">
@@ -10622,37 +10744,23 @@ setTransactionFormMode((prev) => ({
         <div className="receipt-billing-header-actions">
           <button
             type="button"
-            className="receipt-preview-btn"
-            onClick={() => {
-              alert("Receipt preview will be added here.");
-            }}
-          >
-            👁 Preview
-          </button>
-
-          <button
-            type="button"
             className="receipt-save-main-btn"
-            onClick={saveReceipt}
+            onClick={() => runTransactionSave(saveReceipt)}
+            disabled={transactionSaveBusy}
           >
-            💾 {editReceiptId ? "Update Receipt" : "Save Receipt"}
+            <Save size={14} /> {editReceiptId ? "Update" : "Save"}
           </button>
 
           <button
             type="button"
-            className="receipt-more-btn"
-            title="More options"
+            className="erp-form-cancel-button"
+            disabled={transactionSaveBusy}
+            onClick={() => requestTransactionFormExit(() => {
+              resetReceiptForm();
+              openTransactionList("Receipt");
+            })}
           >
-            ⋮
-          </button>
-
-          <button
-            type="button"
-            className="receipt-close-btn"
-            onClick={() => openTransactionList("Receipt")}
-            title="Close"
-          >
-            ×
+            <X size={14} /> Cancel
           </button>
         </div>
       </div>
@@ -12396,7 +12504,7 @@ setTransactionFormMode((prev) => ({
   // =========================================================
 
   const renderJournalForm = () => (
-    <div className="journal-billing-page voucher-design voucher-journal">
+    <div className="journal-billing-page voucher-design voucher-journal" data-erp-editable-form="journal">
       <div className="journal-billing-card">
 
         {/* ================= TOP HEADER ================= */}
@@ -12787,23 +12895,27 @@ setTransactionFormMode((prev) => ({
         </div>
         <footer className="voucher-form-footer">
           <small>Required fields marked <span>*</span></small>
-          <div className="voucher-footer-actions"><button
-              type="button"
-              className="voucher-secondary-button"
-              onClick={() =>
-                openTransactionList("Journal Voucher")
-              }
-              aria-label="Close Journal Voucher"
-            >
-              Cancel
-            </button>
-<button
+          <div className="voucher-footer-actions">
+            <button
               type="button"
               className="voucher-primary-button"
-              onClick={saveJournalVoucher}
+              onClick={() => runTransactionSave(saveJournalVoucher)}
+              disabled={transactionSaveBusy}
             >
-              Save Journal
-            </button></div>
+              <Save size={14} /> {editJournalId ? "Update" : "Save"}
+            </button>
+            <button
+              type="button"
+              className="voucher-secondary-button erp-form-cancel-button"
+              onClick={() => requestTransactionFormExit(() => {
+                resetJournalForm();
+                openTransactionList("Journal Voucher");
+              })}
+              aria-label="Cancel Journal Voucher"
+            >
+              <X size={14} /> Cancel
+            </button>
+          </div>
         </footer>
       </div>
     </div>
@@ -13664,12 +13776,15 @@ setTransactionFormMode((prev) => ({
 
   // Payment Form
   const renderPaymentForm = () => (
-    <div className="payment-section payment-compact-form">
+    <div className="payment-section payment-compact-form" data-erp-editable-form="payment">
       <header className="payment-compact-header">
         <div className="payment-compact-title"><h2>Payment Voucher</h2><span>New Voucher</span></div>
         <div className="payment-compact-actions">
-          <button type="button" className="payment-compact-save" onClick={savePayment}>&#10003; Save Payment</button>
-          <button type="button" className="payment-compact-close" aria-label="Close payment form" onClick={() => openTransactionList("Payment")}>&times;</button>
+          <button type="button" className="payment-compact-save" onClick={() => runTransactionSave(savePayment)} disabled={transactionSaveBusy}><Save size={14} /> {editPaymentId ? "Update" : "Save"}</button>
+          <button type="button" className="erp-form-cancel-button" aria-label="Cancel payment form" disabled={transactionSaveBusy} onClick={() => requestTransactionFormExit(() => {
+            resetPaymentForm();
+            openTransactionList("Payment");
+          })}><X size={14} /> Cancel</button>
         </div>
       </header>
       <div className="form-section"><div className="section-header">Payment Information</div>
@@ -14575,7 +14690,7 @@ setTransactionFormMode((prev) => ({
   // =========================================================
 
   const renderChequeBounceForm = () => (
-    <div className="cheque-bounce-billing-page">
+    <div className="cheque-bounce-billing-page" data-erp-editable-form="cheque-bounce">
       <div className="cheque-bounce-card">
 
         {/* ================= TOP TITLE BAR ================= */}
@@ -14597,32 +14712,26 @@ setTransactionFormMode((prev) => ({
             <button
               type="button"
               className="cheque-bounce-save-btn"
-              onClick={saveChequeBounce}
+              onClick={() => runTransactionSave(saveChequeBounce)}
+              disabled={transactionSaveBusy}
             >
-              💾{" "}
+              <Save size={14} />{" "}
               {editChequeBounceId
-                ? "Update Cheque Bounce"
-                : "Save Cheque Bounce"}
+                ? "Update"
+                : "Save"}
             </button>
 
             <button
               type="button"
-              className="cheque-bounce-more-btn"
-              aria-label="More options"
-            >
-              ⋮
-            </button>
-
-            <button
-              type="button"
-              className="cheque-bounce-close-btn"
-              aria-label="Close cheque bounce form"
-              onClick={() => {
+              className="erp-form-cancel-button"
+              aria-label="Cancel cheque bounce form"
+              disabled={transactionSaveBusy}
+              onClick={() => requestTransactionFormExit(() => {
                 resetChequeBounceForm();
                 openTransactionList("Cheque Bounce");
-              }}
+              })}
             >
-              ×
+              <X size={14} /> Cancel
             </button>
           </div>
         </div>
@@ -15872,7 +15981,7 @@ setTransactionFormMode((prev) => ({
   // =========================================================
 
   const renderPDCDocketForm = () => (
-    <div className="pdc-billing-page">
+    <div className="pdc-billing-page" data-erp-editable-form="pdc-docket">
       <div className="pdc-billing-card">
 
         {/* ================= TOP HEADER ================= */}
@@ -15894,10 +16003,10 @@ setTransactionFormMode((prev) => ({
             <button
               type="button"
               className="pdc-save-header-btn"
-              onClick={savePDCDocket}
-              disabled={pdcSaving}
+              onClick={() => runTransactionSave(savePDCDocket)}
+              disabled={transactionSaveBusy || pdcSaving}
             >
-              <Save size={18} /> {pdcSaving ? "Saving…" : editPDCDocketId ? "Update PDC" : "Save PDC"}
+              <Save size={18} /> {pdcSaving ? "Saving…" : editPDCDocketId ? "Update" : "Save"}
             </button>
 
             <button
@@ -15912,22 +16021,15 @@ setTransactionFormMode((prev) => ({
 
             <button
               type="button"
-              className="pdc-more-btn"
-              aria-label="More options"
-            >
-              <MoreVertical size={20} />
-            </button>
-
-            <button
-              type="button"
-              className="pdc-close-header-btn"
-              aria-label="Close PDC Docket"
-              onClick={() => {
+              className="erp-form-cancel-button"
+              aria-label="Cancel PDC Docket form"
+              disabled={transactionSaveBusy || pdcSaving}
+              onClick={() => requestTransactionFormExit(() => {
                 resetPDCDocketForm();
                 openTransactionList("PDC Docket");
-              }}
+              })}
             >
-              <X size={20} />
+              <X size={14} /> Cancel
             </button>
           </div>
         </div>
@@ -17279,7 +17381,7 @@ setTransactionFormMode((prev) => ({
   // =========================================================
 
   const renderContraForm = () => (
-    <div className="contra-billing-page voucher-design voucher-contra">
+    <div className="contra-billing-page voucher-design voucher-contra" data-erp-editable-form="contra">
       <div className="contra-billing-card">
 
         {/* ================= TOP HEADER ================= */}
@@ -17288,13 +17390,13 @@ setTransactionFormMode((prev) => ({
           <div className="voucher-breadcrumb">Transactions <span>/</span> Contra Voucher</div>
           <div className="voucher-title-row"><h2>Contra Voucher</h2><span className="voucher-new-badge">{editContraId ? "Edit Voucher" : "New Voucher"}</span></div>
           <div className="contra-header-actions">
-            <button type="button" className="contra-save-header-btn" onClick={saveContra}>
-              &#10003; {editContraId ? "Update Contra" : "Save Contra"}
+            <button type="button" className="contra-save-header-btn" onClick={() => runTransactionSave(saveContra)} disabled={transactionSaveBusy}>
+              <Save size={14} /> {editContraId ? "Update" : "Save"}
             </button>
-            <button type="button" className="contra-close-header-btn" aria-label="Close Contra form" onClick={() => {
+            <button type="button" className="erp-form-cancel-button" aria-label="Cancel Contra form" disabled={transactionSaveBusy} onClick={() => requestTransactionFormExit(() => {
               resetContraForm();
               openTransactionList("Contra");
-            }}>&times;</button>
+            })}><X size={14} /> Cancel</button>
           </div>
           <p>Record cash deposits, withdrawals and bank transfers.</p>
         </header>
@@ -18582,25 +18684,29 @@ setTransactionFormMode((prev) => ({
 
     return (
       <>
-        <div className="master-section collection-voucher-section voucher-design voucher-collection">
+        <div className="master-section collection-voucher-section voucher-design voucher-collection" data-erp-editable-form="collection-voucher">
           <header className="voucher-form-header">
           <div className="voucher-breadcrumb">Transactions <span>/</span> Collection Voucher</div>
           <div className="voucher-title-row"><h2>Collection Voucher</h2><span className="voucher-new-badge">{editCollectionVoucherId ? "Edit" : "New"}</span></div>
-          <div className="voucher-footer-actions"><button
-                type="button" className="voucher-secondary-button"
-                onClick={() => {
-                  resetCollectionVoucherForm();
-                  openTransactionList("Collection Voucher");
-                }}
-              >
-                Cancel
-              </button>
-<button
-                type="button" className="voucher-primary-button"
-                onClick={saveCollectionVoucher}
-              >
-                Save Voucher
-              </button></div>
+          <div className="voucher-footer-actions">
+            <button
+              type="button" className="voucher-primary-button"
+              onClick={() => runTransactionSave(saveCollectionVoucher)}
+              disabled={transactionSaveBusy}
+            >
+              <Save size={14} /> {editCollectionVoucherId ? "Update" : "Save"}
+            </button>
+            <button
+              type="button" className="voucher-secondary-button erp-form-cancel-button"
+              disabled={transactionSaveBusy}
+              onClick={() => requestTransactionFormExit(() => {
+                resetCollectionVoucherForm();
+                openTransactionList("Collection Voucher");
+              })}
+            >
+              <X size={14} /> Cancel
+            </button>
+          </div>
         </header>
           <div className="collection-voucher-card">
             <section className="voucher-collection-details"><h3>Collection details</h3>
@@ -18908,6 +19014,13 @@ setTransactionFormMode((prev) => ({
     <div
       className={`transaction-page ${isFormReadOnly ? "is-form-read-only" : ""} ${activeTransaction === "PDC Docket" && transactionFormMode?.["PDC Docket"] ? "pdc-docket-form-page" : ""}`}
       onClickCapture={(event) => {
+        if (isActiveTransactionForm && !isFormReadOnly) {
+          const button = event.target.closest("button");
+          const descriptor = button && `${button.getAttribute("aria-label") || ""} ${button.title || ""} ${button.textContent || ""}`;
+          if (button && /\b(add row|add product|remove|delete|clear all|add cheque|select all)\b/i.test(descriptor)) {
+            markTransactionFormDirty();
+          }
+        }
         if (event.target.closest("button.edit, [class*='action-button'][class*='edit']")) {
           setIsFormReadOnly(false);
           return;
@@ -18925,6 +19038,9 @@ setTransactionFormMode((prev) => ({
             event.stopPropagation();
           }
         }
+      }}
+      onChangeCapture={() => {
+        if (isActiveTransactionForm && !isFormReadOnly) markTransactionFormDirty();
       }}
       onSubmitCapture={(event) => {
         if (isFormReadOnly) {
@@ -18964,6 +19080,7 @@ setTransactionFormMode((prev) => ({
           : renderCollectionVoucherList())}
       {activeTransaction === "Bank Reconciliation / Unreconciliation" && <BankReconciliation />}
     </div>
+    {transactionFormExitDialog}
       <dialog
         ref={pdcPrintDialog}
         className="pdc-print-preview"

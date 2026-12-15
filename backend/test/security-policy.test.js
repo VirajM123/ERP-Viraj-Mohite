@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import mongoose from "mongoose";
 import jwt from "jsonwebtoken";
 import createSecuritySetupRouter from "../securitySetup.js";
@@ -91,6 +92,30 @@ test("new users receive standard access without sensitive authorities", async (t
 test("tenant header conflicts are rejected", () => {
   assert.equal(hasTenantMismatch({ "x-firm-id": "OTHER" }, { firmId: "F" }), true);
   assert.equal(hasTenantMismatch({ "x-distributor-id": "OTHER" }, { distributorId: "D" }), true);
+});
+
+test("Credit and Debit Note tenant-sensitive routes use authenticated scope", async () => {
+  const serverSource = await readFile(new URL("../server.js", import.meta.url), "utf8");
+  const routeScopes = [
+    '"/api/debit-note"',
+    '"/api/debit-note/list"',
+    '"/api/debit-note/next-no"',
+    '"/api/credit-note/list"',
+    '"/api/credit-note/sales-bill"',
+    '"/api/credit-note/next-bill-no"',
+  ];
+  for (const route of routeScopes) {
+    const start = serverSource.indexOf(route);
+    assert.ok(start >= 0, `Missing route ${route}`);
+  }
+  assert.doesNotMatch(serverSource.slice(
+    serverSource.indexOf('app.delete(\n  "/api/debit-note/:id"'),
+    serverSource.indexOf('app.get(\n  "/api/debit-note/save-status', serverSource.indexOf('app.delete(\n  "/api/debit-note/:id"'))
+  ), /req\.body\.distributorId|req\.query\.distributorId|req\.body\.firmId|req\.query\.firmId/);
+  assert.doesNotMatch(serverSource.slice(
+    serverSource.indexOf('app.delete(\n  "/api/credit-note/:id"'),
+    serverSource.indexOf("// Get Credit Notes list", serverSource.indexOf('app.delete(\n  "/api/credit-note/:id"'))
+  ), /req\.body\.distributorId|req\.query\.distributorId|req\.body\.firmId|req\.query\.firmId/);
 });
 
 test("revoked session tokens are rejected using database session version", async (t) => {

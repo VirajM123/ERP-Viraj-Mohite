@@ -135,8 +135,8 @@ const GSTR1_COLUMNS = {
   ],
   Cdnur: [
     ["SrNo", "SrNo"], ["URType", "UR Type"], ["ReceiptNo", "Inv/Adv Receipt No"], ["ReceiptDate", "Inv/Adv Receipt date"],
-    ["DocumentType", "Document Type"], ["DebitNoteNo", "Drn Vou No"], ["DebitNoteDate", "Drn Vou date"],
-    ["Reason", "Reason For Issuing document"], ["PlaceOfSupply", "Place of Supply"], ["DebitNoteValue", "Drn Value"],
+    ["DocumentType", "Document Type"], ["CreditNoteNo", "Crn Vou No"], ["CreditNoteDate", "Crn Vou date"],
+    ["Reason", "Reason For Issuing document"], ["PlaceOfSupply", "Place of Supply"], ["CreditNoteValue", "Crn Value"],
     ["Rate", "Rate"], ["Taxable", "Taxable"], ["CessAmt", "Cess Amt"], ["PreGST", "PreGST"], ["Narration", "Narration"],
   ],
   HSN: [
@@ -321,8 +321,8 @@ export const buildGstr1Sections = (bills, creditNotes, accountMap, filters = {})
       if (isRegistered(account)) registeredCredits.push(common);
       else unregisteredCredits.push({
         URType: "B2CS", ReceiptNo: common.ReceiptNo, ReceiptDate: common.ReceiptDate, DocumentType: "C",
-        DebitNoteNo: common.CreditNoteNo, DebitNoteDate: common.CreditNoteDate, Reason: common.Reason,
-        PlaceOfSupply: common.PlaceOfSupply, DebitNoteValue: common.CreditNoteValue, Rate: common.Rate,
+        CreditNoteNo: common.CreditNoteNo, CreditNoteDate: common.CreditNoteDate, Reason: common.Reason,
+        PlaceOfSupply: common.PlaceOfSupply, CreditNoteValue: common.CreditNoteValue, Rate: common.Rate,
         Taxable: common.Taxable, CessAmt: common.CessAmt, PreGST: common.PreGST, Narration: common.Narration,
       });
     });
@@ -350,7 +350,7 @@ export const buildGstr1Sections = (bills, creditNotes, accountMap, filters = {})
     section("B2CL", numberRows(addTotalsRow(b2cl, "InvoiceNo", ["Taxable", "CessAmt"]))),
     section("B2CS", numberRows(addTotalsRow([...b2csAggregates.values()], "PlaceOfSupply", ["Taxable", "CessAmt", "IGSTValue", "CGSTValue", "SGSTValue", "DeemedTaxableValue", "MRPValue", "InvoiceValue"]))),
     section("Cdnr", numberRows(addTotalsRow(registeredCredits, "CreditNoteNo", ["Taxable", "CessAmt"]))),
-    section("Cdnur", numberRows(addTotalsRow(unregisteredCredits, "DebitNoteNo", ["Taxable", "CessAmt"]))),
+    section("Cdnur", numberRows(addTotalsRow(unregisteredCredits, "CreditNoteNo", ["Taxable", "CessAmt"]))),
     section("HSN", hsnRows(null)),
     section("Docs", docs),
     section("HSNR", hsnRows(true)),

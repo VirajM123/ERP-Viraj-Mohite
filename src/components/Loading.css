@@ -1,22 +1,49 @@
 .erp-loading-bar {
-  box-sizing: content-box;
-  width: 50px;
-  padding: 8px;
-  aspect-ratio: 1;
+  --erp-spinner-size: 64px;
+  --erp-spinner-thickness: 4px;
+  box-sizing: border-box;
+  width: var(--erp-spinner-size);
+  height: var(--erp-spinner-size);
+  display: inline-block;
+  flex-shrink: 0;
   border-radius: 50%;
-  background: #25b09b;
-  --_m: conic-gradient(#0000 10%, #000), linear-gradient(#000 0 0) content-box;
-  -webkit-mask: var(--_m);
-  mask: var(--_m);
-  -webkit-mask-composite: source-out;
-  mask-composite: subtract;
-  animation: erp-loading-spin 1s infinite linear;
-  flex: none;
+  border: var(--erp-spinner-thickness) solid #e0eeee;
+  border-top-color: #00838c;
+  border-right-color: #57b2b7;
+  animation: erp-gradient-spinner-rotate 850ms linear infinite;
 }
-.erp-loading-bar--inline { width: 14px; padding: 3px; display: inline-block; vertical-align: middle; }
+.erp-loading-bar--inline { --erp-spinner-size: 14px; --erp-spinner-thickness: 2px; display: inline-block; vertical-align: middle; }
+@supports ((background: conic-gradient(red, blue)) and (mask: radial-gradient(transparent, black))) {
+  .erp-loading-bar, .erp-gradient-spinner {
+    border: 0;
+    background: conic-gradient(from 0deg, #e0eeee 0deg, #b8dddd 90deg, #57b2b7 200deg, #00838c 360deg);
+    -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - var(--erp-spinner-thickness)), #000 calc(100% - var(--erp-spinner-thickness) + 1px));
+    mask: radial-gradient(farthest-side, transparent calc(100% - var(--erp-spinner-thickness)), #000 calc(100% - var(--erp-spinner-thickness) + 1px));
+  }
+}
+.erp-gradient-spinner {
+  --erp-spinner-size: 32px;
+  --erp-spinner-thickness: 4px;
+  display: inline-block;
+  width: var(--erp-spinner-size);
+  height: var(--erp-spinner-size);
+  flex-shrink: 0;
+  box-sizing: border-box;
+  border-radius: 50%;
+  border: var(--erp-spinner-thickness) solid #e0eeee;
+  border-top-color: #00838c;
+  border-right-color: #57b2b7;
+  animation: erp-gradient-spinner-rotate 850ms linear infinite;
+}
+.erp-gradient-spinner--xsmall { --erp-spinner-size: 14px; --erp-spinner-thickness: 2px; }
+.erp-gradient-spinner--small { --erp-spinner-size: 20px; --erp-spinner-thickness: 2px; }
+.erp-gradient-spinner--medium { --erp-spinner-size: 32px; --erp-spinner-thickness: 4px; }
+.erp-gradient-spinner--large { --erp-spinner-size: 48px; --erp-spinner-thickness: 4px; }
+.erp-gradient-spinner--module { --erp-spinner-size: 64px; --erp-spinner-thickness: 4px; }
+@keyframes erp-gradient-spinner-rotate { to { transform: rotate(360deg); } }
 .erp-loading-state { position: fixed; inset: 0; z-index: 10000; background: rgba(239, 244, 248, .94); display: flex; align-items: center; justify-content: center; padding: 24px; pointer-events: none; }
 @keyframes erp-loading-spin { to { transform: rotate(1turn); } }
-@media (prefers-reduced-motion: reduce) { .erp-loading-bar { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .erp-loading-bar, .erp-gradient-spinner { animation: none; } }
 
 /* Brief feedback for existing notifications and transient surfaces. */
 @media (prefers-reduced-motion: no-preference) {

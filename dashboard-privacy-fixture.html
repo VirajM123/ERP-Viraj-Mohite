@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Dashboard privacy fixture</title>
+    <link rel="stylesheet" href="/src/DashboardMockup.css" />
+  </head>
+  <body>
+    <div class="dashboard-container">
+      <div class="main-content"><div class="content-body"><div id="root"></div></div></div>
+    </div>
+    <script type="module">
+      import React from "react";
+      import { createRoot } from "react-dom/client";
+      import DashboardHome from "/src/DashboardHome.jsx";
+      createRoot(document.getElementById("root")).render(
+        React.createElement(DashboardHome, {
+          userName: "Fixture User",
+          firmName: "Fixture Firm",
+          accountCount: 10,
+          itemCount: 25,
+          onQuickAction: (action) => { document.body.dataset.lastAction = action; },
+        })
+      );
+    </script>
+  </body>
+</html>

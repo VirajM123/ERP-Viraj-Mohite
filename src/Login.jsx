@@ -23,6 +23,10 @@ import loginOfficeHero from "./assets/images/login-office-hero.png";
 import { API_URL } from "./api/config";
 import { businessDateIST } from "./utils/businessDate";
 import { notifyLoadingEnd, notifyLoadingStart } from "./api/client";
+import { appAlert } from "./components/dialogService";
+import { isBusinessSuccessMessage } from "./components/successFeedback";
+
+const alert = (message) => appAlert({ type: isBusinessSuccessMessage(message) ? "success" : "information", title: isBusinessSuccessMessage(message) ? "Successfully completed" : "Information", message: String(message || ""), confirmText: "OK" });
 
 
 const getTodayDate = () => {
@@ -170,16 +174,21 @@ const Login = ({ onLoginSuccess }) => {
     try {
       setLoadingFirms(true);
 
-      const response = await fetch(`${API_URL}/login/firms`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          userName,
-          password,
-        }),
-      });
+      let response;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        response = await fetch(`${API_URL}/login/firms`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            userName,
+            password,
+          }),
+        });
+        if (![502, 503, 504].includes(response.status) || attempt === 1) break;
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
 
       const result = await response.json();
 
@@ -968,7 +977,7 @@ await loadMyPermissions(
                         name="firmId"
                         value={formData.firmId}
                         onChange={handleChange}
-                        required
+                        required={mode === "login" && firmsLoaded && registeredFirms.length > 1}
                         disabled={
                           loadingFirms ||
                           !formData.userName.trim() ||

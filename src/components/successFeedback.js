@@ -1,6 +1,7 @@
 const SUCCESS_WORDS = /\b(?:saved|created|updated|posted|completed|successful(?:ly)?|corrected|reposted)\b/i;
-const FAILURE_WORDS = /\b(?:fail(?:ed|ure)?|error|unable|could not|cannot|can't|invalid|required|denied|expired|not found|insufficient|already exists|not saved)\b/i;
+const FAILURE_WORDS = /\b(?:fail(?:ed|ure)?|error|unable|could not|cannot|can't|invalid|required|denied|expired|not found|insufficient|already exists|not saved|not deleted|not removed|not reversed|not imported|not cancelled)\b/i;
 const DELETE_WORDS = /\b(?:delete(?:d)?|remove(?:d)?)\b/i;
+const BUSINESS_SUCCESS_WORDS = /\b(?:saved|created|updated|posted|completed|successful(?:ly)?|corrected|reposted|deleted|removed|reversed|imported|cancelled|verified|presented)\b/i;
 
 let lastMessage = "";
 let lastShownAt = 0;
@@ -15,6 +16,12 @@ export const isSaveSuccessMessage = (message) => {
   return Boolean(text) && SUCCESS_WORDS.test(text) && !FAILURE_WORDS.test(text) && !DELETE_WORDS.test(text);
 };
 
+export const isBusinessSuccessMessage = (message) => {
+  const text = String(message || "").trim();
+  return Boolean(text) && BUSINESS_SUCCESS_WORDS.test(text) && !FAILURE_WORDS.test(text);
+};
+
+
 export function showSuccessNotice(message) {
   const text = String(message || "").trim();
   if (!text) return;
@@ -28,19 +35,4 @@ export function showSuccessNotice(message) {
   lastMessage = normalized;
   lastShownAt = now;
   window.dispatchEvent(new CustomEvent("erp:success-notice", { detail: { message: text } }));
-}
-
-export function installSuccessAlertBridge() {
-  if (typeof window === "undefined" || window.__erpSuccessAlertBridgeInstalled) return;
-
-  const nativeAlert = window.alert.bind(window);
-  window.__erpSuccessAlertBridgeInstalled = true;
-
-  window.alert = (message) => {
-    if (isSaveSuccessMessage(message)) {
-      showSuccessNotice(message);
-      return undefined;
-    }
-    return nativeAlert(message);
-  };
 }

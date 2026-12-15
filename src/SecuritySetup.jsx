@@ -3,6 +3,10 @@ import { ShieldCheck, RefreshCw, Save, Info, Crown, Folder, Building2 } from "lu
 import "./SecuritySetup.css";
 import { API_URL } from "./api/config";
 import { authenticatedFetch, isTrustedApiDestination } from "./api/client";
+import { appAlert } from "./components/dialogService";
+import { isBusinessSuccessMessage } from "./components/successFeedback";
+
+const alert = (message) => appAlert({ type: isBusinessSuccessMessage(message) ? "success" : "information", title: isBusinessSuccessMessage(message) ? "Successfully completed" : "Information", message: String(message || ""), confirmText: "OK" });
 
 /* =========================================================
    API CONFIGURATION

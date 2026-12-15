@@ -18,6 +18,17 @@
 .account-opening-dialog input[type=number] { min-width: 110px; }
 .account-opening-icon { display: inline-flex; padding: 6px; border: 0; border-radius: 4px; background: transparent; color: #64748b; cursor: pointer; }
 .account-opening-icon:hover { background: #eef2ff; color: #3348c9; }
+.account-opening-dialog .account-opening-icon.grid-row-delete-button {
+  width:28px;
+  height:28px;
+  min-width:28px;
+  min-height:28px;
+  padding:0;
+  border:1px solid #dc2626;
+  border-radius:6px;
+  background:#fff;
+  color:#dc2626;
+}
 .account-opening-dialog .account-opening-empty { padding: 22px; }
 .account-opening-totals { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 18px; font-size: 12px; }
 .account-opening-totals strong { display: block; margin-top: 5px; font-size: 14px; }

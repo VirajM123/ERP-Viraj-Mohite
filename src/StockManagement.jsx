@@ -6,8 +6,17 @@ import { secureFetch } from "./SecuritySetup";
 import "./SalesInvoiceListModern.css";
 import "./StockManagement.css";
 import VisualActivity from "./components/VisualActivity";
+import { useFormExitGuard } from "./components/UnsavedChangesDialog";
+import { appAlert, appConfirm } from "./components/dialogService";
+import { isBusinessSuccessMessage } from "./components/successFeedback";
 
 const today = () => new Date().toISOString().slice(0, 10);
+const alert = (message) => appAlert({
+  type: isBusinessSuccessMessage(message) ? "success" : "information",
+  title: isBusinessSuccessMessage(message) ? "Successfully completed" : "Information",
+  message: String(message || ""),
+  confirmText: "OK",
+});
 const requestId = () => globalThis.crypto?.randomUUID?.() || `stock-${Date.now()}-${Math.random()}`;
 const num = (value) => Number.isFinite(Number(value)) ? Number(value) : 0;
 const text = (value) => String(value ?? "").trim();
@@ -65,6 +74,10 @@ export default function StockManagement({ mode, view = "list", products = [], go
   const [listSearch, setListSearch] = useState("");
   const [entryMode, setEntryMode] = useState("create");
   const [editingAdjustment, setEditingAdjustment] = useState(null);
+  const { markDirty, resetDirty, requestCancel, dialog } = useFormExitGuard();
+  useEffect(() => {
+    resetDirty();
+  }, [mode, view, entryMode, editingAdjustment?._id, resetDirty]);
   const [deletingId, setDeletingId] = useState("");
   const tenantDistributorId = localStorage.getItem("distributorId") || "";
   const tenantFirmId = localStorage.getItem("firmId") || "";
@@ -221,6 +234,7 @@ export default function StockManagement({ mode, view = "list", products = [], go
   };
 
   const chooseProduct = (product, batch, isNew) => {
+    if (!isReadOnly) markDirty();
     const code = productCode(product);
     const name = productName(product);
     setSelectedBatch(batch);
@@ -293,7 +307,10 @@ export default function StockManagement({ mode, view = "list", products = [], go
     }
   };
 
-  const update = (field, value) => setForm((previous) => ({ ...previous, [field]: value }));
+  const update = (field, value) => {
+    if (!isReadOnly) markDirty();
+    setForm((previous) => ({ ...previous, [field]: value }));
+  };
   const quantity = num(form.quantity);
   const freeQuantity = num(form.freeQuantity);
   const totalQuantity = quantity + freeQuantity;
@@ -311,6 +328,7 @@ export default function StockManagement({ mode, view = "list", products = [], go
   const grossAmount = quantity * num(form.purchaseRate);
 
   const clearCurrentRow = () => {
+    if (!isReadOnly) markDirty();
     setForm((previous) => ({ ...previous, requestId: requestId(), productCode: "", productName: "", unit: "PCS", batch: ".", manufacturingDate: "", expiryDate: "", mrp: "", purchaseRate: "", salesRate: "", quantity: "", freeQuantity: "", boxPack: "1", inBoxPack: "1" }));
     setSearchText("");
     setSelectedBatch(null);
@@ -322,6 +340,7 @@ export default function StockManagement({ mode, view = "list", products = [], go
   const addRow = () => {
     if (!form.productCode || totalQuantity <= 0) return alert("Select a product and enter Qty or Free Qty before adding a row.");
     if (!isStockIn && !selectedBatch) return alert("Select an existing batch before adding a row.");
+    markDirty();
     setQueuedRows((previous) => [...previous, { ...form, selectedBatch }]);
     clearCurrentRow();
   };
@@ -422,7 +441,15 @@ export default function StockManagement({ mode, view = "list", products = [], go
 
   const deleteAdjustment = async (row) => {
     const entryId = text(row?._id);
-    if (!entryId || !window.confirm(`Delete ${row.VoucherNo || "this stock entry"}? The stock balance will be reversed.`)) return;
+    if (!entryId) return;
+    const confirmed = await appConfirm({
+      type: "danger",
+      title: "Delete stock entry?",
+      message: `Delete ${row.VoucherNo || "this stock entry"}? The stock balance will be reversed.`,
+      confirmText: "Delete Entry",
+      cancelText: "Cancel",
+    });
+    if (!confirmed) return;
 
     setDeletingId(entryId);
     try {
@@ -550,8 +577,18 @@ export default function StockManagement({ mode, view = "list", products = [], go
   const entryBadge = entryMode === "view" ? "View Only" : entryMode === "edit" ? "Edit Entry" : "New Entry";
 
   return (
-    <div className="sales-billing-page stock-adjustment-page stock-in-entry-page"><div className="sales-billing-card">
-      <div className="sales-billing-page-header"><div className="sales-billing-title-wrapper"><div><h2 className="sales-billing-title">{entryMode === "create" ? title : entryTitle}</h2></div><span className="sales-billing-status-badge">{entryBadge}</span></div><div className="sales-billing-header-actions">{!isReadOnly && <button type="button" className="billing-action-button billing-save-button" onClick={save} disabled={saving}><Save size={15} />{saving ? <><span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true" /> Saving...</> : entryMode === "edit" ? "Update" : "Save"}</button>}<button type="button" className="billing-close-button" onClick={onCloseForm} aria-label="Close"><X size={18} /><span>Close</span></button></div></div>
+    <div className="sales-billing-page stock-adjustment-page stock-in-entry-page" onChangeCapture={() => { if (!isReadOnly) markDirty(); }} onClickCapture={(event) => {
+      if (isReadOnly) return;
+      const button = event.target.closest("button");
+      if (button && /\b(add row|add product|remove|delete|clear all)\b/i.test(`${button.textContent || ""} ${button.title || ""} ${button.getAttribute("aria-label") || ""}`)) markDirty();
+    }}><div className="sales-billing-card">
+      <div className="sales-billing-page-header"><div className="sales-billing-title-wrapper"><div><h2 className="sales-billing-title">{entryMode === "create" ? title : entryTitle}</h2></div><span className="sales-billing-status-badge">{entryBadge}</span></div><div className="sales-billing-header-actions">{!isReadOnly && <button type="button" className="billing-action-button billing-save-button" onClick={save} disabled={saving}><Save size={15} />{saving ? <><span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true" /> Saving...</> : entryMode === "edit" ? "Update" : "Save"}</button>}<button type="button" className="erp-form-cancel-button" onClick={() => requestCancel(() => {
+        resetDirty();
+        resetForm();
+        setEntryMode("create");
+        setEditingAdjustment(null);
+        onCloseForm?.();
+      }, { saving: saving || savingRef.current })} disabled={saving || savingRef.current} aria-label="Cancel stock entry"><X size={14} />Cancel</button></div></div>
 
       <section className="billing-form-section billing-header-section"><div className="billing-section-heading"><div className="billing-section-title"><h3>Stock Header</h3></div><div className="billing-header-information"><span>Type: <strong>{title}</strong></span></div></div><div className="billing-header-fields stock-header-fields">
         <div className="billing-field"><label>Voucher Date <span>*</span></label><input className="billing-control" type="date" value={form.voucherDate} readOnly={isReadOnly} onChange={(event) => update("voucherDate", event.target.value)} /></div>
@@ -595,6 +632,7 @@ export default function StockManagement({ mode, view = "list", products = [], go
         </div>
       </div>, document.body
     )}
+    {dialog}
     </div>
   );
 }

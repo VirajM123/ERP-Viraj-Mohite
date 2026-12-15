@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ERP dialog interaction fixture</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import React, { useState } from "react";
+      import { createRoot } from "react-dom/client";
+      import { useFormExitGuard } from "/src/components/UnsavedChangesDialog.jsx";
+      import AppDialog from "/src/components/AppDialog.jsx";
+      import { appAlert, appConfirm } from "/src/components/dialogService.js";
+      import { isBusinessSuccessMessage } from "/src/components/successFeedback.js";
+      import AccountOpeningTransactions from "/src/AccountOpeningTransactions.jsx";
+      import AccountCompanyAreaMappings from "/src/AccountCompanyAreaMappings.jsx";
+
+      const h = React.createElement;
+      function Fixture() {
+        const { markDirty, resetDirty, requestCancel, dialog } = useFormExitGuard();
+        const [screen, setScreen] = useState("form");
+        const [value, setValue] = useState("original");
+        const [mutations, setMutations] = useState(0);
+        const cancel = () => requestCancel(() => {
+          setScreen("list");
+          setValue("original");
+        });
+        const reopen = () => {
+          resetDirty();
+          setValue("original");
+          setScreen("form");
+        };
+        return h(React.Fragment, null,
+          h("main", { id: "fixture-state", "data-screen": screen, "data-mutations": mutations },
+            screen === "form" ? h("section", null,
+              h("label", null, "Fixture field", h("input", {
+                id: "fixture-input", value,
+                onChange: (event) => { setValue(event.target.value); markDirty(); },
+              })),
+              h("button", { id: "cancel", type: "button", onClick: cancel }, "Cancel"),
+              h("button", { id: "confirm-cancel", type: "button", onClick: async () => {
+                if (await appConfirm({ type: "danger", title: "Delete fixture?", message: "This action cannot be undone!", confirmText: "Delete" })) {
+                  setMutations((count) => count + 1);
+                }
+              } }, "Confirm mutation"),
+              h("button", { id: "show-success", type: "button", onClick: () => appAlert({ type: "success", title: "Saved", message: "Fixture saved successfully." }) }, "Show success"),
+              h("button", { id: "show-error", type: "button", onClick: () => appAlert({ type: "error", title: "Error", message: "Fixture failed." }) }, "Show error"),
+              h("button", { id: "mock-save-success", type: "button", onClick: async () => {
+                const response = { ok: true, json: async () => ({ success: true, message: "Fixture saved successfully." }) };
+                const result = await response.json();
+                if (response.ok && result.success) appAlert({ type: isBusinessSuccessMessage(result.message) ? "success" : "information", title: "Successfully completed", message: result.message });
+              } }, "Mock successful save"),
+              h("button", { id: "mock-save-failure", type: "button", onClick: async () => {
+                const response = { ok: true, json: async () => ({ success: false, message: "Fixture save failed." }) };
+                const result = await response.json();
+                if (!response.ok || !result.success) appAlert({ type: "error", title: "Save failed", message: result.message });
+              } }, "Mock failed save"),
+            ) : h("section", null,
+              h("p", { id: "list-screen" }, "Fixture list"),
+              h("button", { id: "reopen", type: "button", onClick: reopen }, "Reopen form"),
+            ),
+          ),
+          h(AccountOpeningTransactions, {
+            account: { accountCode: "FIXTURE", accountName: "Fixture account", openingDate: "2026-01-01", openingTransactions: [] },
+            accountId: null, onApply: () => {},
+          }),
+          h(AccountCompanyAreaMappings, {
+            account: { accountCode: "FIXTURE", accountName: "Fixture account", companyAreaMappings: [] },
+            accountId: null, companies: [{ companyCode: "A", companyName: "Alpha" }],
+            areas: [{ areaCode: "N", areaName: "North" }], apiUrl: "", secureFetch: async () => { throw new Error("Unexpected network call"); }, onApply: () => {},
+          }),
+          dialog,
+          h(AppDialog),
+        );
+      }
+      createRoot(document.getElementById("root")).render(h(Fixture));
+    </script>
+  </body>
+</html>

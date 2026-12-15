@@ -82,23 +82,27 @@ export default function ImportData({ onClose }) {
   const inputRef = useRef(null); const importIdempotencyKey = useRef(crypto.randomUUID()); const activeConfig = config[entryType]; const transactionImport = desktopTransactionImports[entryType];
   const firmQuery = new URLSearchParams({ distributorId: localStorage.getItem("distributorId") || "", firmId: localStorage.getItem("firmId") || "" });
 
-  useEffect(() => { (async () => {
-    try {
-      const companyRes = await fetch(`${API_URL}/companies?${firmQuery}`, { headers: sessionHeaders() });
-      const companyData = await companyRes.json();
-      if (!companyRes.ok) throw new Error(companyData.message || "Unable to load companies");
-      setCompanies(companyData.companies || []);
-    } catch (error) { setNotice(error.message); }
-
-    try {
-      const typeRes = await fetch(`${API_URL}/import/types`, { headers: sessionHeaders() });
-      const typeData = await typeRes.json();
-      if (!typeRes.ok) throw new Error(typeData.message || "Unable to load import types");
-      const transactionTypes = Object.entries(desktopTransactionImports).map(([value, item]) => ({ value, label: item.label }));
-      const transactionConfig = Object.fromEntries(Object.entries(desktopTransactionImports).map(([value, item]) => [value, { ...item, transaction: true, sampleFileName: `${value}_Sample.xlsx`, columns: transactionColumns.map((excel) => ({ excel, required: true, type: excel === "Number" || excel === "Amount" ? "number" : "string" })) }]));
-      setTypes([...(typeData.importTypes || []), ...transactionTypes]); setConfig({ ...(typeData.config || {}), ...transactionConfig });
-    } catch (error) { setNotice((previous) => previous || error.message); }
-  })(); }, []);
+  useEffect(() => {
+    const loadCompanies = async () => {
+      try {
+        const companyRes = await fetch(`${API_URL}/companies?${firmQuery}`, { headers: sessionHeaders() });
+        const companyData = await companyRes.json();
+        if (!companyRes.ok) throw new Error(companyData.message || "Unable to load companies");
+        setCompanies(companyData.companies || []);
+      } catch (error) { setNotice(error.message); }
+    };
+    const loadTypes = async () => {
+      try {
+        const typeRes = await fetch(`${API_URL}/import/types`, { headers: sessionHeaders() });
+        const typeData = await typeRes.json();
+        if (!typeRes.ok) throw new Error(typeData.message || "Unable to load import types");
+        const transactionTypes = Object.entries(desktopTransactionImports).map(([value, item]) => ({ value, label: item.label }));
+        const transactionConfig = Object.fromEntries(Object.entries(desktopTransactionImports).map(([value, item]) => [value, { ...item, transaction: true, sampleFileName: `${value}_Sample.xlsx`, columns: transactionColumns.map((excel) => ({ excel, required: true, type: excel === "Number" || excel === "Amount" ? "number" : "string" })) }]));
+        setTypes([...(typeData.importTypes || []), ...transactionTypes]); setConfig({ ...(typeData.config || {}), ...transactionConfig });
+      } catch (error) { setNotice((previous) => previous || error.message); }
+    };
+    void Promise.all([loadCompanies(), loadTypes()]);
+  }, []);
 
   useEffect(() => { setGodown(""); if (!company) { setGodowns([]); return; }
     (async () => { try { const response = await fetch(`${API_URL}/godowns?${firmQuery}`, { headers: sessionHeaders() }); const data = await response.json(); if (!response.ok) throw new Error(data.message); setGodowns(data.godowns || []); } catch (error) { setNotice(error.message); } })();
