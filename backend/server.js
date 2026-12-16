@@ -54,6 +54,7 @@ import { commitTransactionReliably, runRetryableTransaction } from "./transactio
 import { createMfaRouter, issueMfaChallenge, mfaMandatory } from "./mfa.js";
 import { purchaseSupplierFilter } from "./purchaseSupplier.js";
 import { saveEInvoiceJson } from "./einvoiceJsonFiles.js";
+import { buildEInvoiceCandidateQuery } from "./einvoiceFilters.js";
 import { observeRequest } from "./observability.js";
 import {
   getCreditNoteReportValues,
@@ -13729,6 +13730,32 @@ app.get(
   },
 );
 app.get(
+  "/api/sales/einvoice-filter-options",
+  ensureConnection,
+  securityRouter.authorizeRequest("SALES", "SALES_BILLING", "view"),
+  async (req, res) => {
+    const distributorId = String(req.query.distributorId || "").trim();
+    const firmId = String(req.query.firmId || "").trim();
+    if (!distributorId || !firmId || distributorId !== req.auth.distributorId || firmId !== req.auth.firmId) return res.status(403).json({ success: false, message: "Invalid firm selection." });
+    try {
+      const scope = { distributorId, firmId };
+      const loadSeries = String(req.query.loadSeries || "").trim();
+      if (loadSeries.length > 40) return res.status(400).json({ success: false, message: "Invalid load series." });
+      const loadScope = { DistributorId: distributorId, FirmId: firmId, IsCancelled: { $ne: true } };
+      const [seriesRows, billSeries] = await Promise.all([
+        loadSeries ? LoadHeader.distinct("LoadNo", { ...loadScope, LoadSeries: loadSeries }) : LoadHeader.distinct("LoadSeries", loadScope),
+        SalesHeader.distinct("BillSeries", { ...scope, isActive: { $ne: false }, IsBillCancelled: { $ne: true }, SalesEntryType: { $ne: "COUNTER_SALES" }, ...(req.auth.role === "SALESMAN" ? { SalesmanCode: req.auth.salesmanCode || "__UNASSIGNED__" } : {}) }),
+      ]);
+      const loadNumbers = loadSeries ? [...new Set(seriesRows.map(Number).filter((value) => Number.isSafeInteger(value) && value > 0))].sort((a, b) => a - b) : [];
+      const loadSeriesList = loadSeries ? [loadSeries] : seriesRows.filter(Boolean).sort();
+      return res.json({ success: true, loadSeries: loadSeriesList, loadNumbers, billSeries: billSeries.filter(Boolean).sort() });
+    } catch (error) {
+      console.error("E-Invoice filter options error:", error);
+      return res.status(500).json({ success: false, message: "Could not load E-Invoice filter options." });
+    }
+  },
+);
+app.get(
   "/api/sales/einvoice-candidates",
   ensureConnection,
   securityRouter.authorizeRequest("SALES", "SALES_BILLING", "view"),
@@ -13745,36 +13772,25 @@ app.get(
       if ((fromDate && !/^\d{4}-\d{2}-\d{2}$/.test(fromDate)) || (toDate && !/^\d{4}-\d{2}-\d{2}$/.test(toDate)) || (fromDate && toDate && fromDate > toDate)) {
         return res.status(400).json({ success: false, message: "Invalid invoice date range." });
       }
-      const minimumAmount = Number(req.query.minimumAmount || 0);
-      const loadNo = Number(req.query.loadNo || 0);
-      const startNo = Number(req.query.startNo || 0);
-      const endNo = Number(req.query.endNo || 0);
-      if (![minimumAmount, loadNo, startNo, endNo].every(Number.isFinite)) {
-        return res.status(400).json({ success: false, message: "Invalid invoice filter." });
-      }
-      const level = String(req.query.level || "Load Wise");
-      const series = String(req.query.series || "").trim();
-      const salesFilter = { ...scope, isActive: { $ne: false }, IsBillCancelled: { $ne: true }, SalesEntryType: { $ne: "COUNTER_SALES" }, ...(req.auth.role === "SALESMAN" ? { SalesmanCode: req.auth.salesmanCode || "__UNASSIGNED__" } : {}) };
-      salesFilter.$expr = { $eq: [{ $trim: { input: { $ifNull: ["$IRNNo", ""] } } }, ""] };
-      if (fromDate || toDate) salesFilter.BillDate = { ...(fromDate ? { $gte: fromDate } : {}), ...(toDate ? { $lte: toDate } : {}) };
-      if (minimumAmount > 0) salesFilter.NetAmount = { $gte: minimumAmount };
+      let candidateQuery;
+      try { candidateQuery = buildEInvoiceCandidateQuery(req.query, scope, req.auth); }
+      catch (error) { return res.status(400).json({ success: false, message: error.message }); }
+      const { filter: salesFilter, level, series, loadNo, page, pageSize } = candidateQuery;
       if (level === "Load Wise") {
-        if (series) salesFilter.LoadSeries = series;
-        if (loadNo) salesFilter.LoadNo = loadNo;
-      } else if (level === "Bill Wise") {
-        if (series) salesFilter.BillSeries = series;
-        if (startNo || endNo) salesFilter.BillNo = { ...(startNo ? { $gte: startNo } : {}), ...(endNo ? { $lte: endNo } : {}) };
+        const load = await LoadHeader.exists({ DistributorId: distributorId, FirmId: firmId, LoadSeries: series, LoadNo: loadNo, IsCancelled: { $ne: true } });
+        if (!load) return res.status(400).json({ success: false, message: "Selected load does not exist for this firm." });
       }
       const [sales, firm] = await Promise.all([
         SalesHeader.find(salesFilter)
-          .select("BillDate BillSeries BillNo LoadSeries LoadNo PartyCode PartyName NetAmount IRNNo EwayBillNo AckNo")
-          .sort({ BillDate: 1, BillNo: 1 }).lean(),
+          .select("BillDate BillSeries BillNo LoadSeries LoadNo PartyCode PartyName TaxableValue CGSTAmount SGSTAmount IGSTAmount NetAmount IRNNo EwayBillNo AckNo")
+          .sort({ BillDate: 1, BillSeries: 1, BillNo: 1, _id: 1 }).skip((page - 1) * pageSize).limit(pageSize).lean(),
         Register.findOne({ ...scope, isActive: { $ne: false } }).select("firmCode firmName address1 address2 city pinCode state phoneNo mobileNo email gstNo").lean(),
       ]);
+      const total = await SalesHeader.countDocuments(salesFilter);
       const codes = [...new Set(sales.map((bill) => bill.PartyCode).filter(Boolean))];
       const accounts = await Account.find({ ...scope, accountCode: { $in: codes } }).select("accountCode gstNo").lean();
       const parties = Object.fromEntries(accounts.map((account) => [account.accountCode, account]));
-      return res.json({ success: true, sales, firm, parties });
+      return res.json({ success: true, sales, firm, parties, total, page, pageSize, totalPages: Math.ceil(total / pageSize) });
     } catch (error) {
       console.error("E-Invoice candidates error:", error);
       return res.status(500).json({ success: false, message: "Could not load E-Invoice records." });
@@ -13793,7 +13809,7 @@ app.post(
         return res.status(400).json({ success: false, message: "Select valid invoices (maximum 500 at a time)." });
       }
       const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
-      const sales = await SalesHeader.find({ ...scope, _id: { $in: ids }, isActive: { $ne: false }, IsBillCancelled: { $ne: true }, SalesEntryType: { $ne: "COUNTER_SALES" }, ...(req.auth.role === "SALESMAN" ? { SalesmanCode: req.auth.salesmanCode || "__UNASSIGNED__" } : {}) }).lean();
+      const sales = await SalesHeader.find({ ...scope, _id: { $in: ids }, isActive: { $ne: false }, IsBillCancelled: { $ne: true }, IsCancelled: { $ne: true }, BillStatus: { $not: /^cancelled$/i }, SalesEntryType: { $ne: "COUNTER_SALES" }, $expr: { $eq: [{ $trim: { input: { $ifNull: ["$IRNNo", ""] } } }, ""] }, ...(req.auth.role === "SALESMAN" ? { SalesmanCode: req.auth.salesmanCode || "__UNASSIGNED__" } : {}) }).lean();
       if (sales.length !== new Set(ids.map(String)).size) {
         return res.status(404).json({ success: false, message: "One or more selected invoices are unavailable. Reload the list." });
       }

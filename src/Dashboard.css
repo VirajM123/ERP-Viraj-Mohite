@@ -21016,7 +21016,7 @@ body
 @media print {
   @page print-load {
     size: A4 portrait;
-    margin: 5mm;
+    margin: 4mm;
   }
 
   body:has(#print-load-content) * {
@@ -21063,10 +21063,17 @@ body
 
   .print-load-document-page {
     page: print-load;
-    width: 200mm !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
     margin: 0 !important;
     padding: 0 !important;
     box-shadow: none !important;
+  }
+
+  .print-load-document-header h1 {
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
 
   .print-load-document-table {

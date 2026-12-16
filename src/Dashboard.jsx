@@ -4646,7 +4646,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     };
 
     const uniqueInvoice = (copyNumber) => {
-      const hasPaymentQr = showBankDetails && bankQrCode;
+      const hasPaymentQr = Boolean(bankQrCode);
       const productsPerPage = hasPaymentQr ? 7 : 5;
       const itemPages = Array.from(
         { length: Math.max(1, Math.ceil(visibleItems.length / productsPerPage)) },
@@ -4661,16 +4661,17 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
               <div class="unique-address">${joinAddress(firmAddressLines)}</div>
               <div>State : ${text(firmState)} &nbsp; State Code: ${text(firmStateCode)}</div>
               <div>Ph : ${text([firmPhone, firmMobile].filter(Boolean).join(' / '))}</div>
+              <div>FIRM GSTIN ${text(firmGstNo)}</div>
             </section>
             <section class="unique-meta">
               <strong>TAX-INVOICE</strong>
               <div><span>INVOICE NO</span><span>:</span><span>${text(`${billSeries || ""}${billNo || ""}`)}</span></div>
               <div><span>INVOICE DATE</span><span>:</span><span>${text(formatInvoiceDate(billDate))}</span></div>
               <div><span>BEAT</span><span>:</span><span>${text(areaName)}</span></div>
+              <div><span>Salesman</span><span>:</span><span>${text(salesmanName)} ${text(salesmanMobile, "")}</span></div>
               ${itemPages.length > 1 ? `<div><span>PAGE</span><span>:</span><span>${pageIndex + 1} / ${itemPages.length}</span></div>` : ""}
             </section>
           </header>
-          <div class="unique-firm-gstin">FIRM GSTIN ${text(firmGstNo)}</div>
           <section class="unique-party">
             <div class="unique-party-card">
               <div>Details of Receiver (Billed to)</div>
@@ -4689,7 +4690,6 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
               <div><b>GSTIN/UNIQUE ID : ${text(consigneeGstNo)}</b></div>
             </div>
           </section>
-          <div class="unique-salesman"><b>Salesman:</b> ${text(salesmanName)} ${text(salesmanMobile, "")}</div>
           <section class="unique-items">
             <table>
               <colgroup>
@@ -4720,7 +4720,6 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
               <div><span>TCS :</span><span>${money(tcsAmount)}</span></div>
               <div class="unique-net-total"><strong>NET AMOUNT</strong><strong>${money(netAmount)}</strong></div>
             </div>
-            <div class="unique-gst-note">Benefit of reduced GST rates to be passed to the end consumers</div>
           </footer>` : ""}
         </main>`).join("");
     };
@@ -6148,7 +6147,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
             .unique-header {
               grid-template-columns: 70% 30%;
               min-height: 20mm;
-              border: 0;
+              border-bottom: .2mm dashed #000;
             }
             .unique-firm { padding: 0 2mm 0 0; }
             .unique-firm > strong { font-size: 15px; margin-bottom: .4mm; }
@@ -6189,7 +6188,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
             .invoice-report-unique_a5:has(.payment-qr) .unique-items { flex: 0 0 auto; }
             .unique-items th, .unique-items td {
               height: auto;
-              padding: .4mm .15mm;
+              padding: 1mm .15mm;
               border: 0;
               font: 13px/1.13 "Arial Narrow", Arial, sans-serif !important;
               vertical-align: top;
@@ -6243,7 +6242,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
             }
             .invoice-report-unique_a5:has(.payment-qr) .unique-items :is(th, td) {
               font-size: 10.5px !important;
-              padding-block: .1mm;
+              padding-block: .6mm;
             }
 
             @media print {
@@ -9097,25 +9096,17 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
   * + Add/Less
   */
   const invoiceNetBeforeCreditNote =
-    invoiceRound(
-      Number(
-        invoiceSummary.originalNet || 0
-      )
-    );
+    Number(invoiceSummary.creditNote || 0) > 0
+      ? invoiceRound(Number(invoiceSummary.originalNet || 0))
+      : Math.round(invoiceRound(Number(invoiceSummary.originalNet || 0)));
 
   /*
   * Final payable after Credit Note.
   */
   const invoiceNetPayable =
-    invoiceRound(
-      Math.max(
-        0,
-        invoiceNetBeforeCreditNote -
-        Number(
-          invoiceSummary.creditNote || 0
-        )
-      )
-    );
+    Number(invoiceSummary.creditNote || 0) > 0
+      ? invoiceRound(Math.max(0, invoiceNetBeforeCreditNote - Number(invoiceSummary.creditNote || 0)))
+      : Math.round(invoiceRound(Math.max(0, invoiceNetBeforeCreditNote)));
 
 
   /* =========================================================
@@ -21483,31 +21474,13 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       );
 
       setIsInvoiceSalesmanFirstSelection(
-        hasSalesmanSelection
+        hasSalesmanSelection && !invoiceFormData.area && !invoiceFormData.party
       );
 
-      setInvoiceFormData((previous) => {
-        const selectedAreaIsMapped =
-          !hasSalesmanSelection ||
-          !previous.area ||
-          isInvoiceSalesmanMappedToArea(
-            cleanValue,
-            previous.area
-          );
-
-        return {
-          ...previous,
-          salesman: cleanValue,
-          ...(selectedAreaIsMapped
-            ? {}
-            : {
-                area: "",
-                party: "",
-                partyCode: "",
-                partyName: "",
-              }),
-        };
-      });
+      setInvoiceFormData((previous) => ({
+        ...previous,
+        salesman: cleanValue,
+      }));
 
       return;
     }
@@ -71868,7 +71841,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                     <div className="gs-single-actions">
                       <button type="button" className="gs-button gs-button-secondary" disabled={invoiceSetupLoading || printAccountDetailsSaving || !invoiceSetupReady} onClick={async () => { const details = await loadPrintAccountDetails(); if (!details) { setInvoiceSetupMessage("Unable to load bank details."); return; } setShowPrintBankFields(true); setShowPrintAccountDetailsModal(true); }}>Bank Details</button>
                       <button type="button" className="gs-button gs-button-secondary" disabled={invoiceSetupLoading || printAccountDetailsSaving} onClick={() => { setSalesPrintOptions(createDefaultSalesPrintOptions(runtimeGeneralSetup)); setInvoiceSetupMessage(""); setInvoiceSetupReady(false); handleSubMenuClick("General Setup"); }}>Cancel</button>
-                      <button type="button" className="gs-button gs-button-primary" disabled={invoiceSetupLoading || printAccountDetailsSaving || !invoiceSetupReady} onClick={async () => { const saved = await savePrintAccountDetails(); if (saved) setInvoiceSetupMessage("Invoice print settings saved successfully."); }}>Save Changes</button>
+                      <button type="button" className="gs-button gs-button-primary" disabled={invoiceSetupLoading || printAccountDetailsSaving || !invoiceSetupReady} onClick={async () => { const saved = await savePrintAccountDetails(); if (saved) { setInvoiceSetupMessage("Invoice print settings saved successfully."); alert("Invoice print settings saved successfully."); } }}>Save Changes</button>
                     </div>
                   </div>
                   {invoiceSetupLoading ? <p>Loading invoice print settings...</p> : !invoiceSetupReady ? <p>Settings could not be loaded. <button type="button" onClick={loadInvoicePrintSetup}>Retry</button></p> : <div className="invoice-print-groups">
