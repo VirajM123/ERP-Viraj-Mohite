@@ -22387,7 +22387,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
       }
 
       saveStage = "load-lookup";
-      const load = await LoadHeader.findOne({
+      const loadLookup = {
         DistributorId: distributorId,
         FirmId: firmId,
         LoadSeries: cleanLoadSeries,
@@ -22395,10 +22395,42 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         IsCancelled: {
           $ne: true,
         },
-      }).session(session);
+      };
+      let load = await LoadHeader.findOne(loadLookup).session(session);
 
       if (!load) {
         throw Object.assign(new Error("Original Load not found"), { statusCode: 404 });
+      }
+
+      const loadIdentity = {
+        _id: load._id,
+        DistributorId: distributorId,
+        FirmId: firmId,
+      };
+      const rawLoadTimestamps = await mongoose.connection.collection("T_Load_Header").findOne(
+        loadIdentity,
+        { session, projection: { CreatedAt: 1, UpdatedAt: 1 } },
+      );
+      const malformedTimestampFields = ["CreatedAt", "UpdatedAt"].filter((field) => {
+        const value = rawLoadTimestamps?.[field];
+        return value !== null && typeof value === "object" &&
+          !(value instanceof Date) &&
+          Object.getPrototypeOf(value) === Object.prototype &&
+          Object.keys(value).length === 0;
+      });
+      if (malformedTimestampFields.length) {
+        const repair = await mongoose.connection.collection("T_Load_Header").updateOne(
+          loadIdentity,
+          { $unset: Object.fromEntries(malformedTimestampFields.map((field) => [field, 1])) },
+          { session },
+        );
+        if (repair.matchedCount !== 1) {
+          throw new Error("The original load could not be repaired within the settlement transaction.");
+        }
+        load = await LoadHeader.findOne(loadLookup).session(session);
+        if (!load) {
+          throw Object.assign(new Error("Original Load not found"), { statusCode: 404 });
+        }
       }
 
       const existingSettlement = requestedSettlement ?? await SettleLoad.findOne({
@@ -22769,10 +22801,26 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         const snapshot = loadSnapshotByBill.get(`${item.billSeries}|${item.billNo}`);
         if (!snapshot) throw Object.assign(new Error("The invoice is absent from the current load."), { statusCode: 409 });
         const snapshotId = String(snapshot.SalesBillId || snapshot.salesBillId || "").trim();
-        const bill = resolvedLoadedInvoices.get(snapshotId) ??
-          await resolveLoadedSalesInvoice({
-            sales: SalesHeader, scope: { distributorId, firmId }, load, snapshot, session,
-          });
+        const bill =
+          item.invoiceAction === "CANCEL_INVOICE"
+            ? await resolveLoadedSalesInvoice({
+                sales: SalesHeader,
+                scope: { distributorId, firmId },
+                load,
+                snapshot,
+                session,
+                lean: false,
+              })
+            : (
+                resolvedLoadedInvoices.get(snapshotId) ??
+                await resolveLoadedSalesInvoice({
+                  sales: SalesHeader,
+                  scope: { distributorId, firmId },
+                  load,
+                  snapshot,
+                  session,
+                })
+              );
         item.SalesBillId = String(bill._id);
         if (item.invoiceAction === "CANCEL_INVOICE") {
           await cancelSalesBill({

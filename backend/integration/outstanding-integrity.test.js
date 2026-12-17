@@ -1293,6 +1293,10 @@ test("real settlement endpoints release a selected load assignment without cance
   assert.equal((await movement("SALES")).quantityOut, 70);
   assert.equal(await netPartyDebit(), 7000);
   await assertStockReports(originalKey, 430);
+  if (process.env.SETTLE_LOAD_ROOT_CAUSE_ONLY === "1") {
+    await runSettlementRootCauseFixtures();
+    return;
+  }
   await reportCase(t, "SP014", "SP014 Stock Valuation", async () => {
     const { rows } = await request("/p0/reports/catalog/stock-valuation?product=ST1&godownCode=G1", { token });
     assert.equal(rows[0].Quantity, 430);
@@ -1673,4 +1677,407 @@ test("real settlement endpoints release a selected load assignment without cance
   await request(`${paymentPath}/${savedPayment._id}`, { method: "DELETE", body: scope, token });
   assert.equal((await purchases.findOne({ _id: purchaseId })).paymentAllocated, 0);
   assert.equal(await journals.countDocuments({ ...scope, sourceType: "PAYMENT", sourceId: savedPayment._id }), 2);
+
+  async function runSettlementRootCauseFixtures() {
+    const settlementRegressionStockKey = {
+      ...scope, GDCode: "G1", ProdCode: "SETTLE-REGRESSION", Batch: "SETTLE-REGRESSION-BATCH", MRP: 100,
+    };
+    await db.collection("Mas_Product").insertOne({
+      ...scope, productCode: settlementRegressionStockKey.ProdCode, productName: "Settlement regression product",
+      companyCode: "STOCK", basicUnit: "PCS", boxPack: 1, gst: 0, isActive: true,
+    });
+    await stock.insertOne({
+      ...settlementRegressionStockKey, Qty: 5000, SRate: 100, PRate: 80, IsLocked: "N", BoxPack: 1, InBoxPack: 1, isActive: true,
+    });
+    await stockMovements.insertOne({
+      ...scope, sourceType: "OPENING_STOCK", sourceId: "SETTLE-REGRESSION",
+      godown: settlementRegressionStockKey.GDCode, productCode: settlementRegressionStockKey.ProdCode,
+      batch: settlementRegressionStockKey.Batch, mrp: settlementRegressionStockKey.MRP,
+      quantityIn: 5000, quantityOut: 0, movementDate: businessToday,
+    });
+    await db.collection("Mas_OtherAccount").updateOne(
+      { ...scope, accountCode: "SETTLE-REGRESSION-BANK" },
+      { $setOnInsert: { accountName: "Settlement regression bank", accountGroup: "Bank Accounts", isActive: true } },
+      { upsert: true },
+    );
+
+    const settlementRegressionCreatedAt = new Date("2020-01-02T03:04:05.000Z");
+    const settlementRegressionUpdatedAt = new Date("2021-02-03T04:05:06.000Z");
+    let settlementRegressionSequence = 0;
+    const createSettlementRegressionFixture = async ({
+      size,
+      label,
+      cancelCount = 0,
+      malformedTimestamps = [],
+    }) => {
+      const series = `SETTLE-REG-${label}`;
+      const loadNo = 9000 + ++settlementRegressionSequence;
+      const invoices = [];
+      for (let index = 0; index < cancelCount; index++) {
+        const { bill } = await request("/sales", {
+          method: "POST",
+          token,
+          body: {
+            ...salePayload(settlementRegressionStockKey, 2),
+            BillSeries: series,
+            BillNo: index + 1,
+          },
+        });
+        const invoiceId = new mongoose.Types.ObjectId(bill._id);
+        await sales.updateOne(
+          { ...scope, _id: invoiceId },
+          { $set: { IsLoaded: true, LoadSeries: series, LoadNo: loadNo } },
+        );
+        invoices.push(await sales.findOne({ _id: invoiceId }));
+      }
+
+      const remainingInvoices = Array.from({ length: size - cancelCount }, (_, offset) => ({
+        _id: new mongoose.Types.ObjectId(),
+        ...scope,
+        isActive: true,
+        IsLoaded: true,
+        LoadSeries: series,
+        LoadNo: loadNo,
+        BillSeries: series,
+        BillNo: cancelCount + offset + 1,
+        BillDate: businessToday,
+        CompanyCode: "STOCK",
+        GDCode: settlementRegressionStockKey.GDCode,
+        PartyCode: "P",
+        PartyName: "Test Customer",
+        NetAmount: 100,
+        BillAmount: 100,
+        receiptAllocated: 0,
+        items: [],
+      }));
+      if (remainingInvoices.length) await sales.insertMany(remainingInvoices);
+      invoices.push(...remainingInvoices);
+
+      const loadId = new mongoose.Types.ObjectId();
+      await db.collection("T_Load_Header").insertOne({
+        _id: loadId,
+        DistributorId: scope.distributorId,
+        FirmId: scope.firmId,
+        LoadSeries: series,
+        LoadNo: loadNo,
+        LoadDate: businessToday,
+        CompanyCode: "STOCK",
+        VehicleNo: "SETTLE-REGRESSION",
+        DriverMobile: "5550100",
+        Status: "ACTIVE",
+        IsCancelled: false,
+        IsSettled: false,
+        Bills: invoices.map((invoice) => ({
+          SalesBillId: String(invoice._id),
+          Series: series,
+          BillSeries: series,
+          BillNo: invoice.BillNo,
+          PartyCode: "P",
+          PartyName: "Test Customer",
+          Amount: Number(invoice.NetAmount ?? invoice.BillAmount ?? 100),
+        })),
+        CreatedAt: settlementRegressionCreatedAt,
+        UpdatedAt: settlementRegressionUpdatedAt,
+      });
+      if (malformedTimestamps.length) {
+        await db.collection("T_Load_Header").updateOne(
+          { _id: loadId, DistributorId: scope.distributorId, FirmId: scope.firmId },
+          { $set: Object.fromEntries(malformedTimestamps.map((field) => [field, {}])) },
+        );
+      }
+
+      const body = {
+        ...scope,
+        firmName: "Synthetic firm",
+        loadSeries: series,
+        loadNo,
+        loadDate: businessToday,
+        settlementDate: businessToday,
+        narration: "",
+        items: invoices.map((invoice, index) => {
+          const cancel = index < cancelCount;
+          const pending = !cancel && index % 17 === 0;
+          const signed = !cancel && !pending && index % 19 === 0;
+          const cash = !cancel && !pending && !signed && index % 2 === 0;
+          const cheque = !cancel && !pending && !signed && !cash;
+          const originalBillAmount = Number(invoice.NetAmount ?? invoice.BillAmount ?? 100);
+          const receiptAmount = cash ? originalBillAmount : cheque ? Math.min(60, originalBillAmount) : 0;
+          const pendingAmount = cancel ? 0 : pending ? originalBillAmount : originalBillAmount - receiptAmount;
+          return {
+            billSeries: series,
+            billNo: String(invoice.BillNo),
+            billDate: invoice.BillDate || businessToday,
+            partyCode: "P",
+            partyName: "Test Customer",
+            originalBillAmount,
+            billAmount: cancel ? 0 : originalBillAmount,
+            receiptAmount,
+            pendingAmount,
+            receiptDate: businessToday,
+            receiptSeries: "RC",
+            receiptNo: "",
+            receiptMode: cash ? "Cash" : cheque ? "Cheque" : "",
+            bankCash: cash ? "Cash" : cheque ? "SETTLE-REGRESSION-BANK" : "",
+            bankName: cash ? "Cash" : cheque ? "SETTLE-REGRESSION-BANK" : "",
+            chequeNo: cheque ? `${series}-${invoice.BillNo}` : "",
+            chequeDate: cheque ? businessToday : "",
+            micr: "",
+            upiId: "",
+            transactionNo: "",
+            adjust: "N",
+            pending: pending ? "Y" : "N",
+            cancel: cancel ? "Y" : "N",
+            cancelInvoice: cancel,
+            transferToNextLoad: pending,
+            status: cancel ? "Cancelled" : pending ? "Pending" : cash ? "Received" : cheque ? "Partial" : "Sign",
+            billType: "Credit",
+          };
+        }),
+      };
+      return { body, invoices, loadId, series, loadNo, cancelCount, malformedTimestamps };
+    };
+
+    const settlementFormFromSaved = (settlement) => ({
+      ...scope,
+      firmName: "Synthetic firm",
+      loadSeries: settlement.loadSeries,
+      loadNo: Number(settlement.loadNo),
+      loadDate: settlement.loadDate,
+      settlementDate: settlement.settlementDate,
+      narration: settlement.narration || "",
+      items: settlement.bills.map((bill) => ({
+        billSeries: bill.billSeries,
+        billNo: bill.billNo,
+        billDate: bill.billDate,
+        partyCode: bill.partyCode,
+        partyName: bill.partyName,
+        salesmanCode: bill.salesmanCode || "",
+        salesmanName: bill.salesmanName || "",
+        originalBillAmount: bill.originalBillAmount,
+        billAmount: bill.billAmount,
+        receiptAmount: bill.receiptAmount || 0,
+        pendingAmount: bill.pendingAmount || 0,
+        receiptDate: bill.receiptDate || businessToday,
+        receiptSeries: bill.receiptSeries || "",
+        receiptNo: bill.receiptNo || "",
+        receiptMode: bill.receiptMode || "",
+        bankCash: bill.bankCash || "",
+        bankName: bill.bankName || "",
+        chequeNo: bill.chequeNo || "",
+        chequeDate: bill.chequeDate || "",
+        micr: bill.micr || "",
+        upiId: bill.upiId || "",
+        transactionNo: bill.transactionNo || "",
+        adjust: bill.adjust || "N",
+        pending: bill.pending || "N",
+        cancel: bill.cancel || "N",
+        transferToNextLoad: bill.transferToNextLoad === true,
+        status: bill.status || "Pending",
+        billType: bill.billType || "Credit",
+      })),
+    });
+
+    const captureSettlementEffects = async (fixture) => {
+      const invoiceIds = fixture.invoices.map((invoice) => String(invoice._id));
+      const receipts = await db.collection("T_Receipt").find({
+        ...scope,
+        "receiptBills.salesInvoiceId": { $in: invoiceIds },
+      }).toArray();
+      const receiptIds = receipts.map((receipt) => receipt._id);
+      return {
+        receiptIds: receiptIds.map(String).sort(),
+        chequeCount: await db.collection("T_ChequeInstrument").countDocuments({
+          ...scope, sourceReceiptId: { $in: receiptIds }, status: "HELD",
+        }),
+        receiptJournalCount: await journals.countDocuments({
+          ...scope, sourceType: "RECEIPT", sourceId: { $in: receiptIds.map(String) },
+        }),
+        cancellationJournalCount: await journals.countDocuments({
+          ...scope,
+          sourceType: "SALES",
+          sourceId: { $in: fixture.invoices.slice(0, fixture.cancelCount).map((invoice) => String(invoice._id)) },
+        }),
+        stockQty: await stockQty(settlementRegressionStockKey),
+      };
+    };
+
+    const runSettlementRegressionFixture = async (fixture, { injectedFailure = false } = {}) => {
+      const operationId = crypto.randomUUID();
+      const expectedReceiptItems = fixture.body.items.filter((item) => item.receiptAmount > 0);
+      const expectedCheques = expectedReceiptItems.filter((item) => item.receiptMode === "Cheque").length;
+      const effectsBeforeSave = await captureSettlementEffects(fixture);
+      const startedAt = performance.now();
+      const saved = await request("/settle-load/save", {
+        method: "POST",
+        token,
+        operationId,
+        body: injectedFailure ? { ...fixture.body, _auditFailAfterReceiptPosting: true } : fixture.body,
+        ...(injectedFailure ? { expectedStatus: 500 } : {}),
+      });
+      const saveMs = performance.now() - startedAt;
+      if (injectedFailure) {
+        const rawLoad = await db.collection("T_Load_Header").findOne({ _id: fixture.loadId });
+        assert.equal(rawLoad.CreatedAt && Object.keys(rawLoad.CreatedAt).length, 0);
+        assert.equal(rawLoad.UpdatedAt && Object.keys(rawLoad.UpdatedAt).length, 0);
+        assert.equal(await db.collection("T_SettleLoad").countDocuments({
+          ...scope, loadSeries: fixture.series, loadNo: String(fixture.loadNo),
+        }), 0);
+        assert.deepEqual(await captureSettlementEffects(fixture), effectsBeforeSave);
+        const uncommitted = await request(`/settle-load/save-status/${operationId}`, { token });
+        assert.equal(uncommitted.committed, false);
+        for (const invoice of fixture.invoices.slice(0, fixture.cancelCount)) {
+          const current = await sales.findOne({ _id: invoice._id });
+          assert.equal(current.IsBillCancelled, false);
+          assert.equal(current.IsLoaded, true);
+        }
+        console.log("SETTLE_ROOT_CAUSE_ROLLBACK " + JSON.stringify({ billCount: fixture.body.items.length, saveMs }));
+        return { operationId, saveMs };
+      }
+
+      assert.ok(saved.data?._id);
+      const settlement = await db.collection("T_SettleLoad").findOne({
+        _id: new mongoose.Types.ObjectId(saved.data._id), ...scope,
+      });
+      assert.equal(settlement.bills.length, fixture.body.items.length);
+      assert.equal(settlement.bills.filter((item) => item.cancel === "Y").length, fixture.cancelCount);
+      const effects = await captureSettlementEffects(fixture);
+      assert.equal(effects.receiptIds.length, expectedReceiptItems.length);
+      assert.equal(effects.chequeCount, expectedCheques);
+      assert.equal(effects.receiptJournalCount, expectedReceiptItems.length);
+      assert.equal(effects.cancellationJournalCount, fixture.cancelCount * 2);
+      assert.equal(effects.stockQty, 5000);
+      const cancelledIds = fixture.invoices.slice(0, fixture.cancelCount).map((invoice) => String(invoice._id));
+      const cancelledRows = await sales.find({
+        _id: { $in: cancelledIds.map((id) => new mongoose.Types.ObjectId(id)) },
+      }).toArray();
+      assert.equal(cancelledRows.length, fixture.cancelCount);
+      assert.ok(cancelledRows.every((invoice) => invoice.IsBillCancelled === true && invoice.isActive === false));
+      const cancellationJournals = await journals.find({
+        ...scope, sourceType: "SALES", sourceId: { $in: cancelledIds },
+      }).toArray();
+      for (const invoiceId of cancelledIds) {
+        const entries = cancellationJournals.filter((journal) => journal.sourceId === invoiceId);
+        const original = entries.find((journal) => !journal.reversalOf);
+        const reversal = entries.find((journal) => journal.reversalOf);
+        assert.equal(original.status, "REVERSED");
+        assert.equal(String(reversal.reversalOf), String(original._id));
+      }
+      const cancellationMovements = await stockMovements.find({
+        ...scope, sourceType: "SALES_CANCEL", sourceId: { $in: cancelledIds },
+      }).toArray();
+      assert.equal(cancellationMovements.length, fixture.cancelCount);
+      const pendingIds = fixture.body.items
+        .filter((item) => item.transferToNextLoad)
+        .map((item) => fixture.invoices[Number(item.billNo) - 1]._id);
+      const pendingRows = pendingIds.length
+        ? await sales.find({ _id: { $in: pendingIds } }).toArray()
+        : [];
+      assert.ok(pendingRows.every((invoice) => invoice.IsLoaded === false));
+      const receiptRecords = expectedReceiptItems.length
+        ? await db.collection("T_Receipt").find({
+            _id: { $in: effects.receiptIds.map((id) => new mongoose.Types.ObjectId(id)) },
+          }).toArray()
+        : [];
+      assert.equal(
+        receiptRecords.reduce((sum, receipt) => sum + Number(receipt.receiptAmount || 0), 0),
+        expectedReceiptItems.reduce((sum, item) => sum + item.receiptAmount, 0),
+      );
+      for (const journal of await journals.find({
+        ...scope, sourceType: "RECEIPT", sourceId: { $in: effects.receiptIds },
+      }).toArray()) {
+        assert.equal(
+          journal.lines.reduce((sum, line) => sum + Number(line.debit || 0), 0),
+          journal.lines.reduce((sum, line) => sum + Number(line.credit || 0), 0),
+        );
+      }
+      const loadAfterSave = await db.collection("T_Load_Header").findOne({ _id: fixture.loadId });
+      assert.equal(loadAfterSave.CompanyCode, "STOCK");
+      assert.equal(loadAfterSave.VehicleNo, "SETTLE-REGRESSION");
+      assert.equal(loadAfterSave.DriverMobile, "5550100");
+      assert.equal(loadAfterSave.Bills.length, fixture.body.items.filter((item) => item.cancel !== "Y" && !item.transferToNextLoad).length);
+      assert.equal(loadAfterSave.UpdatedAt instanceof Date, true);
+      if (fixture.malformedTimestamps.includes("CreatedAt")) {
+        assert.equal(Object.hasOwn(loadAfterSave, "CreatedAt"), false);
+      } else {
+        assert.equal(loadAfterSave.CreatedAt.getTime(), settlementRegressionCreatedAt.getTime());
+        assert.ok(loadAfterSave.UpdatedAt.getTime() > settlementRegressionUpdatedAt.getTime());
+      }
+
+      const duplicateStartedAt = performance.now();
+      const duplicate = await request("/settle-load/save", { method: "POST", token, operationId, body: fixture.body });
+      const duplicateMs = performance.now() - duplicateStartedAt;
+      assert.equal(String(duplicate.data._id), String(saved.data._id));
+      assert.deepEqual(await captureSettlementEffects(fixture), effects);
+
+      const editBody = { ...settlementFormFromSaved(settlement), narration: `Edited ${fixture.series}` };
+      const editStartedAt = performance.now();
+      const edited = await request("/settle-load/save", {
+        method: "POST", token, operationId: crypto.randomUUID(), body: editBody,
+      });
+      const editMs = performance.now() - editStartedAt;
+      assert.equal(edited.data.narration, editBody.narration);
+      assert.deepEqual(await captureSettlementEffects(fixture), effects);
+
+      const unchangedBody = settlementFormFromSaved(
+        await db.collection("T_SettleLoad").findOne({ _id: settlement._id, ...scope }),
+      );
+      const unchangedStartedAt = performance.now();
+      const unchanged = await request("/settle-load/save", {
+        method: "POST", token, operationId: crypto.randomUUID(), body: unchangedBody,
+      });
+      const unchangedMs = performance.now() - unchangedStartedAt;
+      assert.equal(String(unchanged.data._id), String(saved.data._id));
+      assert.deepEqual(await captureSettlementEffects(fixture), effects);
+      console.log("SETTLE_ROOT_CAUSE_FIXTURE " + JSON.stringify({
+        billCount: fixture.body.items.length,
+        cancelInvoice: fixture.cancelCount,
+        receipts: expectedReceiptItems.length,
+        cheques: expectedCheques,
+        malformedTimestamps: fixture.malformedTimestamps,
+        saveMs,
+        duplicateSaveMs: duplicateMs,
+        editMs,
+        unchangedSaveMs: unchangedMs,
+      }));
+      return { operationId, saveMs };
+    };
+
+    for (const size of [1, 33, 50, 51, 100, 200]) {
+      const cancelCount = size === 1 ? 1 : Math.max(2, Math.floor(size / 25));
+      const fixture = await createSettlementRegressionFixture({
+        size,
+        label: `MATRIX-${size}`,
+        cancelCount,
+        malformedTimestamps: ["CreatedAt", "UpdatedAt"],
+      });
+      await runSettlementRegressionFixture(fixture);
+    }
+
+    for (const [label, malformedTimestamps] of [
+      ["CREATED-ONLY", ["CreatedAt"]],
+      ["UPDATED-ONLY", ["UpdatedAt"]],
+      ["BOTH-TIMESTAMPS", ["CreatedAt", "UpdatedAt"]],
+      ["VALID-TIMESTAMPS", []],
+    ]) {
+      const fixture = await createSettlementRegressionFixture({ size: 1, label, malformedTimestamps });
+      await runSettlementRegressionFixture(fixture);
+    }
+
+    if (process.env.ERP_AUDIT_FAIL_AFTER_RECEIPTS === "1") {
+      const rollbackFixture = await createSettlementRegressionFixture({
+        size: 100,
+        label: "ROLLBACK",
+        cancelCount: 4,
+        malformedTimestamps: ["CreatedAt", "UpdatedAt"],
+      });
+      const rollback = await runSettlementRegressionFixture(rollbackFixture, { injectedFailure: true });
+      const retry = await request("/settle-load/save", {
+        method: "POST",
+        token,
+        operationId: rollback.operationId,
+        body: rollbackFixture.body,
+      });
+      assert.ok(retry.data?._id);
+    }
+  }
 });
