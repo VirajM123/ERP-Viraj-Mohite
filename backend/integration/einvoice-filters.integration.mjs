@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import mongoose from "mongoose";
-import { readFileSync } from "node:fs";
-import vm from "node:vm";
+import { unlinkSync } from "node:fs";
+import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import { hashPassword } from "../auth.js";
+import { buildEInvoiceJson } from "../../shared/einvoiceJson.js";
 
 process.env.ERP_SKIP_SERVER_START = "1";
 const { app } = await import("../server.js");
@@ -52,24 +53,128 @@ try {
   assert.deepEqual(numbers.body.loadNumbers, [1, 2]);
   const load = await get(`einvoice-candidates?${common}&level=Load%20Wise&series=LD&loadNo=1`);
   assert.equal(load.status, 200);
-  assert.deepEqual(load.body.sales.map((row) => row.BillNo), [1, 5]);
+  assert.deepEqual(load.body.sales.map((row) => row.BillNo), [1, 7, 5, 6]);
   assert.equal(load.body.sales[0].NetAmount, 118);
   const bill = await get(`einvoice-candidates?${common}&level=Bill%20Wise&series=S&startNo=1`);
   assert.deepEqual(bill.body.sales.map((row) => row.BillNo), [1]);
   const date = await get(`einvoice-candidates?${common}&level=Date%20Wise&series=S`);
-  assert.deepEqual(date.body.sales.map((row) => row.BillNo), [1, 3, 4, 5]);
+  assert.deepEqual(date.body.sales.map((row) => row.BillNo), [1, 3, 4, 7, 5]);
   assert.equal(String(load.body.sales[0]._id), String(bill.body.sales[0]._id));
   assert.equal(String(bill.body.sales[0]._id), String(date.body.sales[0]._id));
-  const component = readFileSync(new URL("../../src/EInvoiceReport.jsx", import.meta.url), "utf8");
-  const helpers = component.slice(component.indexOf("const number ="), component.indexOf("export default function EInvoiceReport")).replace("export function buildEInvoiceJson", "function buildEInvoiceJson");
-  const context = vm.createContext({});
-  vm.runInContext(`${helpers}\nglobalThis.buildEInvoiceJson = buildEInvoiceJson;`, context);
+  const evaluationResponse = await fetch(`${root}/api/sales/einvoice-evaluate`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      ids: [load.body.sales[0]._id],
+      documentSelection: { einvoice: true, ewayBill: false },
+      transport: {},
+    }),
+  });
+  assert.equal(evaluationResponse.status, 200);
+  const evaluation = await evaluationResponse.json();
+  assert.equal(evaluation.invoices[0].invoiceAmount, 118);
+  assert.equal(evaluation.invoices[0].businessConfirmationRequired, false);
+  assert.equal(evaluation.invoices[0].statutoryStatus, "Review Required");
+  const confirmResponse = await fetch(`${root}/api/sales/einvoice-confirm`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      ids: [load.body.sales[0]._id],
+      documentSelection: { einvoice: true, ewayBill: false },
+      decisions: { [load.body.sales[0]._id]: "E-Invoice Only" },
+      transport: {},
+    }),
+  });
+  assert.equal(confirmResponse.status, 200);
+  const confirmed = await confirmResponse.json();
+  assert.ok(confirmed.confirmationAuthorization);
+  const browserExport = await fetch(`${root}/api/sales/einvoice-export`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ ids: [load.body.sales[0]._id], confirmationAuthorization: confirmed.confirmationAuthorization, transport: {} }),
+  });
+  assert.equal(browserExport.status, 200);
+  const browserExportBody = await browserExport.json();
+  assert.equal(browserExportBody.count, 1);
+  const ewayConfirm = await fetch(`${root}/api/sales/einvoice-confirm`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      ids: [load.body.sales[0]._id],
+      documentSelection: { einvoice: false, ewayBill: true },
+      decisions: { [load.body.sales[0]._id]: "E-Invoice Only" },
+      transport: { supplyType: "O", subSupplyType: 1, docType: "INV", transType: 1, transMode: 1, transDistance: 100, vehicleNo: "MH12AB1234", vehicleType: "R" },
+    }),
+  });
+  assert.equal(ewayConfirm.status, 200);
+  const ewayConfirmed = await ewayConfirm.json();
+  const ewayExport = await fetch(`${root}/api/sales/ewaybill-export`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      ids: [load.body.sales[0]._id],
+      confirmationAuthorization: ewayConfirmed.confirmationAuthorization,
+      transport: { supplyType: "O", subSupplyType: 1, docType: "INV", transType: 1, transMode: 1, transDistance: 100, vehicleNo: "MH12AB1234", vehicleType: "R" },
+    }),
+  });
+  assert.equal(ewayExport.status, 422);
+  const syntheticResponse = await fetch(`${root}/api/sales/gst-response-import`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      invoiceId: load.body.sales[0]._id,
+      sellerGstin: "27ABCDE1234F1Z5",
+      documentType: "E-Invoice",
+      verified: false,
+      response: { IRN: "synthetic-unverified-irn" },
+    }),
+  });
+  assert.equal(syntheticResponse.status, 202);
+  const syntheticBody = await syntheticResponse.json();
+  assert.equal(syntheticBody.verified, false);
+  const verifiedResponse = await fetch(`${root}/api/sales/gst-response-import`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      invoiceId: load.body.sales[0]._id,
+      sellerGstin: "27ABCDE1234F1Z5",
+      documentType: "E-Invoice",
+      verified: true,
+      operationId: "synthetic-operation",
+      response: { IRN: "synthetic-irn", AckNo: "synthetic-ack", SignedQRCode: "synthetic-qr" },
+    }),
+  });
+  assert.equal(verifiedResponse.status, 200);
+  const replaySave = await fetch(`${root}/api/sales/einvoice-json`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ ids: [load.body.sales[0]._id], confirmationAuthorization: confirmed.confirmationAuthorization, transport: {} }),
+  });
+  const replaySaved = await replaySave.json();
+  assert.equal(replaySave.status, 201, JSON.stringify(replaySaved));
+  try {
+    unlinkSync(path.resolve("backend/TsEinvoiceJSon", replaySaved.fileName));
+  } catch {}
+  const replaySaveAgain = await fetch(`${root}/api/sales/einvoice-json`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ ids: [load.body.sales[0]._id], confirmationAuthorization: confirmed.confirmationAuthorization, transport: {} }),
+  });
+  assert.equal(replaySaveAgain.status, 409);
+  const forgedSave = await fetch(`${root}/api/sales/einvoice-json`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      invoices: [{ DocDtls: { No: "FORGED", Dt: "01/01/2026" }, SellerDtls: { Gstin: "27ABCDE1234F1Z5" }, BuyerDtls: { Gstin: "27ABCDE1234F1Z5" }, ItemList: [{ HsnCd: "1001", PrdDesc: "Forged" }] }],
+    }),
+  });
+  assert.equal(forgedSave.status, 400);
   const payloads = [];
   for (const result of [load, bill, date]) {
     const detailsResponse = await fetch(`${root}/api/sales/einvoice-details`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ ids: [result.body.sales[0]._id] }) });
     assert.equal(detailsResponse.status, 200);
     const details = await detailsResponse.json();
-    payloads.push(JSON.stringify(context.buildEInvoiceJson(details.sales[0], result.body.firm, details.parties.P)));
+    payloads.push(JSON.stringify(buildEInvoiceJson(details.sales[0], result.body.firm, details.parties.P)));
   }
   assert.equal(payloads[0], payloads[1]);
   assert.equal(payloads[1], payloads[2]);

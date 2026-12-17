@@ -6,7 +6,8 @@ export function buildEInvoiceCandidateQuery(query, scope, auth = {}) {
   if (!["Load Wise", "Bill Wise", "Date Wise"].includes(level)) throw new Error("Invalid report type.");
   const fromDate = String(query.fromDate || "").trim();
   const toDate = String(query.toDate || "").trim();
-  if (!validDate(fromDate) || !validDate(toDate) || fromDate > toDate) throw new Error("Invalid invoice date range.");
+  if (level === "Date Wise" && (!validDate(fromDate) || !validDate(toDate) || fromDate > toDate)) throw new Error("Invalid invoice date range.");
+  if (level !== "Date Wise" && ((fromDate && !validDate(fromDate)) || (toDate && !validDate(toDate)) || (fromDate && toDate && fromDate > toDate))) throw new Error("Invalid invoice date range.");
   const series = String(query.series || "").trim();
   if (series.length > 40) throw new Error("Invalid series.");
   const parseNonnegative = (value, label) => {
@@ -24,7 +25,8 @@ export function buildEInvoiceCandidateQuery(query, scope, auth = {}) {
   const page = parseNonnegative(query.page || 1, "page");
   const pageSize = parseNonnegative(query.pageSize || 50, "page size");
   if (page < 1 || pageSize < 1 || pageSize > 100) throw new Error("Page size must be between 1 and 100.");
-  const filter = { ...scope, isActive: { $ne: false }, IsBillCancelled: { $ne: true }, IsCancelled: { $ne: true }, BillStatus: { $not: /^cancelled$/i }, SalesEntryType: { $ne: "COUNTER_SALES" }, ...(auth.role === "SALESMAN" ? { SalesmanCode: auth.salesmanCode || "__UNASSIGNED__" } : {}), BillDate: { $gte: fromDate, $lte: toDate }, $expr: { $eq: [{ $trim: { input: { $ifNull: ["$IRNNo", ""] } } }, ""] } };
+  const filter = { ...scope, isActive: { $ne: false }, IsBillCancelled: { $ne: true }, IsCancelled: { $ne: true }, BillStatus: { $not: /^cancelled$/i }, SalesEntryType: { $ne: "COUNTER_SALES" }, ...(auth.role === "SALESMAN" ? { SalesmanCode: auth.salesmanCode || "__UNASSIGNED__" } : {}) };
+  if (level === "Date Wise") filter.BillDate = { $gte: fromDate, $lte: toDate };
   if (minimumAmount) filter.NetAmount = { $gte: minimumAmount };
   if (level === "Load Wise") { filter.LoadSeries = series; filter.LoadNo = loadNo; filter.IsLoaded = true; }
   if (level === "Bill Wise") { filter.BillSeries = series; filter.BillNo = { $gte: startNo || endNo, $lte: endNo || startNo }; }

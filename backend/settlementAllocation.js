@@ -139,6 +139,12 @@ export async function reserveSettlementAllocation(args) {
   return allocation;
 }
 
+export function normalizeSettlementWriteResult(result) {
+  if (result?.value && result.value._id) return result.value;
+  if (result && result._id) return result;
+  return null;
+}
+
 export async function reserveSettlementAllocations({ sales, Receipt, scope, entries, session, historicalTotals }) {
   const allocations = new Map();
   const floors = [];

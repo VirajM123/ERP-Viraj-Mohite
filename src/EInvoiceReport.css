@@ -491,3 +491,27 @@
 .einvoice-pagination { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 2px 4px; color: #516681; font-size: 11px; }
 .einvoice-pagination span { margin-right: 4px; }
 .einvoice-page .einvoice-pagination button { min-height: 27px !important; padding: 0 8px !important; }
+
+.einvoice-waybill-dialog { width: min(980px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: hidden; display: flex; flex-direction: column; }
+.einvoice-waybill-heading { flex: none; }
+.einvoice-waybill-heading h2 { margin-bottom: 3px !important; }
+.einvoice-waybill-heading p { margin: 0 0 10px; color: #64748b; }
+.einvoice-waybill-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; flex: none; margin-bottom: 9px; }
+.einvoice-waybill-summary span { display: flex; flex-direction: column; gap: 2px; min-height: 48px; padding: 7px 9px; border: 1px solid #dce6f1; border-radius: 6px; background: #f8fafc; color: #5a6b80; font-size: 10px; }
+.einvoice-waybill-summary b { color: #173454; font-size: 14px; }
+.einvoice-waybill-table-wrap { min-height: 120px; max-height: 220px; overflow: auto; border: 1px solid #dbe4ef; border-radius: 6px; }
+.einvoice-waybill-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.einvoice-waybill-table th { position: sticky; top: 0; z-index: 1; background: #e8eef6; color: #263d58; }
+.einvoice-waybill-table th, .einvoice-waybill-table td { padding: 7px 8px; border-bottom: 1px solid #e5ebf3; text-align: left; white-space: nowrap; }
+.einvoice-waybill-table select { height: 28px; border: 1px solid #cbd8e6; border-radius: 5px; background: #fff; font-size: 10px; }
+.einvoice-transport-fields { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px; margin-top: 9px; padding: 9px; border: 1px solid #dde6f0; border-radius: 7px; background: #fafcfe; }
+.einvoice-transport-fields > strong { grid-column: 1 / -1; color: #1b3553; font-size: 11px; }
+.einvoice-transport-fields label { display: flex; flex-direction: column; gap: 3px; color: #52657a; font-size: 10px; }
+.einvoice-transport-fields :is(input, select, textarea) { min-height: 29px; border: 1px solid #cbd8e6; border-radius: 5px; background: #fff; font-size: 11px; }
+.einvoice-transport-fields textarea { min-height: 52px; resize: vertical; }
+.einvoice-transport-wide { grid-column: span 2; }
+.einvoice-waybill-actions { display: flex; justify-content: flex-end; gap: 8px; flex: none; margin-top: 10px; }
+.einvoice-waybill-actions button { min-height: 32px; }
+.einvoice-page .einvoice-import-action { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 0 8px; border: 1px solid #cbd8e6; border-radius: 5px; color: #193b63; cursor: pointer; font-size: 11px; font-weight: 600; }
+.einvoice-import-action input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+@media (max-width: 800px) { .einvoice-waybill-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } .einvoice-transport-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

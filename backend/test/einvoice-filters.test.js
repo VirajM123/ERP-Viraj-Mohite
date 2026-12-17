@@ -13,7 +13,7 @@ test("Load Wise requires a firm-scoped series and current load assignment", () =
   assert.equal(result.filter.LoadSeries, "LD");
   assert.equal(result.filter.LoadNo, 12);
   assert.equal(result.filter.IsLoaded, true);
-  assert.deepEqual(result.filter.BillDate, { $gte: "2026-04-01", $lte: "2026-04-30" });
+  assert.equal(result.filter.BillDate, undefined);
   assert.throws(() => build({ level: "Load Wise", series: "LD" }), /Load Series and Load Number/);
   assert.throws(() => build({ level: "Load Wise", series: "LD", loadNo: "-1" }), /Invalid load number/);
 });
@@ -37,12 +37,12 @@ test("Date Wise uses inclusive date-only bounds and optional bill series", () =>
   assert.throws(() => build({ level: "Date Wise", pageSize: 1001 }), /Page size/);
 });
 
-test("all modes exclude cancelled, inactive, counter-sales and generated IRNs", () => {
+test("all modes exclude cancelled, inactive and counter-sales while retaining generated IRN status", () => {
   for (const query of [{ level: "Load Wise", series: "L", loadNo: 1 }, { level: "Bill Wise", series: "S", startNo: 1 }, { level: "Date Wise" }]) {
     const { filter } = build(query);
     assert.deepEqual(filter.isActive, { $ne: false });
     assert.deepEqual(filter.IsBillCancelled, { $ne: true });
     assert.deepEqual(filter.SalesEntryType, { $ne: "COUNTER_SALES" });
-    assert.ok(filter.$expr);
+    assert.equal(filter.$expr, undefined);
   }
 });

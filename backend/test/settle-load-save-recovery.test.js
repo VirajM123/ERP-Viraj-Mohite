@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { submitSettleLoad } from "../../src/utils/settleLoadSave.js";
+import { normalizeSettlementWriteResult } from "../settlementAllocation.js";
 
 function setup(fetch) {
   const entries = new Map();
@@ -15,6 +17,18 @@ function setup(fetch) {
 }
 
 const response = (body, status = 200) => Response.json(body, { status });
+
+test("settlement status verifies the committed settlement and failure logging preserves execution state", () => {
+  const source = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8");
+  const statusStart = source.indexOf('"/api/settle-load/save-status/:operationId"');
+  const statusBlock = source.slice(statusStart, statusStart + 1800);
+  assert.match(statusBlock, /SettleLoad\.findOne/);
+  assert.match(statusBlock, /const committed = Boolean\(operation && settlement\)/);
+  assert.match(source, /event: "settlement\.save\.failure"/);
+  assert.match(source, /executionStage: saveStage/);
+  assert.match(source, /commitState: saveStage === "committed"/);
+  assert.match(source, /event: "settlement\.session\.cleanup\.failure"/);
+});
 
 test("a lost save response is confirmed without a second mutation", async () => {
   const calls = [];
@@ -73,6 +87,13 @@ test("changed entries do not post when the previous operation committed", async 
   assert.equal(changed.success, false);
   assert.match(changed.message, /previous settlement was saved/);
   assert.equal(writes, 1);
+});
+
+test("settlement receipt writes accept Mongoose document and metadata result shapes", () => {
+  const document = { _id: "receipt-1" };
+  assert.equal(normalizeSettlementWriteResult(document), document);
+  assert.equal(normalizeSettlementWriteResult({ value: document }), document);
+  assert.equal(normalizeSettlementWriteResult({ value: null }), null);
 });
 
 test("a confirmed validation failure permits correction and starts a new operation", async () => {

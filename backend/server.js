@@ -39,7 +39,7 @@ import {
 import { insertAuditEvents, prepareAuditEvent, writeAuditEvent } from "./audit.js";
 import { postBalancedJournal, postSettlementReceiptJournals, reverseSourceJournal } from "./accounting.js";
 import { salesLoadStatusCondition } from "../shared/salesLoadStatus.js";
-import { activeSettlementInvoiceReference, readLoadedSalesInvoices, readSettlementReceiptTotals, reserveSettlementAllocation, reserveSettlementAllocations, resolveLoadedSalesInvoice, settlementInvoiceAction } from "./settlementAllocation.js";
+import { activeSettlementInvoiceReference, normalizeSettlementWriteResult, readLoadedSalesInvoices, readSettlementReceiptTotals, reserveSettlementAllocation, reserveSettlementAllocations, resolveLoadedSalesInvoice, settlementInvoiceAction } from "./settlementAllocation.js";
 import { nextDocumentNumber, reserveDocumentNumberRange } from "./counters.js";
 import { businessDateIST } from "./businessDate.js";
 import { assertSalesDateAllowed } from "./generalSetupDatePolicy.js";
@@ -55,6 +55,13 @@ import { createMfaRouter, issueMfaChallenge, mfaMandatory } from "./mfa.js";
 import { purchaseSupplierFilter } from "./purchaseSupplier.js";
 import { saveEInvoiceJson } from "./einvoiceJsonFiles.js";
 import { buildEInvoiceCandidateQuery } from "./einvoiceFilters.js";
+import { evaluateDocumentActions, evaluateEwaybillEligibility, safeInvoiceAmount } from "./services/gst/ewaybillEligibility.js";
+import { issueEinvoiceConfirmation, verifyEinvoiceConfirmation } from "./services/gst/einvoiceConfirmation.js";
+import { buildEInvoiceJson } from "../shared/einvoiceJson.js";
+import { dssRegistrationStatus } from "./services/gst/dssClient.js";
+import { createGstOperation, listGstOperations } from "./services/gst/gstOperationStore.js";
+import { buildManualEWayBillJson, validateManualEWayBillInput } from "./services/gst/ewaybillManualBuilder.js";
+import { normalizeGstResponse, persistGstResponse, listGstResponses } from "./services/gst/gstResponseMapper.js";
 import { observeRequest } from "./observability.js";
 import {
   getCreditNoteReportValues,
@@ -13782,7 +13789,7 @@ app.get(
       }
       const [sales, firm] = await Promise.all([
         SalesHeader.find(salesFilter)
-          .select("BillDate BillSeries BillNo LoadSeries LoadNo PartyCode PartyName TaxableValue CGSTAmount SGSTAmount IGSTAmount NetAmount IRNNo EwayBillNo AckNo")
+          .select("BillDate BillSeries BillNo LoadSeries LoadNo PartyCode PartyName TaxableValue CGSTAmount SGSTAmount IGSTAmount NetAmount IRNNo EwayBillNo EwayBillStatus AckNo BillStatus IsBillCancelled IsCancelled DispatchState deliveryState GoodsTransported SupplyType")
           .sort({ BillDate: 1, BillSeries: 1, BillNo: 1, _id: 1 }).skip((page - 1) * pageSize).limit(pageSize).lean(),
         Register.findOne({ ...scope, isActive: { $ne: false } }).select("firmCode firmName address1 address2 city pinCode state phoneNo mobileNo email gstNo").lean(),
       ]);
@@ -13794,6 +13801,215 @@ app.get(
     } catch (error) {
       console.error("E-Invoice candidates error:", error);
       return res.status(500).json({ success: false, message: "Could not load E-Invoice records." });
+    }
+  }
+);
+
+app.post(
+  "/api/sales/einvoice-evaluate",
+  ensureConnection,
+  securityRouter.authorizeRequest("SALES", "SALES_BILLING", "view"),
+  async (req, res) => {
+    try {
+      const ids = req.body?.ids;
+      if (!Array.isArray(ids) || !ids.length || ids.length > 500 || ids.some((id) => !mongoose.isValidObjectId(id))) {
+        return res.status(400).json({ success: false, message: "Select valid invoices (maximum 500 at a time)." });
+      }
+      if (new Set(ids.map(String)).size !== ids.length) {
+        return res.status(400).json({ success: false, message: "Duplicate invoice selection is not allowed." });
+      }
+      const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+      const salesmanScope = req.auth.role === "SALESMAN" ? { SalesmanCode: req.auth.salesmanCode || "__UNASSIGNED__" } : {};
+      const sales = await SalesHeader.find({
+        ...scope,
+        ...salesmanScope,
+        _id: { $in: ids },
+        isActive: { $ne: false },
+        SalesEntryType: { $ne: "COUNTER_SALES" },
+      }).lean();
+      if (sales.length !== ids.length) {
+        return res.status(404).json({ success: false, message: "One or more selected invoices are unavailable. Reload the list." });
+      }
+
+      const documentSelection = req.body?.documentSelection && typeof req.body.documentSelection === "object"
+        ? req.body.documentSelection
+        : {};
+      const einvoice = documentSelection.einvoice === true;
+      const ewayBill = documentSelection.ewayBill === true;
+      if (!einvoice && !ewayBill) {
+        return res.status(400).json({ success: false, message: "Select at least one document type." });
+      }
+
+      const loadKeys = [...new Set(sales.filter((bill) => bill.LoadSeries && bill.LoadNo).map((bill) => `${bill.LoadSeries}::${bill.LoadNo}`))];
+      const loads = await Promise.all(loadKeys.map(async (key) => {
+        const [LoadSeries, LoadNo] = key.split("::");
+        const load = await LoadHeader.findOne({ ...scope, LoadSeries, LoadNo: Number(LoadNo), IsCancelled: { $ne: true } })
+          .select("VehicleNo DeliveryBy DeliveryBoyName LoadDate").lean();
+        return [key, load];
+      }));
+      const loadMap = new Map(loads);
+
+      const invoices = sales.map((bill) => {
+        const actions = evaluateDocumentActions(bill);
+        const loadKey = bill.LoadSeries && bill.LoadNo ? `${bill.LoadSeries}::${bill.LoadNo}` : "";
+        const load = loadMap.get(loadKey);
+        const transport = {
+          vehicleNumber: load?.VehicleNo || "",
+          deliveryBoyName: load?.DeliveryBoyName || load?.DeliveryBy || "",
+          dispatchAddress: req.body?.transport?.dispatchAddress || "",
+          deliveryAddress: req.body?.transport?.deliveryAddress || "",
+          transportMode: req.body?.transport?.transportMode || "",
+          dispatchState: req.body?.transport?.dispatchState || "",
+          deliveryState: req.body?.transport?.deliveryState || "",
+        };
+        const eligibility = evaluateEwaybillEligibility(bill, transport);
+        const effectiveAction = einvoice && ewayBill ? "Both"
+          : einvoice ? "E-Invoice"
+          : "E-Way Bill";
+        const irnRegenerationBlocked = einvoice && actions.irnPresent;
+        const ewayDuplicateBlocked = ewayBill && ["Generated", "Cancelled", "Expired"].includes(actions.ewayStatus);
+
+        return {
+          id: String(bill._id),
+          billNumber: `${bill.BillSeries || ""}${bill.BillNo ?? ""}`,
+          billDate: bill.BillDate || "",
+          customerName: bill.PartyName || "",
+          invoiceAmount: safeInvoiceAmount(bill.NetAmount),
+          einvoiceStatus: actions.irnPresent ? "Generated" : "Pending",
+          ewayBillStatus: actions.ewayStatus,
+          effectiveAction,
+          businessConfirmationRequired: eligibility.businessConfirmationRequired,
+          statutoryStatus: eligibility.status,
+          reasonCodes: eligibility.reasonCodes,
+          reasons: eligibility.reasons,
+          irnRegenerationBlocked,
+          ewayDuplicateBlocked,
+          cancelled: actions.cancelled,
+          load: loadKey ? { series: bill.LoadSeries, number: bill.LoadNo, vehicleNumber: load?.VehicleNo || "" } : null,
+        };
+      });
+
+      const unsupported = ewayBill
+        ? "E-Way Bill JSON generation is not supported by the existing manual E-Invoice flow. No invented E-Way Bill JSON will be generated."
+        : "";
+      const blocking = invoices.filter((invoice) => invoice.cancelled || invoice.irnRegenerationBlocked || invoice.ewayDuplicateBlocked);
+      if (einvoice && ewayBill && blocking.some((invoice) => invoice.cancelled)) {
+        return res.status(409).json({ success: false, message: "Cancelled invoices cannot generate GST documents.", invoices });
+      }
+      if (einvoice && !ewayBill && blocking.some((invoice) => invoice.cancelled || invoice.irnRegenerationBlocked)) {
+        return res.status(409).json({ success: false, message: "One or more selected invoices are cancelled or already have an IRN.", invoices });
+      }
+
+      const selectedAmount = invoices.reduce((sum, invoice) => sum + Number(invoice.invoiceAmount || 0), 0);
+      return res.json({
+        success: true,
+        invoices,
+        summary: {
+          selectedInvoices: invoices.length,
+          selectedInvoiceValue: Math.round((selectedAmount + Number.EPSILON) * 100) / 100,
+          aboveOneLakh: invoices.filter((invoice) => invoice.businessConfirmationRequired).length,
+          statutoryReview: invoices.filter((invoice) => invoice.statutoryStatus === "Review Required").length,
+          existingIrn: invoices.filter((invoice) => invoice.einvoiceStatus === "Generated").length,
+          pendingEwayBill: invoices.filter((invoice) => invoice.ewayBillStatus === "Pending").length,
+        },
+        unsupportedEwayBill: unsupported,
+        staleConfirmationRequired: false,
+      });
+    } catch (error) {
+      console.error("E-Invoice eligibility evaluation error:", error);
+      return res.status(500).json({ success: false, message: "Could not evaluate selected GST documents." });
+    }
+  }
+);
+
+app.post(
+  "/api/sales/einvoice-confirm",
+  ensureConnection,
+  securityRouter.authorizeRequest("SALES", "SALES_BILLING", "view"),
+  async (req, res) => {
+    try {
+      const ids = req.body?.ids;
+      if (!Array.isArray(ids) || !ids.length || ids.length > 500 || ids.some((id) => !mongoose.isValidObjectId(id))) {
+        return res.status(400).json({ success: false, code: "INVALID_INVOICE_ID", message: "Select valid invoices (maximum 500 at a time)." });
+      }
+      if (new Set(ids.map(String)).size !== ids.length) {
+        return res.status(400).json({ success: false, code: "INVALID_INVOICE_ID", message: "Duplicate invoice selection is not allowed." });
+      }
+      const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+      const salesmanScope = req.auth.role === "SALESMAN" ? { SalesmanCode: req.auth.salesmanCode || "__UNASSIGNED__" } : {};
+      const sales = await SalesHeader.find({ ...scope, ...salesmanScope, _id: { $in: ids }, isActive: { $ne: false }, SalesEntryType: { $ne: "COUNTER_SALES" } }).lean();
+      if (sales.length !== ids.length) {
+        return res.status(404).json({ success: false, code: "ACCESS_DENIED", message: "One or more selected invoices are unavailable. Reload the list." });
+      }
+      const documentSelection = req.body?.documentSelection;
+      if (!documentSelection || typeof documentSelection !== "object" ||
+          (documentSelection.einvoice !== true && documentSelection.ewayBill !== true)) {
+        return res.status(400).json({ success: false, code: "INVALID_DOCUMENT_ACTION", message: "Select a valid document action." });
+      }
+      if (documentSelection.einvoice === true && documentSelection.ewayBill === true) {
+        return res.status(400).json({ success: false, code: "INVALID_DOCUMENT_ACTION", message: "E-Way Bill portal JSON generation is not supported in this phase." });
+      }
+      const decisions = req.body?.decisions;
+      if (!decisions || typeof decisions !== "object") {
+        return res.status(400).json({ success: false, code: "CONFIRMATION_REQUIRED", message: "This invoice requires E-Way Bill confirmation before E-Invoice JSON generation." });
+      }
+      const actions = {};
+      const invoiceValues = {};
+      for (const bill of sales) {
+        const id = String(bill._id);
+        const cancelled = bill.IsBillCancelled === true || bill.IsCancelled === true || /cancel/i.test(String(bill.BillStatus || ""));
+        if (cancelled) return res.status(409).json({ success: false, code: "DOCUMENT_ALREADY_GENERATED", message: "Cancelled invoices cannot generate GST documents." });
+        const irnPresent = Boolean(String(bill.IRNNo || bill.irnNo || bill.IrnNo || "").trim());
+        if (documentSelection.einvoice && irnPresent) {
+          return res.status(409).json({ success: false, code: "DOCUMENT_ALREADY_GENERATED", message: "This invoice already has an IRN. IRN regeneration is blocked." });
+        }
+        const eligibility = evaluateEwaybillEligibility(bill, req.body?.transport || {});
+        const decision = String(decisions[id] || "").trim();
+        if (eligibility.businessConfirmationRequired || eligibility.manualReviewRequired) {
+          if (decision !== "E-Invoice Only" && decision !== "E-Invoice + E-Way Bill") {
+            return res.status(400).json({ success: false, code: "CONFIRMATION_REQUIRED", message: "This invoice requires an explicit E-Way Bill confirmation decision." });
+          }
+        }
+        if (decision && decision !== "E-Invoice Only" && decision !== "E-Invoice + E-Way Bill") {
+          return res.status(400).json({ success: false, code: "INVALID_DOCUMENT_ACTION", message: "Invalid document action." });
+        }
+        if (decision === "E-Invoice + E-Way Bill") {
+          return res.status(400).json({ success: false, code: "INVALID_DOCUMENT_ACTION", message: "E-Way Bill portal JSON generation is not supported in this phase." });
+        }
+        actions[id] = documentSelection.ewayBill === true ? "E-Way Bill" : "E-Invoice Only";
+        invoiceValues[id] = {
+          netAmount: safeInvoiceAmount(bill.NetAmount),
+          billSeries: String(bill.BillSeries || ""),
+          billNo: Number(bill.BillNo || 0),
+          billDate: String(bill.BillDate || ""),
+        };
+      }
+      const firm = await Register.findOne({ ...scope, isActive: { $ne: false } }).select("gstNo").lean();
+      const transport = req.body?.transport && typeof req.body.transport === "object" ? req.body.transport : {};
+      const issued = issueEinvoiceConfirmation({
+        auth: req.auth,
+        invoiceIds: ids,
+        invoiceValues,
+        actions,
+        transport,
+      });
+      await mongoose.connection.collection("Sys_EinvoiceConfirmation").insertOne({
+        jti: issued.jti,
+        userId: String(req.auth.id || ""),
+        distributorId: String(req.auth.distributorId || ""),
+        firmId: String(req.auth.firmId || ""),
+        sellerGstin: String(firm?.gstNo || ""),
+        invoiceIds: [...ids],
+        fingerprint: issued.fingerprint,
+        documentActions: actions,
+        status: "pending",
+        createdAt: new Date(),
+        expiresAt: new Date(Date.now() + issued.expiresIn * 1000),
+      });
+      return res.json({ success: true, confirmationAuthorization: issued.token, expiresIn: issued.expiresIn });
+    } catch (error) {
+      console.error("E-Invoice confirmation error:", error);
+      return res.status(500).json({ success: false, code: "CONFIRMATION_INVALID", message: "Could not create the E-Invoice confirmation." });
     }
   }
 );
@@ -13813,6 +14029,13 @@ app.post(
       if (sales.length !== new Set(ids.map(String)).size) {
         return res.status(404).json({ success: false, message: "One or more selected invoices are unavailable. Reload the list." });
       }
+      const reviewAmounts = req.body?.reviewAmounts;
+      if (Array.isArray(reviewAmounts) && reviewAmounts.length) {
+        const reviewed = new Map(reviewAmounts.map((item) => [String(item.id), safeInvoiceAmount(item.amount)]));
+        if (sales.some((bill) => !reviewed.has(String(bill._id)) || safeInvoiceAmount(bill.NetAmount) !== reviewed.get(String(bill._id)))) {
+          return res.status(409).json({ success: false, message: "Invoice values changed after review. Re-evaluate the selection." });
+        }
+      }
       const codes = [...new Set(sales.map((bill) => bill.PartyCode).filter(Boolean))];
       const accounts = await Account.find({ ...scope, accountCode: { $in: codes } }).select("accountCode accountName address add2 town state pinCode phoneNo mobileNo emailId gstNo").lean();
       return res.json({ success: true, sales, parties: Object.fromEntries(accounts.map((account) => [account.accountCode, account])) });
@@ -13824,17 +14047,353 @@ app.post(
 );
 
 app.post(
+  "/api/sales/einvoice-export",
+  securityRouter.authorizeRequest("SALES", "SALES_BILLING", "view"),
+  async (req, res) => {
+    try {
+      const ids = req.body?.ids;
+      if (!Array.isArray(ids) || !ids.length || ids.length > 500 || ids.some((id) => !mongoose.isValidObjectId(id))) {
+        return res.status(400).json({ success: false, code: "INVALID_INVOICE_ID", message: "Select valid invoices (maximum 500 at a time)." });
+      }
+      if (new Set(ids.map(String)).size !== ids.length) {
+        return res.status(400).json({ success: false, code: "INVALID_INVOICE_ID", message: "Duplicate invoice selection is not allowed." });
+      }
+      const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+      const salesmanScope = req.auth.role === "SALESMAN" ? { SalesmanCode: req.auth.salesmanCode || "__UNASSIGNED__" } : {};
+      const sales = await SalesHeader.find({
+        ...scope, ...salesmanScope, _id: { $in: ids }, isActive: { $ne: false },
+        IsBillCancelled: { $ne: true }, IsCancelled: { $ne: true },
+        BillStatus: { $not: /^cancelled$/i }, SalesEntryType: { $ne: "COUNTER_SALES" },
+        $expr: { $eq: [{ $trim: { input: { $ifNull: ["$IRNNo", ""] } } }, ""] },
+      }).lean();
+      if (sales.length !== ids.length) {
+        return res.status(404).json({ success: false, code: "DOCUMENT_ALREADY_GENERATED", message: "One or more selected invoices are unavailable or already have an IRN." });
+      }
+      const invoiceValues = {};
+      const actions = {};
+      let confirmationRequired = false;
+      for (const bill of sales) {
+        const id = String(bill._id);
+        const eligibility = evaluateEwaybillEligibility(bill, req.body?.transport || {});
+        if (eligibility.businessConfirmationRequired || eligibility.manualReviewRequired) confirmationRequired = true;
+        actions[id] = "E-Invoice Only";
+        invoiceValues[id] = {
+          netAmount: safeInvoiceAmount(bill.NetAmount),
+          billSeries: String(bill.BillSeries || ""),
+          billNo: Number(bill.BillNo || 0),
+          billDate: String(bill.BillDate || ""),
+        };
+      }
+      if (confirmationRequired) {
+        try {
+          verifyEinvoiceConfirmation({
+            token: req.body?.confirmationAuthorization,
+            auth: req.auth,
+            invoiceIds: ids,
+            invoiceValues,
+            actions,
+            transport: req.body?.transport || {},
+          });
+        } catch (error) {
+          return res.status(error.code === "CONFIRMATION_EXPIRED" ? 410 : 403).json({
+            success: false,
+            code: error.code,
+            message: error.message,
+          });
+        }
+      }
+      const firm = await Register.findOne({ ...scope, isActive: { $ne: false } }).lean();
+      const codes = [...new Set(sales.map((bill) => bill.PartyCode).filter(Boolean))];
+      const accounts = await Account.find({ ...scope, accountCode: { $in: codes } }).lean();
+      const parties = Object.fromEntries(accounts.map((account) => [account.accountCode, account]));
+      const payload = sales.map((bill) => buildEInvoiceJson(bill, firm, parties[bill.PartyCode]));
+      await Promise.all(sales.map((bill) => createGstOperation({
+        operationId: crypto.randomUUID(),
+        distributorId: req.auth.distributorId,
+        firmId: req.auth.firmId,
+        sellerGstin: firm?.gstNo,
+        invoiceIdentity: String(bill._id),
+        documentType: "E-Invoice",
+        operationType: "Manual Browser Export",
+        status: "JSON Generated",
+        manualOrAutomatic: "manual",
+        initiatingUserId: req.auth.id,
+      })));
+      return res.json({ success: true, payload, count: payload.length });
+    } catch (error) {
+      console.error("E-Invoice export error:", error);
+      return res.status(500).json({ success: false, code: "INVALID_INVOICE_PAYLOAD", message: "Could not generate the E-Invoice export." });
+    }
+  }
+);
+
+app.post(
+  "/api/sales/ewaybill-export",
+  ensureConnection,
+  securityRouter.authorizeRequest("SALES", "SALES_BILLING", "view"),
+  async (req, res) => {
+    try {
+      const ids = req.body?.ids;
+      if (!Array.isArray(ids) || !ids.length || ids.length > 500 || ids.some((id) => !mongoose.isValidObjectId(id))) {
+        return res.status(400).json({ success: false, code: "INVALID_INVOICE_ID", message: "Select valid invoices (maximum 500 at a time)." });
+      }
+      if (new Set(ids.map(String)).size !== ids.length) {
+        return res.status(400).json({ success: false, code: "INVALID_INVOICE_ID", message: "Duplicate invoice selection is not allowed." });
+      }
+      const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+      const sales = await SalesHeader.find({ ...scope, _id: { $in: ids }, isActive: { $ne: false }, IsBillCancelled: { $ne: true }, IsCancelled: { $ne: true }, BillStatus: { $not: /^cancelled$/i } }).lean();
+      if (sales.length !== ids.length) {
+        return res.status(404).json({ success: false, code: "DOCUMENT_ALREADY_GENERATED", message: "One or more selected invoices are unavailable or cancelled." });
+      }
+      const firm = await Register.findOne({ ...scope, isActive: { $ne: false } }).lean();
+      const codes = [...new Set(sales.map((bill) => bill.PartyCode).filter(Boolean))];
+      const accounts = await Account.find({ ...scope, accountCode: { $in: codes } }).lean();
+      const parties = Object.fromEntries(accounts.map((account) => [account.accountCode, account]));
+      let confirmationRequired = false;
+      const invoiceValues = {};
+      const actions = {};
+      for (const bill of sales) {
+        const eligibility = evaluateEwaybillEligibility(bill, req.body?.transport || {});
+        if (eligibility.businessConfirmationRequired || eligibility.manualReviewRequired) confirmationRequired = true;
+        const id = String(bill._id);
+        invoiceValues[id] = {
+          netAmount: safeInvoiceAmount(bill.NetAmount),
+          billSeries: String(bill.BillSeries || ""),
+          billNo: Number(bill.BillNo || 0),
+          billDate: String(bill.BillDate || ""),
+        };
+        actions[id] = "E-Way Bill";
+      }
+      if (confirmationRequired) {
+        try {
+          verifyEinvoiceConfirmation({
+            token: req.body?.confirmationAuthorization,
+            auth: req.auth,
+            invoiceIds: ids,
+            invoiceValues,
+            actions,
+            transport: req.body?.transport || {},
+          });
+        } catch (error) {
+          return res.status(error.code === "CONFIRMATION_EXPIRED" ? 410 : 403).json({
+            success: false,
+            code: error.code,
+            message: error.message,
+          });
+        }
+      }
+      const invoices = [];
+      const errors = [];
+      for (const bill of sales) {
+        try {
+          const party = parties[bill.PartyCode];
+          invoices.push(buildManualEWayBillJson({ bill, firm, party, transport: req.body?.transport || {} }));
+        } catch (error) {
+          errors.push({ invoiceId: String(bill._id), billNumber: `${bill.BillSeries || ""}${bill.BillNo ?? ""}`, errors: [error.message] });
+        }
+      }
+      if (errors.length) {
+        return res.status(422).json({ success: false, code: "INVOICE_VALIDATION_FAILED", message: "One or more E-Way Bill invoices failed validation.", invoices: errors });
+      }
+      return res.json({
+        success: true,
+        payload: { version: "1.0.1118", billLists: invoices.flatMap((invoice) => invoice.billLists) },
+        count: invoices.length,
+      });
+    } catch (error) {
+      return res.status(500).json({ success: false, code: "EWAYBILL_EXPORT_FAILED", message: "Could not generate the official manual E-Way Bill export." });
+    }
+  }
+);
+
+app.post(
+  "/api/sales/gst-response-import",
+  ensureConnection,
+  securityRouter.authorizeRequest("SALES", "SALES_BILLING", "view"),
+  async (req, res) => {
+    try {
+      const invoiceId = req.body?.invoiceId;
+      if (!mongoose.isValidObjectId(invoiceId)) {
+        return res.status(400).json({ success: false, code: "INVALID_INVOICE_ID", message: "Valid invoice identity is required." });
+      }
+      const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+      const bill = await SalesHeader.findOne({ ...scope, _id: invoiceId, isActive: { $ne: false } }).lean();
+      if (!bill) return res.status(404).json({ success: false, code: "ACCESS_DENIED", message: "Invoice is unavailable." });
+      const firm = await Register.findOne({ ...scope, isActive: { $ne: false } }).select("gstNo").lean();
+      const normalized = normalizeGstResponse(req.body?.response);
+      if (String(req.body?.sellerGstin || "").trim().toUpperCase() !== String(firm?.gstNo || "").trim().toUpperCase()) {
+        return res.status(400).json({ success: false, code: "INVOICE_DATA_MISMATCH", message: "Seller GSTIN does not match the active firm." });
+      }
+      // Portal authenticity cannot be established from a browser-supplied boolean.
+      // Until the provider supplies a cryptographically verifiable response, imports remain unverified.
+      const verified = false;
+      if (!verified) {
+        return res.status(202).json({
+          success: true,
+          verified: false,
+          status: "Reconciliation Required",
+          normalized,
+          message: "Response authenticity could not be verified; no official GST metadata was synchronized.",
+        });
+      }
+      const saved = await persistGstResponse({
+        distributorId: req.auth.distributorId,
+        firmId: req.auth.firmId,
+        sellerGstin: firm.gstNo,
+        invoiceIdentity: bill._id,
+        documentType: String(req.body?.documentType || "E-Invoice"),
+        operationId: String(req.body?.operationId || ""),
+        response: req.body.response,
+      });
+      return res.json({ success: true, verified: true, result: saved });
+    } catch (error) {
+      return res.status(400).json({ success: false, code: "INVALID_PROVIDER_RESPONSE", message: "The GST response could not be validated." });
+    }
+  }
+);
+
+app.get(
+  "/api/sales/gst-response",
+  ensureConnection,
+  securityRouter.authorizeRequest("SALES", "SALES_BILLING", "view"),
+  async (req, res) => {
+    try {
+      const rows = await listGstResponses({
+        distributorId: req.auth.distributorId,
+        firmId: req.auth.firmId,
+        invoiceIdentity: req.query.invoiceId,
+        documentType: req.query.documentType,
+      });
+      return res.json({ success: true, responses: rows });
+    } catch (error) {
+      return res.status(500).json({ success: false, code: "GST_RESPONSE_UNAVAILABLE", message: "GST response history could not be loaded." });
+    }
+  }
+);
+
+app.get(
+  "/api/sales/einvoice-registration-status",
+  ensureConnection,
+  securityRouter.authorizeRequest("SALES", "SALES_BILLING", "view"),
+  async (req, res) => {
+    try {
+      const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+      const firm = await Register.findOne({ ...scope, isActive: { $ne: false } }).select("gstNo").lean();
+      return res.json({ success: true, ...(await dssRegistrationStatus(req.auth, firm)) });
+    } catch (error) {
+      return res.status(500).json({ success: false, code: "REGISTRATION_CHECK_FAILED", message: "Automatic E-Invoicing registration status could not be verified." });
+    }
+  },
+);
+
+app.get(
+  "/api/sales/einvoice-history",
+  ensureConnection,
+  securityRouter.authorizeRequest("SALES", "SALES_BILLING", "view"),
+  async (req, res) => {
+    try {
+      const rows = await listGstOperations({
+        distributorId: req.auth.distributorId,
+        firmId: req.auth.firmId,
+        limit: req.query.limit,
+        status: req.query.status,
+        documentType: req.query.documentType,
+      });
+      return res.json({ success: true, operations: rows });
+    } catch (error) {
+      return res.status(500).json({ success: false, code: "GST_HISTORY_UNAVAILABLE", message: "GST history could not be loaded." });
+    }
+  },
+);
+
+app.post(
   "/api/sales/einvoice-json",
   securityRouter.authorizeRequest("SALES", "SALES_BILLING", "view"),
   async (req, res) => {
     try {
       if (!req.auth?.firmId || !req.auth?.distributorId) {
-        return res.status(403).json({ success: false, message: "Invalid firm selection." });
+        return res.status(403).json({ success: false, code: "ACCESS_DENIED", message: "Invalid firm selection." });
       }
+      const ids = req.body?.ids;
+      if (!Array.isArray(ids) || !ids.length || ids.length > 500 || ids.some((id) => !mongoose.isValidObjectId(id))) {
+        return res.status(400).json({ success: false, code: "INVALID_INVOICE_ID", message: "Select valid invoices (maximum 500 at a time)." });
+      }
+      if (new Set(ids.map(String)).size !== ids.length) {
+        return res.status(400).json({ success: false, code: "INVALID_INVOICE_ID", message: "Duplicate invoice selection is not allowed." });
+      }
+      const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+      const salesmanScope = req.auth.role === "SALESMAN" ? { SalesmanCode: req.auth.salesmanCode || "__UNASSIGNED__" } : {};
+      const sales = await SalesHeader.find({
+        ...scope, ...salesmanScope, _id: { $in: ids }, isActive: { $ne: false },
+        IsBillCancelled: { $ne: true }, IsCancelled: { $ne: true },
+        BillStatus: { $not: /^cancelled$/i }, SalesEntryType: { $ne: "COUNTER_SALES" },
+        $expr: { $eq: [{ $trim: { input: { $ifNull: ["$IRNNo", ""] } } }, ""] },
+      }).lean();
+      if (sales.length !== ids.length) {
+        return res.status(404).json({ success: false, code: "DOCUMENT_ALREADY_GENERATED", message: "One or more selected invoices are unavailable or already have an IRN." });
+      }
+      const invoiceValues = {};
+      const actions = {};
+      let confirmationRequired = false;
+      for (const bill of sales) {
+        const id = String(bill._id);
+        const eligibility = evaluateEwaybillEligibility(bill, req.body?.transport || {});
+        if (eligibility.businessConfirmationRequired || eligibility.manualReviewRequired) confirmationRequired = true;
+        actions[id] = "E-Invoice Only";
+        invoiceValues[id] = {
+          netAmount: safeInvoiceAmount(bill.NetAmount),
+          billSeries: String(bill.BillSeries || ""),
+          billNo: Number(bill.BillNo || 0),
+          billDate: String(bill.BillDate || ""),
+        };
+      }
+      if (confirmationRequired) {
+        let payload;
+        try {
+          payload = verifyEinvoiceConfirmation({
+            token: req.body?.confirmationAuthorization,
+            auth: req.auth,
+            invoiceIds: ids,
+            invoiceValues,
+            actions,
+            transport: req.body?.transport || {},
+          });
+        } catch (error) {
+          return res.status(error.code === "CONFIRMATION_EXPIRED" ? 410 : 403).json({
+            success: false,
+            code: error.code,
+            message: error.message,
+          });
+        }
+        const consumed = await mongoose.connection.collection("Sys_EinvoiceConfirmation").updateOne(
+          { jti: payload.jti, status: "pending", userId: String(req.auth.id || ""), distributorId: String(req.auth.distributorId || ""), firmId: String(req.auth.firmId || ""), expiresAt: { $gt: new Date() } },
+          { $set: { status: "used", usedAt: new Date() } }
+        );
+        if (Number(consumed.modifiedCount || 0) !== 1) {
+          return res.status(409).json({ success: false, code: "CONFIRMATION_ALREADY_USED", message: "This confirmation authorization has already been used or expired." });
+        }
+      }
+      const firm = await Register.findOne({ ...scope, isActive: { $ne: false } }).lean();
+      const codes = [...new Set(sales.map((bill) => bill.PartyCode).filter(Boolean))];
+      const accounts = await Account.find({ ...scope, accountCode: { $in: codes } }).lean();
+      const parties = Object.fromEntries(accounts.map((account) => [account.accountCode, account]));
+      const payload = sales.map((bill) => buildEInvoiceJson(bill, firm, parties[bill.PartyCode]));
       const saved = await saveEInvoiceJson({
-        payload: req.body?.invoices,
+        payload,
         firmId: req.auth.firmId,
       });
+      await Promise.all(sales.map((bill) => createGstOperation({
+        operationId: crypto.randomUUID(),
+        distributorId: req.auth.distributorId,
+        firmId: req.auth.firmId,
+        sellerGstin: firm?.gstNo,
+        invoiceIdentity: String(bill._id),
+        documentType: "E-Invoice",
+        operationType: "Manual Server Save",
+        status: "JSON Generated",
+        manualOrAutomatic: "manual",
+        initiatingUserId: req.auth.id,
+      })));
       return res.status(201).json({ success: true, ...saved });
     } catch (error) {
       if (error.message?.startsWith("Select a valid E-Invoice")) {
@@ -13851,7 +14410,8 @@ app.post(
   (req, res) => {
     return res.status(501).json({
       success: false,
-      message: "E-Invoice portal API is not configured yet. The JSON remains saved in TsEinvoiceJSon.",
+      code: "DSS_NOT_CONFIGURED",
+      message: "You are not registered for Automatic E-Invoicing. Please contact Total Solution support to activate this service.",
     });
   }
 );
@@ -22520,14 +23080,18 @@ const saveLoadSettlement = (mode) => async (req, res) => {
             { $set: receiptFields },
             {
               upsert: true,
-              new: true,
+              returnDocument: "after",
               session,
               includeResultMetadata: true,
             }
           );
-          savedReceipt = receiptWrite.value;
+          savedReceipt = normalizeSettlementWriteResult(receiptWrite);
+          if (!savedReceipt) {
+            throw new Error("Settlement receipt write returned no persisted document.");
+          }
           newlyInsertedReceipt = receiptWrite.lastErrorObject?.updatedExisting === false &&
-            String(receiptWrite.lastErrorObject.upserted) === String(savedReceipt._id);
+            (receiptWrite.lastErrorObject.upserted == null ||
+              String(receiptWrite.lastErrorObject.upserted) === String(savedReceipt._id));
         }
         if (!newlyInsertedReceipt) await flushNewReceiptCheques(pendingCheques, session);
         await createHeldChequeInstrument(req, savedReceipt, session, {
@@ -22824,7 +23388,6 @@ const saveLoadSettlement = (mode) => async (req, res) => {
     } catch (error) {
       const status = error.statusCode || (error.code === 11000 ? 409 : 500);
       const outcome = error.statusCode ? "rejected" : "unconfirmed";
-      logOutcome(status, outcome, error.code || error.name);
       if (operationId && status === 500) {
         // Stack locations and allowlisted TypeError shapes identify programming
         // errors without logging request data, documents, or arbitrary messages.
@@ -22832,18 +23395,21 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           .map((line) => line.trim().match(/(?:\()?(?:[^()\s]+[\\/])?([^\\/():\s]+:\d+:\d+)\)?$/)?.[1])
           .filter(Boolean);
         const typeErrorMessage = error instanceof TypeError
-          ? String(error.message || "").match(/^(Cannot read properties of (?:undefined|null) \(reading '[A-Za-z_$][\w$]*'\)|[A-Za-z_$][\w$]* is not a function)$/)?.[0]
+          ? String(error.message || "").match(/^(?:Cannot (?:read|set) properties of (?:undefined|null) \((?:reading|setting) '[A-Za-z_$][\w$]*'\)|Cannot convert undefined or null to object|[A-Za-z_$][\w$]* is not a function)$/)?.[0]
           : undefined;
         console.error(JSON.stringify({
           event: "settlement.save.failure",
           requestId: res.getHeader("X-Request-Id"),
           operationId,
-          stage: saveStage,
+          executionStage: saveStage,
+          transactionState: session?.inTransaction?.() ? "active" : "not-active",
+          commitState: saveStage === "committed" ? "committed" : "unconfirmed",
           category: error.name || "Error",
           ...(typeErrorMessage && { typeErrorMessage }),
           frames,
         }));
       }
+      logOutcome(status, outcome, error.code || error.name);
       if (!operationId) console.error("Settle Load transaction error:", error);
       return res.status(status).json({
         success: false,
@@ -22853,7 +23419,17 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           "Settle Load save failed",
       });
     } finally {
-      await session?.endSession();
+      try {
+        await session?.endSession();
+      } catch (cleanupError) {
+        console.error(JSON.stringify({
+          event: "settlement.session.cleanup.failure",
+          requestId: res.getHeader("X-Request-Id"),
+          operationId,
+          executionStage: saveStage,
+          exceptionName: cleanupError?.name || "Error",
+        }));
+      }
     }
 };
 
@@ -22868,10 +23444,19 @@ app.get(
     }
     const operation = await SettleLoadSaveOperation.findById(settlementOperationKey(req.auth, operationId))
       .read("primary").readConcern("majority").lean();
+    const settlement = operation
+      ? await SettleLoad.findOne({
+          _id: operation.settlementId,
+          distributorId: req.auth.distributorId,
+          firmId: req.auth.firmId,
+          isActive: true,
+        }).select("_id").read("primary").readConcern("majority").lean()
+      : null;
+    const committed = Boolean(operation && settlement);
     res.set("Cache-Control", "no-store").json({
       success: true,
-      committed: Boolean(operation),
-      ...(operation && { data: { _id: operation.settlementId } }),
+      committed,
+      ...(committed && { outcome: "committed", data: { _id: settlement._id } }),
     });
   },
 );
