@@ -44,17 +44,34 @@ test("a retry verifies the outcome before resending the same operation key", asy
   assert.equal(keys[0], keys[1]);
 });
 
-test("changed entries are preserved while a prior settlement attempt is unconfirmed", async () => {
-  let writes = 0;
+test("changed entries retry with the same operation ID after an uncommitted attempt", async () => {
+  const keys = [];
   const input = setup(async (_url, options) => {
     if (options.method !== "POST") return response({ success: true, committed: false });
+    keys.push(options.headers["Idempotency-Key"]);
+    return keys.length === 1 ? response({ outcome: "unconfirmed" }, 500) : response({ success: true });
+  });
+  assert.equal((await submitSettleLoad(input)).success, false);
+  const changed = await submitSettleLoad({ ...input, body: { items: [2] } });
+  assert.equal(changed.success, true);
+  assert.equal(keys.length, 2);
+  assert.equal(keys[0], keys[1]);
+});
+
+test("changed entries do not post when the previous operation committed", async () => {
+  let writes = 0;
+  const input = setup(async (_url, options) => {
+    if (options.method !== "POST") return response({ success: true, committed: true });
     writes++;
     throw new TypeError("Failed to fetch");
   });
-  await submitSettleLoad(input);
+  assert.equal((await submitSettleLoad(input)).success, true);
+  // Simulate an unconfirmed response retained by the browser before status became visible.
+  input.storage.setItem(`erp:settle-load:pending:${JSON.stringify(input.scope)}`,
+    JSON.stringify({ operationId: crypto.randomUUID(), fingerprint: "old" }));
   const changed = await submitSettleLoad({ ...input, body: { items: [2] } });
   assert.equal(changed.success, false);
-  assert.match(changed.message, /previous save is still unconfirmed/);
+  assert.match(changed.message, /previous settlement was saved/);
   assert.equal(writes, 1);
 });
 

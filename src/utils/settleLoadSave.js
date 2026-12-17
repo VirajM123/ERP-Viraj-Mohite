@@ -41,9 +41,9 @@ export async function submitSettleLoad({ fetch, apiUrl, storage, scope, body }) 
       }
       return { success: true };
     }
-    if (pending.fingerprint !== fingerprint) {
-      return { success: false, message: "The previous save is still unconfirmed. Restore the entries from that attempt before retrying the same settlement." };
-    }
+    // Keep the original operation ID for changed entries. If the previous
+    // transaction commits meanwhile, the server's operation key and payload
+    // hash reject this changed request without posting a second settlement.
   } else {
     storage.setItem(storageKey, JSON.stringify({ operationId, fingerprint }));
   }
