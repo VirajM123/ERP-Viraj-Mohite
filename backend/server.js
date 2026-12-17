@@ -39,7 +39,7 @@ import {
 import { insertAuditEvents, prepareAuditEvent, writeAuditEvent } from "./audit.js";
 import { postBalancedJournal, postSettlementReceiptJournals, reverseSourceJournal } from "./accounting.js";
 import { salesLoadStatusCondition } from "../shared/salesLoadStatus.js";
-import { activeSettlementInvoiceReference, normalizeSettlementWriteResult, readLoadedSalesInvoices, readSettlementReceiptTotals, reserveSettlementAllocation, reserveSettlementAllocations, resolveLoadedSalesInvoice, settlementInvoiceAction } from "./settlementAllocation.js";
+import { activeSettlementInvoiceReference, isUnchangedSettlementPayload, normalizeSettlementWriteResult, readLoadedSalesInvoices, readSettlementReceiptTotals, reserveSettlementAllocation, reserveSettlementAllocations, resolveLoadedSalesInvoice, settlementInvoiceAction, settlementReceiptAuditSnapshot } from "./settlementAllocation.js";
 import { nextDocumentNumber, reserveDocumentNumberRange } from "./counters.js";
 import { businessDateIST } from "./businessDate.js";
 import { assertSalesDateAllowed } from "./generalSetupDatePolicy.js";
@@ -508,7 +508,7 @@ app.post("/api/register", ensureConnection, async (req, res) => {
       foodLicenceNo,
       apiKey,
       email,
-    } = req.body;
+    } = req.body && typeof req.body === "object" ? req.body : {};
 
     if (!firmCode || !firmName || !userName || !password) {
       return res.status(400).json({
@@ -13165,7 +13165,8 @@ app.post(
 
       if (
         !Array.isArray(items) ||
-        items.length === 0
+        items.length === 0 ||
+        items.some((item) => !item || typeof item !== "object")
       ) {
         throw new Error(
           "At least one product is required"
@@ -19799,7 +19800,8 @@ const attachLoadBillItemSnapshots = async (bills, conditions, distributorId, fir
   const previous = new Map((previousBills || []).map((bill) => [billKey(bill), bill]));
   const byKey = new Map(sales.map((bill) => [billKey(bill), bill]));
   const byId = new Map(sales.map((bill) => [String(bill._id), bill]));
-  for (const bill of bills) {
+  for (const bill of (Array.isArray(bills) ? bills : [])) {
+    if (!bill || typeof bill !== "object") continue;
     const saved = previous.get(billKey(bill));
     const sale = byId.get(String(bill.SalesBillId || "")) || byKey.get(billKey(bill));
     const source = Array.isArray(saved?.items) ? saved.items : sale?.items;
@@ -20310,12 +20312,14 @@ app.post(
   }
 );
 const settlementBillKey = (bill) => {
+  if (!bill || typeof bill !== "object") return "|";
   const series = bill.BillSeries ?? bill.Series ?? bill.billSeries ?? "";
-  return `${String(series).trim()}|${Number(bill.BillNo ?? bill.billNo)}`;
+  const billNo = Number(bill.BillNo ?? bill.billNo);
+  return `${String(series).trim()}|${Number.isFinite(billNo) ? billNo : String(bill.BillNo ?? bill.billNo ?? "")}`;
 };
 
 async function getLoadPostedReceipts(scope, bills, session = null) {
-  const references = bills.map((bill) => buildCreateLoadBillCondition({
+  const references = (Array.isArray(bills) ? bills : []).filter((bill) => bill && typeof bill === "object").map((bill) => buildCreateLoadBillCondition({
     BillSeries: bill.BillSeries ?? bill.Series ?? bill.billSeries,
     BillNo: bill.BillNo ?? bill.billNo,
   })).filter(Boolean);
@@ -20332,7 +20336,8 @@ async function getLoadPostedReceipts(scope, bills, session = null) {
 
   const invoices = new Map();
   const legacyInvoices = new Map();
-  for (const bill of bills) {
+  for (const bill of (Array.isArray(bills) ? bills : [])) {
+    if (!bill || typeof bill !== "object") continue;
     const key = settlementBillKey(bill);
     const candidates = salesByKey.get(key) || [];
     const invoiceId = String(bill.SalesBillId || bill.salesBillId || "");
@@ -20363,7 +20368,8 @@ async function getLoadPostedReceipts(scope, bills, session = null) {
   const posted = new Map();
   for (const receipt of receipts) {
     const seen = new Set();
-    for (const line of receipt.receiptBills || []) {
+    for (const line of (Array.isArray(receipt?.receiptBills) ? receipt.receiptBills : [])) {
+      if (!line || typeof line !== "object") continue;
       if (line.openingTransactionId || line.legacyUnmatched) continue;
       const invoiceId = line.salesInvoiceId || legacyInvoices.get(settlementBillKey({
         billSeries: line.trnSeries, billNo: line.trnNo,
@@ -22310,7 +22316,17 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           if (operation.payloadHash !== payloadHash) {
             throw Object.assign(new Error("This settlement operation was already used for different details."), { statusCode: 409 });
           }
-          return { _id: operation.settlementId };
+          saveStage = "operation-replay";
+          const committedSettlement = await SettleLoad.findOne({
+            _id: operation.settlementId,
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            isActive: true,
+          }).session(session).lean();
+          if (!committedSettlement) {
+            throw new Error("The settlement operation exists but its persisted settlement could not be verified.");
+          }
+          return committedSettlement;
         }
       }
       const { distributorId, firmId } = req.auth;
@@ -22339,9 +22355,11 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         settlementDate = requestedSettlement?.settlementDate ?? "",
         narration = requestedSettlement?.narration ?? "",
         items = [],
-        summary: submittedSummary = {},
+        summary: submittedSummary,
       } = req.body;
-      const summary = mode === "save" ? submittedSummary : {};
+      const summary = mode === "save" && submittedSummary && typeof submittedSummary === "object"
+        ? submittedSummary
+        : {};
 
       const cleanLoadSeries = String(
         requestedSettlement?.loadSeries ?? loadSeries
@@ -22400,6 +22418,17 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           throw Object.assign(new Error("Settlement edit permission is required."), { statusCode: 403 });
         }
       }
+      if (existingSettlement && mode === "save" && isUnchangedSettlementPayload(existingSettlement, req.body)) {
+        saveStage = "unchanged-save";
+        if (operationKey) {
+          await SettleLoadSaveOperation.create([{
+            _id: operationKey,
+            payloadHash,
+            settlementId: existingSettlement._id,
+          }], { session, ordered: true });
+        }
+        return existingSettlement;
+      }
       if (mode !== "save" && items.some((item) => item?.cancel === "Y" && typeof item.cancelInvoice !== "boolean")) {
         throw Object.assign(new Error("Specify whether this action removes the collection or cancels the invoice."), { statusCode: 400 });
       }
@@ -22411,7 +22440,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           items.map((item) => [getSettlementBillKey(item), item])
         );
 
-        const finalizedBillChanged = (existingSettlement.bills || []).some((savedItem) => {
+        const finalizedBillChanged = (Array.isArray(existingSettlement.bills) ? existingSettlement.bills : []).some((savedItem) => {
           const savedStatus = String(savedItem.status || "").trim().toLowerCase();
           const savedActionIsFinal =
             savedItem.cancel === "Y" ||
@@ -22447,12 +22476,12 @@ const saveLoadSettlement = (mode) => async (req, res) => {
 
       const loadSnapshotByBill = new Map();
       const ambiguousLoadReferences = new Set();
-      for (const bill of load.Bills || []) {
+      for (const bill of (Array.isArray(load.Bills) ? load.Bills : [])) {
         const key = `${String(bill.BillSeries ?? bill.Series ?? "").trim()}|${String(bill.BillNo ?? "").trim()}`;
         if (loadSnapshotByBill.has(key)) ambiguousLoadReferences.add(key);
         loadSnapshotByBill.set(key, bill);
       }
-      const previousSnapshotByBill = new Map((existingSettlement?.bills || []).map((bill) => [`${String(bill.billSeries || "").trim()}|${String(bill.billNo || "").trim()}`, bill]));
+      const previousSnapshotByBill = new Map((Array.isArray(existingSettlement?.bills) ? existingSettlement.bills : []).filter((bill) => bill && typeof bill === "object").map((bill) => [`${String(bill.billSeries || "").trim()}|${String(bill.billNo || "").trim()}`, bill]));
       const submittedKeys = new Set();
       for (const item of items) {
         const key = `${String(item.billSeries || "").trim()}|${String(item.billNo || "").trim()}`;
@@ -22684,7 +22713,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
       }
 
       saveStage = "posted-receipt-check";
-      const postedReceipts = await getLoadPostedReceipts(scope, load.Bills || [], session);
+      const postedReceipts = await getLoadPostedReceipts(scope, Array.isArray(load.Bills) ? load.Bills : [], session);
       for (const item of normalizedItems) {
         const posted = postedReceipts.get(settlementBillKey(item));
         if (!posted?.external) continue;
@@ -22698,8 +22727,15 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           ), { statusCode: 409 });
         }
         if (item.cancel !== "Y" && item.pending !== "Y") {
-          item.pendingAmount = posted.pendingAmount;
-          item.status = posted.pendingAmount > 0 ? "Partial" : "Received";
+          const reconciledPending = Number.isFinite(Number(posted?.pendingAmount))
+            ? Number(posted.pendingAmount)
+            : Math.max(
+              0,
+              Number(item.originalBillAmount ?? item.billAmount ?? 0) -
+              Math.max(Number(posted?.applied || 0), Number(item.receiptAmount || 0))
+            );
+          item.pendingAmount = reconciledPending;
+          item.status = reconciledPending > 0 ? "Partial" : "Received";
         }
       }
 
@@ -22795,7 +22831,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         ).length;
 
       saveStage = "settlement-write";
-      const settleLoad =
+      const settleLoadWrite =
         await SettleLoad.findOneAndUpdate(
           {
             distributorId,
@@ -22849,12 +22885,17 @@ const saveLoadSettlement = (mode) => async (req, res) => {
             },
           },
           {
-            new: true,
+            returnDocument: "after",
             upsert: !existingSettlement,
             session,
             setDefaultsOnInsert: true,
+            includeResultMetadata: true,
           }
         );
+      const settleLoad = normalizeSettlementWriteResult(settleLoadWrite);
+      if (!settleLoad) {
+        throw new Error("Settlement write returned no persisted settlement document.");
+      }
 
       /*
       * Create or update Receipt records only now.
@@ -23111,7 +23152,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           ],
         });
         receiptAuditEvents.push(prepareAuditEvent(req, {
-          entityType: "RECEIPT", entityId: String(savedReceipt._id), action: "CREATE", after: savedReceipt.toObject(),
+          entityType: "RECEIPT", entityId: String(savedReceipt._id), action: "CREATE", after: settlementReceiptAuditSnapshot(savedReceipt),
         }));
       }
       saveStage = "receipt-batch-write";
@@ -23388,7 +23429,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
     } catch (error) {
       const status = error.statusCode || (error.code === 11000 ? 409 : 500);
       const outcome = error.statusCode ? "rejected" : "unconfirmed";
-      if (operationId && status === 500) {
+      if (mode === "save" && status === 500) {
         // Stack locations and allowlisted TypeError shapes identify programming
         // errors without logging request data, documents, or arbitrary messages.
         const frames = String(error.stack || "").split("\n").slice(1, 4)
@@ -23397,20 +23438,26 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         const typeErrorMessage = error instanceof TypeError
           ? String(error.message || "").match(/^(?:Cannot (?:read|set) properties of (?:undefined|null) \((?:reading|setting) '[A-Za-z_$][\w$]*'\)|Cannot convert undefined or null to object|[A-Za-z_$][\w$]* is not a function)$/)?.[0]
           : undefined;
+        const sanitizedMessage = String(error.message || "")
+          .replace(/(?:mongodb(?:\+srv)?:\/\/)[^\s]+/gi, "[MONGODB_URI]")
+          .replace(/(?:Bearer\s+)[A-Za-z0-9._~-]+/gi, "[REDACTED]")
+          .slice(0, 500);
         console.error(JSON.stringify({
           event: "settlement.save.failure",
-          requestId: res.getHeader("X-Request-Id"),
+          requestId: req.id || req.requestId || res.getHeader("X-Request-Id"),
           operationId,
           executionStage: saveStage,
           transactionState: session?.inTransaction?.() ? "active" : "not-active",
           commitState: saveStage === "committed" ? "committed" : "unconfirmed",
-          category: error.name || "Error",
+          transactionOutcome: saveStage === "committed" ? "committed" : "unknown",
+          exceptionName: error.name || "Error",
+          sanitizedExceptionMessage: sanitizedMessage,
           ...(typeErrorMessage && { typeErrorMessage }),
           frames,
         }));
       }
       logOutcome(status, outcome, error.code || error.name);
-      if (!operationId) console.error("Settle Load transaction error:", error);
+      if (mode !== "save") console.error("Settle Load transaction error:", error);
       return res.status(status).json({
         success: false,
         ...(operationId && { outcome }),

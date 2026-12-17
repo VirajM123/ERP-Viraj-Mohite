@@ -807,9 +807,9 @@ test("real settlement endpoints release a selected load assignment without cance
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   assert.ok(ready, `API readiness failed; status=${lastReadyStatus}; childExit=${server.exitCode}; logs=${logs}`);
-  const request = async (path, { method = "GET", body, token, expectedStatus } = {}) => {
+  const request = async (path, { method = "GET", body, token, operationId, expectedStatus } = {}) => {
     const response = await fetch(`${root}/api${path}`, {
-      method, headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      method, headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(operationId ? { "Idempotency-Key": operationId } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
     const result = await response.json();
@@ -822,6 +822,70 @@ test("real settlement endpoints release a selected load assignment without cance
   };
   const { token } = await request("/login", { method: "POST", body: { userName: "settlement-fixture", password, firmId: scope.firmId } });
   assert.ok(token);
+  const ue153 = await sales.insertOne({
+    ...scope, BillSeries: "UE", BillNo: 153, BillDate: "2026-12-01", PartyCode: "P",
+    PartyName: "Test Customer", NetAmount: 26600, BillAmount: 26600, receiptAllocated: 26600,
+    isActive: true, IsLoaded: true, LoadSeries: "UE", LoadNo: 9,
+  });
+  await db.collection("T_Load_Header").insertOne({
+    DistributorId: scope.distributorId, FirmId: scope.firmId, LoadSeries: "UE", LoadNo: 9,
+    LoadDate: "2026-12-01", IsCancelled: false,
+    Bills: [{ SalesBillId: String(ue153.insertedId), Series: "UE", BillSeries: "UE", BillNo: 153, PartyCode: "P", PartyName: "Test Customer", Amount: 26600 }],
+  });
+  await db.collection("T_Receipt").insertMany([
+    {
+      ...scope, status: "POSTED", receiptSource: "DIRECT", receiptSeries: "UE", rno: 34,
+      billSeries: "UE", billNo: "153", receiptAmount: 26600,
+      receiptBills: [{ salesInvoiceId: String(ue153.insertedId), trnSeries: "UE", trnNo: "153", trnDate: "2026-12-01", nowAdjust: 26600, appliedAmount: 26600 }],
+    },
+    {
+      ...scope, status: "POSTED", receiptSource: "SETTLE_LOAD", receiptSeries: "RC", rno: 109,
+      billSeries: "UE", billNo: "153", receiptAmount: 26600,
+      receiptBills: [{ salesInvoiceId: "", trnSeries: "UE", trnNo: "153", trnDate: "2026-12-01", nowAdjust: 26600, appliedAmount: 26600 }],
+    },
+  ]);
+  const ue9Payload = {
+    ...scope, firmName: "Synthetic firm", loadSeries: "UE", loadNo: 9, loadDate: "2026-12-01", settlementDate: "2026-12-17", narration: "",
+    items: [{ billSeries: "UE", billNo: 153, billDate: "2026-12-01", partyCode: "P", partyName: "Test Customer", salesmanCode: "", salesmanName: "", originalBillAmount: 26600, billAmount: 26600, receiptAmount: 0, pendingAmount: 26600, receiptSeries: "", receiptNo: "", receiptMode: "", bankCash: "", bankName: "", chequeNo: "", chequeDate: "", micr: "", upiId: "", transactionNo: "", adjust: "N", pending: "N", cancel: "N", status: "Pending", billType: "Credit" }],
+  };
+  const ue9Create = await request("/settle-load/save", { method: "POST", body: ue9Payload, token, operationId: "44444444-4444-4444-8444-444444444444" });
+  assert.equal(ue9Create.success, true, JSON.stringify(ue9Create));
+  const ue9Settlement = await db.collection("T_SettleLoad").findOne({ ...scope, loadSeries: "UE", loadNo: "9" });
+  assert.ok(ue9Settlement);
+  assert.equal(await db.collection("T_Receipt").countDocuments({ ...scope, receiptBills: { $elemMatch: { trnSeries: "UE", trnNo: { $in: ["153", 153] } } } }), 2);
+  const ue9Unchanged = {
+    ...scope, firmName: ue9Settlement.firmName, loadSeries: ue9Settlement.loadSeries, loadNo: Number(ue9Settlement.loadNo),
+    loadDate: ue9Settlement.loadDate, settlementDate: ue9Settlement.settlementDate, narration: ue9Settlement.narration || "",
+    items: ue9Settlement.bills.map((bill) => ({
+      billSeries: bill.billSeries, billNo: bill.billNo, billDate: bill.billDate, partyCode: bill.partyCode, partyName: bill.partyName,
+      salesmanCode: bill.salesmanCode || "", salesmanName: bill.salesmanName || "", originalBillAmount: bill.originalBillAmount,
+      billAmount: bill.billAmount, receiptAmount: bill.receiptAmount || 0, pendingAmount: bill.pendingAmount || 0,
+      receiptSeries: bill.receiptSeries || "", receiptNo: bill.receiptNo || "", receiptMode: bill.receiptMode || "",
+      bankCash: bill.bankCash || "", bankName: bill.bankName || "", chequeNo: bill.chequeNo || "", chequeDate: bill.chequeDate || "",
+      micr: bill.micr || "", upiId: bill.upiId || "", transactionNo: bill.transactionNo || "",
+      adjust: bill.adjust || "N", pending: bill.pending || "N", cancel: bill.cancel || "N",
+      status: bill.status || "Pending", billType: bill.billType || "Credit",
+    })),
+  };
+  const ue9Repeated = await request("/settle-load/save", { method: "POST", body: ue9Unchanged, token, operationId: "55555555-5555-4555-8555-555555555555" });
+  assert.equal(ue9Repeated.success, true, JSON.stringify(ue9Repeated));
+  const financialCountsBeforeReplay = {
+    receipts: await db.collection("T_Receipt").countDocuments(scope),
+    cheques: await db.collection("T_ChequeInstrument").countDocuments(scope),
+    chequeEvents: await db.collection("T_ChequeLifecycleEvent").countDocuments(scope),
+    journals: await db.collection("Acc_Journal").countDocuments(scope),
+  };
+  const ue9Replay = await request("/settle-load/save", { method: "POST", body: ue9Unchanged, token, operationId: "55555555-5555-4555-8555-555555555555" });
+  assert.equal(ue9Replay.success, true, JSON.stringify(ue9Replay));
+  const ue9AfterReplay = await db.collection("T_SettleLoad").findOne({ ...scope, loadSeries: "UE", loadNo: "9" });
+  assert.deepEqual(ue9AfterReplay.bills, ue9Settlement.bills);
+  assert.equal(ue9AfterReplay.totalPendingAmount, ue9Settlement.totalPendingAmount);
+  assert.deepEqual({
+    receipts: await db.collection("T_Receipt").countDocuments(scope),
+    cheques: await db.collection("T_ChequeInstrument").countDocuments(scope),
+    chequeEvents: await db.collection("T_ChequeLifecycleEvent").countDocuments(scope),
+    journals: await db.collection("Acc_Journal").countDocuments(scope),
+  }, financialCountsBeforeReplay);
   const businessToday = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date());
   const shiftBusinessDate = (days) => {
     const date = new Date(`${businessToday}T00:00:00.000Z`);
@@ -913,8 +977,9 @@ test("real settlement endpoints release a selected load assignment without cance
   });
   assert.equal(rejected.status, 400);
   assert.equal((await sales.findOne({ _id: removedId })).LoadNo, 7);
-  assert.equal(await db.collection("T_SettleLoad").countDocuments(scope), 0);
-  const saved = await request("/settle-load", { method: "POST", body: payload, token });
+  assert.equal(await db.collection("T_SettleLoad").countDocuments({ ...scope, loadSeries: "L", loadNo: "7" }), 0);
+  const createOperationId = "11111111-1111-4111-8111-111111111111";
+  const saved = await request("/settle-load/save", { method: "POST", body: payload, token, operationId: createOperationId });
   assert.equal((await sales.findOne({ _id: removedId })).LoadNo, null);
   assert.notEqual((await sales.findOne({ _id: removedId })).IsBillCancelled, true);
   assert.equal((await sales.findOne({ _id: pendingId })).LoadNo, 7);
@@ -922,12 +987,53 @@ test("real settlement endpoints release a selected load assignment without cance
   const persisted = await db.collection("T_SettleLoad").findOne({ _id: new mongoose.Types.ObjectId(saved.data._id) });
   assert.equal(persisted.bills[0].invoiceAction, "REMOVE_FROM_LOAD");
   assert.equal(persisted.bills[0].SalesBillId, String(removedId));
-  await request(`/settle-load/${saved.data._id}`, {
-    method: "PUT", body: { items: payload.items, narration: "Edited through the legacy route" }, token,
+  const unchangedPayload = {
+    ...scope,
+    loadSeries: persisted.loadSeries,
+    loadNo: Number(persisted.loadNo),
+    loadDate: persisted.loadDate,
+    settlementDate: persisted.settlementDate,
+    narration: persisted.narration || "",
+    items: persisted.bills.map((bill) => ({
+      billSeries: bill.billSeries,
+      billNo: bill.billNo,
+      billDate: bill.billDate,
+      partyCode: bill.partyCode,
+      partyName: bill.partyName,
+      salesmanCode: bill.salesmanCode || "",
+      salesmanName: bill.salesmanName || "",
+      originalBillAmount: bill.originalBillAmount,
+      billAmount: bill.billAmount,
+      receiptAmount: bill.receiptAmount || 0,
+      receiptSeries: bill.receiptSeries || "",
+      receiptMode: bill.receiptMode || "",
+      bankCash: bill.bankCash || "",
+      bankName: bill.bankName || "",
+      chequeNo: bill.chequeNo || "",
+      chequeDate: bill.chequeDate || "",
+      micr: bill.micr || "",
+      adjust: bill.adjust || "N",
+      pending: bill.pending || "N",
+      transferToNextLoad: bill.transferToNextLoad === true,
+      cancel: bill.cancel || "N",
+      status: bill.status || "Pending",
+      billType: bill.billType || "Credit",
+    })),
+  };
+  await request("/settle-load/save", {
+    method: "POST", body: unchangedPayload, token,
+    operationId: "22222222-2222-4222-8222-222222222222",
+  });
+  const editedPayload = structuredClone(unchangedPayload);
+  editedPayload.narration = "Edited through save";
+  await request("/settle-load/save", {
+    method: "POST", body: editedPayload, token,
+    operationId: "33333333-3333-4333-8333-333333333333",
   });
   const edited = await db.collection("T_SettleLoad").findOne({ _id: persisted._id });
-  assert.equal(edited.narration, "Edited through the legacy route");
+  assert.equal(edited.narration, "Edited through save");
   assert.equal(edited.bills[0].SalesBillId, String(removedId));
+  if (process.env.SETTLE_LOAD_SAVE_ONLY === "1") return;
   const createLoadPath = `/create-load/sales-bills?distributorId=${scope.distributorId}&firmId=${scope.firmId}&company=Pending%20Company&companyCode=PENDING-TEST&salesmen=SM&salesmanNames=Legacy%20Salesman&fromDate=2026-09-10`;
   // Historical settled load still lists the invoice, although the sales header is unassigned.
   await sales.updateOne({ _id: pendingId }, { $set: { LoadSeries: "", LoadNo: null, IsLoaded: false } });

@@ -145,6 +145,71 @@ export function normalizeSettlementWriteResult(result) {
   return null;
 }
 
+export function settlementReceiptAuditSnapshot(receipt) {
+  if (!receipt || typeof receipt !== "object" || !receipt._id) {
+    throw new TypeError("Persisted settlement receipt is required for audit.");
+  }
+  const snapshot = typeof receipt.toObject === "function" ? receipt.toObject() : { ...receipt };
+  if (!snapshot || typeof snapshot !== "object" || !snapshot._id) {
+    throw new TypeError("Settlement receipt audit snapshot is invalid.");
+  }
+  return snapshot;
+}
+
+const normalizedText = (value) => String(value ?? "").trim();
+const normalizedNumber = (value) => Number.isFinite(Number(value)) ? Number(value) : 0;
+
+export function isUnchangedSettlementPayload(existingSettlement, body = {}) {
+  if (!existingSettlement) return false;
+  const existingItems = Array.from(existingSettlement.bills || []);
+  const submittedItems = Array.from(body.items || []);
+  if (existingItems.length !== submittedItems.length) return false;
+  if (normalizedText(existingSettlement.loadSeries) !== normalizedText(body.loadSeries)) return false;
+  if (normalizedText(existingSettlement.loadNo) !== normalizedText(body.loadNo)) return false;
+  if (normalizedText(existingSettlement.settlementDate) !== normalizedText(body.settlementDate)) return false;
+  if (normalizedText(existingSettlement.narration) !== normalizedText(body.narration)) return false;
+
+  const itemKey = (item) =>
+    `${normalizedText(item.billSeries ?? item.BillSeries).toUpperCase()}|${normalizedText(item.billNo ?? item.BillNo)}`;
+  const existingByKey = new Map(existingItems.map((item) => [itemKey(item), item]));
+  if (existingByKey.size !== existingItems.length) return false;
+
+  for (const submitted of submittedItems) {
+    const existing = existingByKey.get(itemKey(submitted));
+    if (!existing) return false;
+    const fields = [
+      ["originalBillAmount", "originalBillAmount"],
+      ["billAmount", "billAmount"],
+      ["receiptAmount", "receiptAmount"],
+      ["pendingAmount", "pendingAmount"],
+      ["receiptSeries", "receiptSeries"],
+      ["receiptNo", "receiptNo"],
+      ["receiptMode", "receiptMode"],
+      ["bankCash", "bankCash"],
+      ["bankName", "bankName"],
+      ["chequeNo", "chequeNo"],
+      ["chequeDate", "chequeDate"],
+      ["micr", "micr"],
+      ["upiId", "upiId"],
+      ["transactionNo", "transactionNo"],
+      ["adjust", "adjust"],
+      ["pending", "pending"],
+      ["cancel", "cancel"],
+      ["status", "status"],
+      ["billType", "billType"],
+    ];
+    for (const [existingField, submittedField] of fields) {
+      const numeric = ["originalBillAmount", "billAmount", "receiptAmount", "pendingAmount"].includes(existingField);
+      if (numeric) {
+        if (normalizedNumber(existing[existingField]) !== normalizedNumber(submitted[submittedField])) return false;
+      } else if (normalizedText(existing[existingField]).toUpperCase() !== normalizedText(submitted[submittedField]).toUpperCase()) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 export async function reserveSettlementAllocations({ sales, Receipt, scope, entries, session, historicalTotals }) {
   const allocations = new Map();
   const floors = [];
