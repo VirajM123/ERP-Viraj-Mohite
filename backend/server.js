@@ -21736,12 +21736,14 @@ const saveLoadSettlement = (mode) => async (req, res) => {
     let session;
     let attempts = 0;
     let transactionStartedAt;
+    let saveStage = "initializing";
     const timings = mode === "save" && process.env.SETTLE_LOAD_TIMINGS === "1"
       ? { receiptProcessingMs: 0, billTypeWritesMs: 0, billTypeUpdates: 0 }
       : undefined;
 
     const saveSettlement = async () => {
       attempts += 1;
+      saveStage = "operation-check";
       if (operationKey) {
         const operation = await SettleLoadSaveOperation.findById(operationKey).session(session).lean();
         if (operation) {
@@ -21806,6 +21808,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         throw Object.assign(new Error("No Settle Load bills found"), { statusCode: 400 });
       }
 
+      saveStage = "load-lookup";
       const load = await LoadHeader.findOne({
         DistributorId: distributorId,
         FirmId: firmId,
@@ -22120,6 +22123,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         item.salesman = item.salesmanName || item.salesman || item.salesmanCode || "";
       }
 
+      saveStage = "posted-receipt-check";
       const postedReceipts = await getLoadPostedReceipts(scope, load.Bills || [], session);
       for (const item of normalizedItems) {
         const posted = postedReceipts.get(settlementBillKey(item));
@@ -22230,6 +22234,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           (item) => item.cancel === "Y"
         ).length;
 
+      saveStage = "settlement-write";
       const settleLoad =
         await SettleLoad.findOneAndUpdate(
           {
@@ -22334,6 +22339,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         ? await readSettlementReceiptTotals({ Receipt, scope, items: newReceiptItems, session })
         : new Map();
       const sales = mongoose.connection.collection("T_Sal_Header");
+      saveStage = "receipt-allocation";
       const allocations = invoicesById.size > 1 && invoicesById.size === newReceiptItems.length
         ? await reserveSettlementAllocations({
           sales, Receipt, scope, session, historicalTotals,
@@ -22357,6 +22363,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           throw Object.assign(new Error("A receipt already exists for one or more bills in this settlement."), { statusCode: 409 });
         }
       }
+      saveStage = "receipt-processing";
       for (const item of receiptItems) {
         const reference = `${item.billSeries}|${item.billNo}`;
         const previous = previousSnapshotByBill.get(reference);
@@ -22543,6 +22550,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           entityType: "RECEIPT", entityId: String(savedReceipt._id), action: "CREATE", after: savedReceipt.toObject(),
         }));
       }
+      saveStage = "receipt-batch-write";
       if (pendingReceipts.length) {
         const insertedReceipts = await Receipt.insertMany(pendingReceipts, { ordered: true, session });
         if (insertedReceipts.length !== pendingReceipts.length ||
@@ -22551,6 +22559,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         }
       }
       await flushNewReceiptCheques(pendingCheques, session);
+      saveStage = "receipt-journal-write";
       await postSettlementReceiptJournals(scope, receiptJournals, session);
       await insertAuditEvents(receiptAuditEvents, session);
       if (timings) timings.receiptProcessingMs += performance.now() - receiptProcessingStartedAt;
@@ -22775,10 +22784,12 @@ const saveLoadSettlement = (mode) => async (req, res) => {
       load.Status = "SETTLED";
       load.IsSettled = true;
 
+      saveStage = "load-write";
       await load.save({
         session,
       });
 
+      saveStage = "operation-write";
       if (operationKey) {
         await SettleLoadSaveOperation.create([{
           _id: operationKey, payloadHash, settlementId: settleLoad._id,
@@ -22802,6 +22813,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
       session = await mongoose.startSession();
       transactionStartedAt = Date.now();
       const settleLoad = await session.withTransaction(saveSettlement, operationId ? { writeConcern: { w: "majority" } } : undefined);
+      saveStage = "committed";
       logOutcome(200, "committed");
       return res.json({
         success: true,
@@ -22813,6 +22825,25 @@ const saveLoadSettlement = (mode) => async (req, res) => {
       const status = error.statusCode || (error.code === 11000 ? 409 : 500);
       const outcome = error.statusCode ? "rejected" : "unconfirmed";
       logOutcome(status, outcome, error.code || error.name);
+      if (operationId && status === 500) {
+        // Stack locations and allowlisted TypeError shapes identify programming
+        // errors without logging request data, documents, or arbitrary messages.
+        const frames = String(error.stack || "").split("\n").slice(1, 4)
+          .map((line) => line.trim().match(/(?:\()?(?:[^()\s]+[\\/])?([^\\/():\s]+:\d+:\d+)\)?$/)?.[1])
+          .filter(Boolean);
+        const typeErrorMessage = error instanceof TypeError
+          ? String(error.message || "").match(/^(Cannot read properties of (?:undefined|null) \(reading '[A-Za-z_$][\w$]*'\)|[A-Za-z_$][\w$]* is not a function)$/)?.[0]
+          : undefined;
+        console.error(JSON.stringify({
+          event: "settlement.save.failure",
+          requestId: res.getHeader("X-Request-Id"),
+          operationId,
+          stage: saveStage,
+          category: error.name || "Error",
+          ...(typeErrorMessage && { typeErrorMessage }),
+          frames,
+        }));
+      }
       if (!operationId) console.error("Settle Load transaction error:", error);
       return res.status(status).json({
         success: false,
