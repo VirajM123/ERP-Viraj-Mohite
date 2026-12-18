@@ -476,10 +476,24 @@
 .einvoice-page .einvoice-table-wrap .einvoice-status { min-width: 0; padding: 3px 6px; border-radius: 4px; background: #fff2dc; color: #8c5a07; font-size: 10px; font-weight: 600; }
 .einvoice-page .einvoice-table-wrap .einvoice-status.is-generated { background: #e2f4e8; color: #156c3a; }
 .einvoice-selected-total { color: #3c526e; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.einvoice-page .einvoice-status-filter { display: inline-flex; align-items: center; gap: 6px; color: #53647c; font-size: 11px; white-space: nowrap; }
+.einvoice-page .einvoice-status-filter select { width: auto; max-width: 190px; min-height: 30px; padding: 3px 6px; border: 1px solid #cbd8e6; border-radius: 5px; background: #fff; color: #193b63; }
 .einvoice-page .einvoice-bottom-bar { position: sticky; bottom: 0; z-index: 4; border-color: #cbd9ea; box-shadow: 0 -2px 12px #183a6010; }
 .einvoice-page .einvoice-bottom-bar button.einvoice-json-action { border-color: #087e77; background: #087e77; color: #fff; }
 .einvoice-page .einvoice-bottom-bar button.einvoice-json-action:hover:not(:disabled) { background: #066b65; }
 .einvoice-page .einvoice-bottom-bar button.einvoice-upload-action { border-color: #193b63; color: #193b63; }
+.einvoice-page .einvoice-bottom-bar { flex-wrap: wrap; gap: 8px 12px; }
+.einvoice-page .einvoice-bottom-bar .einvoice-select-all,
+.einvoice-page .einvoice-bottom-bar .einvoice-selected-total { flex: 0 0 auto; margin: 0; white-space: nowrap; }
+.einvoice-page .einvoice-bottom-bar .einvoice-spacer { flex: 1 1 12px; min-width: 0; }
+.einvoice-page .einvoice-bottom-bar button,
+.einvoice-page .einvoice-bottom-bar .einvoice-import-action { min-height: 36px !important; }
+.einvoice-page .einvoice-bottom-bar button:disabled { opacity: .48; cursor: not-allowed; }
+@media (max-width: 760px) {
+  .einvoice-page .einvoice-bottom-bar .einvoice-spacer { display: none; }
+  .einvoice-page .einvoice-bottom-bar button,
+  .einvoice-page .einvoice-bottom-bar .einvoice-import-action { flex: 1 1 42%; justify-content: center; }
+}
 .einvoice-dialog-backdrop { position: fixed; z-index: 1000; inset: 0; display: grid; place-items: center; padding: 16px; background: #0e244569; }
 .einvoice-dialog { width: min(420px, 100%); padding: 20px; border: 1px solid #cbd9ea; border-radius: 9px; background: #fff; box-shadow: 0 18px 54px #0c25474d; }
 .einvoice-dialog h2 { margin: 0 0 10px !important; font-size: 17px !important; }
@@ -515,3 +529,52 @@
 .einvoice-page .einvoice-import-action { display: inline-flex; align-items: center; gap: 6px; min-height: 30px; padding: 0 8px; border: 1px solid #cbd8e6; border-radius: 5px; color: #193b63; cursor: pointer; font-size: 11px; font-weight: 600; }
 .einvoice-import-action input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 @media (max-width: 800px) { .einvoice-waybill-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } .einvoice-transport-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* GST invoice toolbar: keep the title and controls in separate layout tracks. */
+.einvoice-page .einvoice-result-heading {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 16px;
+  row-gap: 8px;
+  min-height: 42px !important;
+}
+.einvoice-page .einvoice-result-heading > div:first-child { min-width: 0; }
+.einvoice-page .einvoice-result-heading-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px 12px;
+  min-width: 0;
+}
+.einvoice-page .einvoice-status-filter { gap: 7px; flex: none; }
+.einvoice-page .einvoice-status-filter select { width: 190px; height: 31px; margin: 0; }
+.einvoice-page .einvoice-result-heading-actions .einvoice-count { white-space: nowrap; }
+@media (max-width: 1050px) {
+  .einvoice-page .einvoice-result-heading { grid-template-columns: minmax(0, 1fr); }
+  .einvoice-page .einvoice-result-heading-actions { justify-content: flex-start; }
+}
+@media (max-width: 600px) {
+  .einvoice-page .einvoice-result-heading-actions .einvoice-count { white-space: normal; }
+  .einvoice-page .einvoice-status-filter { flex-wrap: wrap; }
+}
+
+.einvoice-page .einvoice-import-file { display: none; }
+.einvoice-page .einvoice-bottom-bar button.einvoice-import-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px !important;
+  padding: 0 12px !important;
+  border: 1px solid #b9cde7;
+  border-radius: 6px !important;
+  background: #f4f8ff;
+  color: #194b82;
+  font-size: 11px !important;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.einvoice-page .einvoice-bottom-bar button.einvoice-import-action svg { width: 16px; height: 16px; flex: none; }
+.einvoice-page .einvoice-bottom-bar button.einvoice-import-action:hover:not(:disabled) { border-color: #6a9cd4; background: #e9f2ff; }
+.einvoice-page .einvoice-bottom-bar button.einvoice-import-action:disabled { opacity: .48; }

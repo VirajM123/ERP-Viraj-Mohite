@@ -45,13 +45,14 @@ export function buildEInvoiceJson(bill, firm, party) {
 
   const itemList = items.map((item, index) => {
     const qty = number(item.qty ?? item.quantity ?? item.Qty);
+    const freeQty = number(item.free ?? item.Free ?? item.freeQty ?? item.FreeQty);
     const taxable = money(item.taxable);
     const cgst = money(item.cgst);
     const sgst = money(item.sgst);
     const igst = money(item.igst);
     const product = bill.historicalSnapshot?.products?.[index];
     const gross = money(qty * number(item.rate ?? item.salesRate ?? item.SRate));
-    return {
+    const mapped = {
       SlNo: String(index + 1), PrdDesc: item.productName || product?.name || item.product || "",
       IsServc: "N", HsnCd: String(item.hsn || item.HSN || product?.hsn),
       Qty: qty, Unit: String(item.unit || product?.unit || "UNT").toUpperCase(),
@@ -61,19 +62,24 @@ export function buildEInvoiceJson(bill, firm, party) {
       CesRt: 0, CesAmt: 0, CesNonAdvlAmt: 0, StateCesRt: 0, StateCesAmt: 0,
       StateCesNonAdvlAmt: 0, OthChrg: 0, TotItemVal: money(item.amount || taxable + cgst + sgst + igst),
     };
+    if (freeQty > 0) mapped.FreeQty = freeQty;
+    return mapped;
   });
   const stateCode = (value) => gstin(value).slice(0, 2);
   const sellerState = stateCode(sellerGstin);
   const buyerState = stateCode(buyerGstin);
   const discount = money(number(bill.GrossAmount) - number(bill.TaxableValue));
   const otherCharge = money(bill.AddLessAmount);
-  const rounding = money(number(bill.NetAmount) - number(bill.TaxableValue) - number(bill.IGSTAmount) - number(bill.CGSTAmount) - number(bill.SGSTAmount) - otherCharge);
+  const rounding = money(number(bill.NetAmount) - number(bill.TaxableValue) - number(bill.IGSTAmount) - number(bill.CGSTAmount) - number(bill.SGSTAmount) - otherCharge + discount);
+  const sellerTradeName = firm.tradeName || firm.TrdNm || firm.firmName;
+  const buyerTradeName = party.tradeName || party.TrdNm || party.accountName;
+  const buyerAddress2 = party.add2 || party.address2 || null;
   return {
     Version: "1.1",
-    TranDtls: { TaxSch: "GST", SupTyp: "B2B", IgstOnIntra: "N", RegRev: null, EcmGstin: null },
+    TranDtls: { TaxSch: "GST", SupTyp: buyerGstin ? "B2B" : "B2C", IgstOnIntra: sellerState !== buyerState ? "Y" : "N", RegRev: null, EcmGstin: null },
     DocDtls: { Typ: "INV", No: no, Dt: date },
-    SellerDtls: { Gstin: sellerGstin, LglNm: firm.firmName, TrdNm: firm.firmName, Addr1: firm.address1, Addr2: firm.address2 || null, Loc: firm.city, Pin: pin(firm.pinCode), Stcd: sellerState, Ph: firm.phoneNo || firm.mobileNo || null, Em: firm.email || null },
-    BuyerDtls: { Gstin: buyerGstin, LglNm: party.accountName, TrdNm: party.accountName, Pos: buyerState, Addr1: party.address, Addr2: party.add2 || null, Loc: party.town, Pin: pin(party.pinCode), Stcd: buyerState, Ph: party.phoneNo || party.mobileNo || null, Em: party.emailId || null },
+    SellerDtls: { Gstin: sellerGstin, LglNm: firm.legalName || firm.firmName, TrdNm: sellerTradeName, Addr1: firm.address1, Addr2: firm.address2 || null, Loc: firm.city, Pin: pin(firm.pinCode), Stcd: sellerState, Ph: firm.phoneNo || firm.mobileNo || null, Em: firm.email || null },
+    BuyerDtls: { Gstin: buyerGstin, LglNm: party.accountName, TrdNm: buyerTradeName, Pos: buyerState, Addr1: party.address, Addr2: buyerAddress2, Loc: party.town, Pin: pin(party.pinCode), Stcd: buyerState, Ph: party.phoneNo || party.mobileNo || null, Em: party.emailId || null },
     ValDtls: { AssVal: money(bill.TaxableValue), IgstVal: money(bill.IGSTAmount), CgstVal: money(bill.CGSTAmount), SgstVal: money(bill.SGSTAmount), CesVal: 0, StCesVal: 0, Discount: Math.max(0, discount), OthChrg: otherCharge, RndOffAmt: rounding, TotInvVal: money(bill.NetAmount) },
     ItemList: itemList,
   };

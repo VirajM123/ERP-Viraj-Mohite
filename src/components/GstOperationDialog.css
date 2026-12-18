@@ -1,0 +1,40 @@
+.gst-operation-dialog-backdrop { position: fixed; z-index: 12000; inset: 0; display: grid; place-items: center; padding: 16px; background: rgb(15 23 42 / 48%); }
+.gst-operation-dialog { width: min(980px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: hidden; display: flex; flex-direction: column; border: 1px solid #dbe3ee; border-radius: 12px; background: #fff; box-shadow: 0 18px 48px rgb(15 23 42 / 24%); color: #172033; font-family: Inter, sans-serif; animation: gst-operation-in 180ms ease-out both; }
+.gst-operation-heading { display: grid; grid-template-columns: 48px 1fr 34px; align-items: center; gap: 12px; padding: 16px 18px 12px; border-bottom: 1px solid #e5ebf3; }
+.gst-operation-icon { display: grid; width: 48px; height: 48px; place-items: center; border-radius: 50%; }
+.gst-operation-icon.is-success { background: #ecfdf5; color: #15803d; }
+.gst-operation-icon.is-warning { background: #fff7ed; color: #b45309; }
+.gst-operation-heading h2 { margin: 0 0 4px; font-size: 17px; }
+.gst-operation-heading p { margin: 0; color: #64748b; font-size: 12px; }
+.gst-operation-close { width: 34px; height: 34px; min-height: 34px !important; padding: 0 !important; border: 0 !important; background: transparent !important; color: #64748b !important; }
+.gst-operation-summary { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 7px; padding: 10px 18px; }
+.gst-operation-summary span { display: flex; flex-direction: column; gap: 2px; min-height: 48px; padding: 7px 9px; border: 1px solid #dce6f1; border-radius: 7px; background: #f8fafc; color: #64748b; font-size: 10px; }
+.gst-operation-summary b { color: #173454; font-size: 15px; }
+.gst-operation-summary .is-success b { color: #15803d; }
+.gst-operation-summary .is-failed b { color: #b91c1c; }
+.gst-operation-summary .is-warning b { color: #b45309; }
+.gst-operation-toolbar { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 0 18px 10px; }
+.gst-operation-toolbar label { display: flex; align-items: center; gap: 6px; margin-right: auto; color: #475569; font-size: 12px; }
+.gst-operation-toolbar select { height: 32px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; }
+.gst-operation-toolbar button, .gst-operation-actions button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 0 10px; border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; color: #475569; font-size: 12px; font-weight: 600; cursor: pointer; }
+.gst-operation-table-wrap { min-height: 180px; max-height: 48vh; margin: 0 18px; overflow: auto; border: 1px solid #dbe4ef; border-radius: 7px; }
+.gst-operation-table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.gst-operation-table th { position: sticky; top: 0; z-index: 1; background: #e8eef6; color: #263d58; }
+.gst-operation-table th, .gst-operation-table td { padding: 8px; border-bottom: 1px solid #e5ebf3; text-align: left; vertical-align: top; }
+.gst-operation-table td small { display: block; margin-top: 3px; color: #64748b; }
+.gst-operation-errors { margin-top: 6px; color: #334155; }
+.gst-operation-errors summary { cursor: pointer; color: #b91c1c; font-weight: 700; }
+.gst-operation-errors ul { margin: 6px 0 0; padding-left: 18px; }
+.gst-operation-errors li { margin: 5px 0; }
+.gst-operation-errors li small { color: #64748b; }
+.gst-result-status { display: inline-flex; padding: 3px 6px; border-radius: 5px; font-size: 10px; font-weight: 700; }
+.gst-result-status.is-success { background: #ecfdf5; color: #15803d; }
+.gst-result-status.is-failed { background: #fef2f2; color: #b91c1c; }
+.gst-result-status.is-duplicate { background: #fff7ed; color: #b45309; }
+.gst-result-status.is-skipped { background: #f1f5f9; color: #475569; }
+.gst-result-status.is-pending, .gst-result-status.is-unconfirmed { background: #eff6ff; color: #24549a; }
+.gst-operation-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px 16px; }
+.gst-operation-actions .gst-operation-retry { border-color: #b45309; color: #b45309; }
+.gst-operation-actions .gst-operation-close-action { border-color: #24549a; background: #24549a; color: #fff; }
+@media (max-width: 760px) { .gst-operation-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); } .gst-operation-toolbar { flex-wrap: wrap; justify-content: flex-start; } .gst-operation-toolbar label { flex-basis: 100%; } }
+@keyframes gst-operation-in { from { opacity: 0; transform: translateY(7px) scale(.98); } to { opacity: 1; transform: translateY(0) scale(1); } }

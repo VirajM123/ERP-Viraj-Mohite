@@ -54,15 +54,37 @@ import { commitTransactionReliably, runRetryableTransaction } from "./transactio
 import { createMfaRouter, issueMfaChallenge, mfaMandatory } from "./mfa.js";
 import { purchaseSupplierFilter } from "./purchaseSupplier.js";
 import { saveEInvoiceJson } from "./einvoiceJsonFiles.js";
+import { matchesGstDocumentFilter } from "../src/utils/gstDocumentStatus.js";
+import { validateGstImportCandidate, retainUnverifiedGstImport, hasTrustedGstImportEvidence } from "./services/gst/gstImportReview.js";
+import { createGeneratedGstBatch, claimGeneratedGstBatch, completeGeneratedGstBatch } from "./services/gst/gstGeneratedBatch.js";
 import { buildEInvoiceCandidateQuery } from "./einvoiceFilters.js";
 import { evaluateDocumentActions, evaluateEwaybillEligibility, safeInvoiceAmount } from "./services/gst/ewaybillEligibility.js";
 import { issueEinvoiceConfirmation, verifyEinvoiceConfirmation } from "./services/gst/einvoiceConfirmation.js";
 import { buildEInvoiceJson } from "../shared/einvoiceJson.js";
-import { dssRegistrationStatus } from "./services/gst/dssClient.js";
-import { createGstOperation, listGstOperations } from "./services/gst/gstOperationStore.js";
+import {
+  dssRegistrationStatus,
+  DssProviderError,
+  getDssEwayBillByIrn,
+  getDssIrn,
+  getDssIrnByDocument,
+  getDssResponseErrorMessage,
+  submitDssDocument,
+} from "./services/gst/dssClient.js";
+import { claimGstOperation, createGstOperation, listGstOperations, updateGstOperation } from "./services/gst/gstOperationStore.js";
 import { buildManualEWayBillJson, validateManualEWayBillInput } from "./services/gst/ewaybillManualBuilder.js";
-import { normalizeGstResponse, persistGstResponse, listGstResponses } from "./services/gst/gstResponseMapper.js";
+import { buildDssEWayBillRequest } from "./services/gst/dssEWayBillRequestAdapter.js";
+import {
+  gstFinancialYearForInvoiceDate,
+  hasRequiredGstResponse,
+  normalizeGstResponse,
+  normalizeGstStatus,
+  persistGstResponse,
+  listGstResponses,
+  syncVerifiedGstMetadata,
+} from "./services/gst/gstResponseMapper.js";
 import { observeRequest } from "./observability.js";
+import { buildGstInvoiceResult, summarizeGstOperationResults, GST_OUTCOME } from "./services/gst/gstOperationResults.js";
+import { validateEinvoiceGeneration } from "../shared/gstValidation.js";
 import {
   getCreditNoteReportValues,
   getPartySalesBillTotals,
@@ -2582,6 +2604,19 @@ const salesHeaderSchema = new mongoose.Schema(
     CancelledBy: { type: String, default: "" },
     CancelReason: { type: String, default: "" },
     DueDate: String,
+    IRNNo: { type: String, default: "" },
+    AckNo: { type: String, default: "" },
+    AckDate: { type: String, default: "" },
+    QRCode: { type: String, default: "" },
+    SignedQRCode: { type: String, default: "" },
+    SignedInvoice: { type: String, default: "" },
+    EInvoiceStatus: { type: String, default: "" },
+    EwayBillNo: { type: String, default: "" },
+    EwayBillDate: { type: String, default: "" },
+    EwayBillValidUntil: { type: String, default: "" },
+    EwayBillStatus: { type: String, default: "" },
+    GstProviderReference: { type: String, default: "" },
+    GstDocumentStatus: { type: String, default: "" },
 
     SalesmanCode: String,
     SalesmanName: String,
@@ -13784,21 +13819,41 @@ app.get(
       try { candidateQuery = buildEInvoiceCandidateQuery(req.query, scope, req.auth); }
       catch (error) { return res.status(400).json({ success: false, message: error.message }); }
       const { filter: salesFilter, level, series, loadNo, page, pageSize } = candidateQuery;
+      const documentStatus = String(req.query.documentStatus || "All Invoices");
+      if (!["All Invoices", "Pending E-Invoice", "Pending E-Way Bill", "Both Pending", "Completed", "Failed / Review Required"].includes(documentStatus)) {
+        return res.status(400).json({ success: false, message: "Invalid document status filter." });
+      }
       if (level === "Load Wise") {
         const load = await LoadHeader.exists({ DistributorId: distributorId, FirmId: firmId, LoadSeries: series, LoadNo: loadNo, IsCancelled: { $ne: true } });
         if (!load) return res.status(400).json({ success: false, message: "Selected load does not exist for this firm." });
       }
-      const [sales, firm] = await Promise.all([
-        SalesHeader.find(salesFilter)
-          .select("BillDate BillSeries BillNo LoadSeries LoadNo PartyCode PartyName TaxableValue CGSTAmount SGSTAmount IGSTAmount NetAmount IRNNo EwayBillNo EwayBillStatus AckNo BillStatus IsBillCancelled IsCancelled DispatchState deliveryState GoodsTransported SupplyType")
-          .sort({ BillDate: 1, BillSeries: 1, BillNo: 1, _id: 1 }).skip((page - 1) * pageSize).limit(pageSize).lean(),
-        Register.findOne({ ...scope, isActive: { $ne: false } }).select("firmCode firmName address1 address2 city pinCode state phoneNo mobileNo email gstNo").lean(),
-      ]);
-      const total = await SalesHeader.countDocuments(salesFilter);
+      const projection = "BillDate BillSeries BillNo LoadSeries LoadNo PartyCode PartyName TaxableValue CGSTAmount SGSTAmount IGSTAmount NetAmount IRNNo AckNo AckDate EInvoiceStatus EwayBillNo EwayBillDate EwayBillValidUntil EwayBillStatus BillStatus IsBillCancelled IsCancelled DispatchState DeliveryState GoodsTransported SupplyType";
+      const sort = { BillSeries: 1, BillNo: 1, BillDate: 1, _id: 1 };
+      const firmPromise = Register.findOne({ ...scope, isActive: { $ne: false } }).select("firmCode firmName address1 address2 city pinCode state phoneNo mobileNo email gstNo").lean();
+      let sales;
+      let total;
+      if (documentStatus === "All Invoices") {
+        [sales, total] = await Promise.all([
+          SalesHeader.find(salesFilter).select(projection).sort(sort).skip((page - 1) * pageSize).limit(pageSize).lean(),
+          SalesHeader.countDocuments(salesFilter),
+        ]);
+      } else {
+        sales = [];
+        total = 0;
+        const cursor = SalesHeader.find(salesFilter).select(projection).sort(sort).lean().cursor();
+        for await (const bill of cursor) {
+          const row = { ...bill, EwayBillApplicability: evaluateEwaybillEligibility(bill).status };
+          if (!matchesGstDocumentFilter(row, documentStatus)) continue;
+          if (total >= (page - 1) * pageSize && sales.length < pageSize) sales.push(row);
+          total += 1;
+        }
+      }
+      const firm = await firmPromise;
       const codes = [...new Set(sales.map((bill) => bill.PartyCode).filter(Boolean))];
       const accounts = await Account.find({ ...scope, accountCode: { $in: codes } }).select("accountCode gstNo").lean();
       const parties = Object.fromEntries(accounts.map((account) => [account.accountCode, account]));
-      return res.json({ success: true, sales, firm, parties, total, page, pageSize, totalPages: Math.ceil(total / pageSize) });
+      const rows = sales.map((bill) => ({ ...bill, EwayBillApplicability: evaluateEwaybillEligibility(bill).status }));
+      return res.json({ success: true, sales: rows, firm, parties, total, page, pageSize, totalPages: Math.ceil(total / pageSize) });
     } catch (error) {
       console.error("E-Invoice candidates error:", error);
       return res.status(500).json({ success: false, message: "Could not load E-Invoice records." });
@@ -13947,9 +14002,6 @@ app.post(
           (documentSelection.einvoice !== true && documentSelection.ewayBill !== true)) {
         return res.status(400).json({ success: false, code: "INVALID_DOCUMENT_ACTION", message: "Select a valid document action." });
       }
-      if (documentSelection.einvoice === true && documentSelection.ewayBill === true) {
-        return res.status(400).json({ success: false, code: "INVALID_DOCUMENT_ACTION", message: "E-Way Bill portal JSON generation is not supported in this phase." });
-      }
       const decisions = req.body?.decisions;
       if (!decisions || typeof decisions !== "object") {
         return res.status(400).json({ success: false, code: "CONFIRMATION_REQUIRED", message: "This invoice requires E-Way Bill confirmation before E-Invoice JSON generation." });
@@ -13964,20 +14016,27 @@ app.post(
         if (documentSelection.einvoice && irnPresent) {
           return res.status(409).json({ success: false, code: "DOCUMENT_ALREADY_GENERATED", message: "This invoice already has an IRN. IRN regeneration is blocked." });
         }
+        if (documentSelection.ewayBill && String(bill.EwayBillNo || "").trim()) {
+          return res.status(409).json({ success: false, code: "DOCUMENT_ALREADY_GENERATED", message: "An E-Way Bill already exists for this invoice." });
+        }
         const eligibility = evaluateEwaybillEligibility(bill, req.body?.transport || {});
         const decision = String(decisions[id] || "").trim();
         if (eligibility.businessConfirmationRequired || eligibility.manualReviewRequired) {
-          if (decision !== "E-Invoice Only" && decision !== "E-Invoice + E-Way Bill") {
+          if (decision !== "E-Invoice Only" && decision !== "E-Invoice + E-Way Bill" && decision !== "E-Way Bill") {
             return res.status(400).json({ success: false, code: "CONFIRMATION_REQUIRED", message: "This invoice requires an explicit E-Way Bill confirmation decision." });
           }
         }
-        if (decision && decision !== "E-Invoice Only" && decision !== "E-Invoice + E-Way Bill") {
+        const defaultAction = documentSelection.einvoice && documentSelection.ewayBill
+          ? "E-Invoice + E-Way Bill"
+          : documentSelection.einvoice ? "E-Invoice Only" : "E-Way Bill";
+        const allowedActions = documentSelection.einvoice && documentSelection.ewayBill
+          ? ["E-Invoice Only", "E-Invoice + E-Way Bill"]
+          : [defaultAction];
+        const action = decision || defaultAction;
+        if (!allowedActions.includes(action)) {
           return res.status(400).json({ success: false, code: "INVALID_DOCUMENT_ACTION", message: "Invalid document action." });
         }
-        if (decision === "E-Invoice + E-Way Bill") {
-          return res.status(400).json({ success: false, code: "INVALID_DOCUMENT_ACTION", message: "E-Way Bill portal JSON generation is not supported in this phase." });
-        }
-        actions[id] = documentSelection.ewayBill === true ? "E-Way Bill" : "E-Invoice Only";
+        actions[id] = action;
         invoiceValues[id] = {
           netAmount: safeInvoiceAmount(bill.NetAmount),
           billSeries: String(bill.BillSeries || ""),
@@ -14085,6 +14144,52 @@ app.post(
           billDate: String(bill.BillDate || ""),
         };
       }
+      const firm = await Register.findOne({ ...scope, isActive: { $ne: false } }).lean();
+      const codes = [...new Set(sales.map((bill) => bill.PartyCode).filter(Boolean))];
+      const accounts = await Account.find({ ...scope, accountCode: { $in: codes } }).lean();
+      const parties = Object.fromEntries(accounts.map((account) => [account.accountCode, account]));
+      const productCodes = [...new Set(sales.flatMap((bill) =>
+        (Array.isArray(bill.items) ? bill.items : []).map((item) =>
+          String(item.productCode || item.ProductCode || item.productId || item.code ||
+            String(item.product || "").split(" - ")[0] || "").trim()
+        ).filter(Boolean)
+      ))];
+      const products = await Product.find({ ...scope, productCode: { $in: productCodes }, isActive: true }).lean();
+      const productMap = new Map(products.map((product) => [String(product.productCode), product]));
+      const preConfirmationValidation = sales.map((bill) => validateEinvoiceGeneration({
+        bill,
+        firm,
+        party: parties[bill.PartyCode],
+        productMap,
+      })).filter((validation) => !validation.valid);
+      if (preConfirmationValidation.length) {
+        const results = preConfirmationValidation.map((validation) => {
+          const bill = sales.find((row) => `${row.BillSeries || ""}${row.BillNo ?? ""}` === validation.invoiceNumber);
+          return buildGstInvoiceResult({
+            bill,
+            documentType: "E_INVOICE",
+            outcome: GST_OUTCOME.FAILED,
+            processingStage: "VALIDATION",
+            errorCode: "EINVOICE_VALIDATION_FAILED",
+            message: "E-Invoice validation failed.",
+            correctiveAction: "Correct the listed Customer, Firm or Product Master fields and generate again.",
+            retryEligible: true,
+            errors: validation.errors,
+          });
+        });
+        return res.status(422).json({
+          success: false,
+          outcome: "FAILED",
+          stage: "VALIDATION",
+          code: "EINVOICE_VALIDATION_FAILED",
+          operationType: "E-Invoice JSON Generation",
+          overallOutcome: "FAILED",
+          requestId: crypto.randomUUID(),
+          message: "E-Invoice validation failed.",
+          summary: summarizeGstOperationResults(results),
+          results,
+        });
+      }
       if (confirmationRequired) {
         try {
           verifyEinvoiceConfirmation({
@@ -14103,10 +14208,6 @@ app.post(
           });
         }
       }
-      const firm = await Register.findOne({ ...scope, isActive: { $ne: false } }).lean();
-      const codes = [...new Set(sales.map((bill) => bill.PartyCode).filter(Boolean))];
-      const accounts = await Account.find({ ...scope, accountCode: { $in: codes } }).lean();
-      const parties = Object.fromEntries(accounts.map((account) => [account.accountCode, account]));
       const payload = sales.map((bill) => buildEInvoiceJson(bill, firm, parties[bill.PartyCode]));
       await Promise.all(sales.map((bill) => createGstOperation({
         operationId: crypto.randomUUID(),
@@ -14123,7 +14224,14 @@ app.post(
       return res.json({ success: true, payload, count: payload.length });
     } catch (error) {
       console.error("E-Invoice export error:", error);
-      return res.status(500).json({ success: false, code: "INVALID_INVOICE_PAYLOAD", message: "Could not generate the E-Invoice export." });
+      return res.status(500).json({
+        success: false,
+        outcome: "FAILED",
+        stage: "JSON_CONSTRUCTION",
+        code: "EINVOICE_JSON_CONSTRUCTION_FAILED",
+        message: "The E-Invoice JSON could not be constructed.",
+        requestId: crypto.randomUUID(),
+      });
     }
   }
 );
@@ -14142,9 +14250,12 @@ app.post(
         return res.status(400).json({ success: false, code: "INVALID_INVOICE_ID", message: "Duplicate invoice selection is not allowed." });
       }
       const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
-      const sales = await SalesHeader.find({ ...scope, _id: { $in: ids }, isActive: { $ne: false }, IsBillCancelled: { $ne: true }, IsCancelled: { $ne: true }, BillStatus: { $not: /^cancelled$/i } }).lean();
+      const sales = await SalesHeader.find({ ...scope, _id: { $in: ids }, isActive: { $ne: false }, IsBillCancelled: { $ne: true }, IsCancelled: { $ne: true }, BillStatus: { $not: /^cancelled$/i } }).sort({ _id: 1 }).lean();
       if (sales.length !== ids.length) {
         return res.status(404).json({ success: false, code: "DOCUMENT_ALREADY_GENERATED", message: "One or more selected invoices are unavailable or cancelled." });
+      }
+      if (sales.some((bill) => String(bill.EwayBillNo || "").trim())) {
+        return res.status(409).json({ success: false, code: "DOCUMENT_ALREADY_GENERATED", message: "An E-Way Bill already exists for one or more selected invoices." });
       }
       const firm = await Register.findOne({ ...scope, isActive: { $ne: false } }).lean();
       const codes = [...new Set(sales.map((bill) => bill.PartyCode).filter(Boolean))];
@@ -14196,9 +14307,12 @@ app.post(
       if (errors.length) {
         return res.status(422).json({ success: false, code: "INVOICE_VALIDATION_FAILED", message: "One or more E-Way Bill invoices failed validation.", invoices: errors });
       }
+      const payload = { version: "1.0.1118", billLists: invoices.flatMap((invoice) => invoice.billLists) };
+      const batch = await createGeneratedGstBatch({ ...scope, sellerGstin: firm?.gstNo, invoiceIds: ids, documentType: "E-Way Bill", payload, userId: req.auth.id });
       return res.json({
         success: true,
-        payload: { version: "1.0.1118", billLists: invoices.flatMap((invoice) => invoice.billLists) },
+        payload,
+        ...batch,
         count: invoices.length,
       });
     } catch (error) {
@@ -14221,19 +14335,26 @@ app.post(
       const bill = await SalesHeader.findOne({ ...scope, _id: invoiceId, isActive: { $ne: false } }).lean();
       if (!bill) return res.status(404).json({ success: false, code: "ACCESS_DENIED", message: "Invoice is unavailable." });
       const firm = await Register.findOne({ ...scope, isActive: { $ne: false } }).select("gstNo").lean();
-      const normalized = normalizeGstResponse(req.body?.response);
       if (String(req.body?.sellerGstin || "").trim().toUpperCase() !== String(firm?.gstNo || "").trim().toUpperCase()) {
         return res.status(400).json({ success: false, code: "INVOICE_DATA_MISMATCH", message: "Seller GSTIN does not match the active firm." });
       }
-      // Portal authenticity cannot be established from a browser-supplied boolean.
-      // Until the provider supplies a cryptographically verifiable response, imports remain unverified.
-      const verified = false;
+      let candidate;
+      try {
+        candidate = validateGstImportCandidate({ response: req.body?.response, bill, firm, documentType: req.body?.documentType });
+      } catch (error) {
+        return res.status(400).json({ success: false, code: error.message, message: "The response does not match this firm's invoice and document identity." });
+      }
+      const retained = await retainUnverifiedGstImport({ ...scope, invoiceId: bill._id, documentType: req.body.documentType, response: req.body.response, normalized: candidate.normalized, userId: req.auth.id });
+      // Browser-supplied verification is never trusted. Official import requires
+      // a server-trustable cryptographic provider response, which remains unavailable.
+      const verified = hasTrustedGstImportEvidence(req.body.response);
       if (!verified) {
         return res.status(202).json({
           success: true,
           verified: false,
           status: "Reconciliation Required",
-          normalized,
+          normalized: candidate.normalized,
+          summary: { successfullyImported: 0, alreadyExisting: candidate.alreadyExisting ? 1 : 0, unmatched: 0, rejected: 0, failed: 0, pendingReview: retained.alreadyImported ? 0 : 1, duplicateReview: retained.alreadyImported ? 1 : 0 },
           message: "Response authenticity could not be verified; no official GST metadata was synchronized.",
         });
       }
@@ -14242,8 +14363,19 @@ app.post(
         firmId: req.auth.firmId,
         sellerGstin: firm.gstNo,
         invoiceIdentity: bill._id,
+        invoiceDate: bill.BillDate,
         documentType: String(req.body?.documentType || "E-Invoice"),
         operationId: String(req.body?.operationId || ""),
+        response: req.body.response,
+        verified: true,
+      });
+      await syncVerifiedGstMetadata({
+        distributorId: req.auth.distributorId,
+        firmId: req.auth.firmId,
+        sellerGstin: firm.gstNo,
+        invoiceIdentity: bill._id,
+        invoiceDate: bill.BillDate,
+        documentType: String(req.body?.documentType || "E-Invoice"),
         response: req.body.response,
       });
       return res.json({ success: true, verified: true, result: saved });
@@ -14273,14 +14405,162 @@ app.get(
 );
 
 app.get(
+  "/api/sales/gst-response-download",
+  ensureConnection,
+  securityRouter.authorizeRequest("SALES", "SALES_BILLING", "view"),
+  async (req, res) => {
+    try {
+      if (!mongoose.isValidObjectId(req.query.invoiceId)) {
+        return res.status(400).json({ success: false, code: "INVALID_INVOICE_ID", message: "Valid invoice identity is required." });
+      }
+      const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+      const bill = await SalesHeader.findOne({ ...scope, _id: req.query.invoiceId, isActive: { $ne: false } }).lean();
+      if (!bill) {
+        return res.status(404).json({ success: false, code: "ACCESS_DENIED", message: "Invoice is unavailable." });
+      }
+      const rows = await listGstResponses({
+        ...scope,
+        invoiceIdentity: req.query.invoiceId,
+        documentType: req.query.documentType,
+      });
+      const verified = rows.filter((row) => row.verified === true);
+      if (!verified.length) {
+        return res.status(404).json({ success: false, code: "VERIFIED_RESULT_NOT_FOUND", message: "No verified GST result is stored for this invoice." });
+      }
+      return res.json({
+        success: true,
+        invoiceIdentity: String(bill._id),
+        documentType: String(req.query.documentType || ""),
+        results: verified,
+      });
+    } catch (error) {
+      return res.status(500).json({ success: false, code: "GST_DOWNLOAD_UNAVAILABLE", message: "Verified GST results could not be retrieved." });
+    }
+  }
+);
+
+app.get(
+  "/api/sales/gst-provider-redownload",
+  ensureConnection,
+  securityRouter.authorizeRequest("SALES", "SALES_BILLING", "view"),
+  async (req, res) => {
+    try {
+      const invoiceId = String(req.query.invoiceId || "");
+      const documentType = String(req.query.documentType || "");
+      if (!mongoose.isValidObjectId(invoiceId) || !["E-Invoice", "E-Way Bill"].includes(documentType)) {
+        return res.status(400).json({ success: false, code: "INVALID_PROVIDER_LOOKUP", message: "A valid invoice and document type are required." });
+      }
+      const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+      const bill = await SalesHeader.findOne({ ...scope, _id: invoiceId, isActive: { $ne: false } }).lean();
+      if (!bill) return res.status(404).json({ success: false, code: "ACCESS_DENIED", message: "Invoice is unavailable." });
+      const financialYear = gstFinancialYearForInvoiceDate(bill.BillDate);
+      const firm = await Register.findOne({ ...scope, isActive: { $ne: false } }).lean();
+      const registration = await dssRegistrationStatus(req.auth, firm);
+      const service = documentType === "E-Invoice" ? "einvoice" : "ewaybill";
+      if (!registration.automaticSubmissionEnabled || registration[documentType === "E-Invoice" ? "einvoiceRegistered" : "ewayBillRegistered"] !== true) {
+        return res.status(403).json({ success: false, code: "DSS_NOT_REGISTERED", message: "The active firm is not registered for this DSS service." });
+      }
+
+      const toDisplayDate = (value) => {
+        const raw = String(value || "").slice(0, 10);
+        if (/^\d{2}\/\d{2}\/\d{4}$/.test(raw)) return raw;
+        if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return `${raw.slice(8, 10)}/${raw.slice(5, 7)}/${raw.slice(0, 4)}`;
+        return "";
+      };
+      let irn = String(bill.IRNNo || "").trim();
+      let response;
+      if (documentType === "E-Invoice") {
+        response = irn
+          ? await getDssIrn({ service, sellerGstin: firm.gstNo, irn })
+          : await getDssIrnByDocument({
+              service,
+              sellerGstin: firm.gstNo,
+              documentType: "INV",
+              documentNumber: `${bill.BillSeries || ""}${bill.BillNo ?? ""}`,
+              documentDate: toDisplayDate(bill.BillDate),
+            });
+      } else {
+        if (!irn) {
+          const irnResponse = await getDssIrnByDocument({
+            service,
+            sellerGstin: firm.gstNo,
+            documentType: "INV",
+            documentNumber: `${bill.BillSeries || ""}${bill.BillNo ?? ""}`,
+            documentDate: toDisplayDate(bill.BillDate),
+          });
+          irn = normalizeGstResponse(irnResponse).irn;
+        }
+        if (!irn) {
+          return res.status(404).json({ success: false, code: "PROVIDER_IRN_NOT_FOUND", message: "The provider has no retrievable IRN for this invoice." });
+        }
+        response = await getDssEwayBillByIrn({ service, sellerGstin: firm.gstNo, irn });
+      }
+      const normalized = normalizeGstResponse(response);
+      if (!hasRequiredGstResponse(response, documentType)) {
+        return res.status(404).json({ success: false, code: "PROVIDER_RESULT_NOT_FOUND", message: "The provider did not return an existing official document." });
+      }
+      const operationId = crypto.randomUUID();
+      await persistGstResponse({
+        ...scope,
+        sellerGstin: firm.gstNo,
+        invoiceIdentity: invoiceId,
+        invoiceDate: bill.BillDate,
+        documentType,
+        operationId,
+        response,
+        verified: true,
+      });
+      await syncVerifiedGstMetadata({
+        ...scope,
+        sellerGstin: firm.gstNo,
+        invoiceIdentity: invoiceId,
+        invoiceDate: bill.BillDate,
+        documentType,
+        response,
+      });
+      await createGstOperation({
+        operationId,
+        ...scope,
+        sellerGstin: firm.gstNo,
+        invoiceIdentity: invoiceId,
+        financialYear,
+        environment: "production",
+        documentType,
+        operationType: "Provider Redownload",
+        status: "Reconciled",
+        reconciliationStatus: "Reconciled",
+        manualOrAutomatic: "automatic",
+        initiatingUserId: req.auth.id,
+      });
+      await updateGstOperation({
+        ...scope,
+        operationId,
+        status: "Success",
+        reconciliationStatus: "Reconciled",
+        financialYear,
+        providerReference: normalized.irn || normalized.ewayBillNo,
+        ...(documentType === "E-Invoice" ? { einvoiceStatus: "Generated" } : { ewayBillStatus: "Generated" }),
+      });
+      return res.json({ success: true, verified: true, invoiceIdentity: invoiceId, documentType, result: normalized });
+    } catch (error) {
+      return res.status(error instanceof DssProviderError ? error.statusCode : 500).json({
+        success: false,
+        code: String(error.code || "GST_PROVIDER_REDOWNLOAD_FAILED"),
+        message: "The existing provider document could not be retrieved.",
+      });
+    }
+  },
+);
+
+app.get(
   "/api/sales/einvoice-registration-status",
   ensureConnection,
   securityRouter.authorizeRequest("SALES", "SALES_BILLING", "view"),
   async (req, res) => {
     try {
       const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
-      const firm = await Register.findOne({ ...scope, isActive: { $ne: false } }).select("gstNo").lean();
-      return res.json({ success: true, ...(await dssRegistrationStatus(req.auth, firm)) });
+      const firm = await Register.findOne({ ...scope, isActive: { $ne: false } }).select("firmCode firmName gstNo").lean();
+      return res.json({ success: true, firm, ...(await dssRegistrationStatus(req.auth, firm)) });
     } catch (error) {
       return res.status(500).json({ success: false, code: "REGISTRATION_CHECK_FAILED", message: "Automatic E-Invoicing registration status could not be verified." });
     }
@@ -14329,7 +14609,7 @@ app.post(
         IsBillCancelled: { $ne: true }, IsCancelled: { $ne: true },
         BillStatus: { $not: /^cancelled$/i }, SalesEntryType: { $ne: "COUNTER_SALES" },
         $expr: { $eq: [{ $trim: { input: { $ifNull: ["$IRNNo", ""] } } }, ""] },
-      }).lean();
+      }).sort({ _id: 1 }).lean();
       if (sales.length !== ids.length) {
         return res.status(404).json({ success: false, code: "DOCUMENT_ALREADY_GENERATED", message: "One or more selected invoices are unavailable or already have an IRN." });
       }
@@ -14347,6 +14627,52 @@ app.post(
           billNo: Number(bill.BillNo || 0),
           billDate: String(bill.BillDate || ""),
         };
+      }
+      const firm = await Register.findOne({ ...scope, isActive: { $ne: false } }).lean();
+      const codes = [...new Set(sales.map((bill) => bill.PartyCode).filter(Boolean))];
+      const accounts = await Account.find({ ...scope, accountCode: { $in: codes } }).lean();
+      const parties = Object.fromEntries(accounts.map((account) => [account.accountCode, account]));
+      const productCodes = [...new Set(sales.flatMap((bill) =>
+        (Array.isArray(bill.items) ? bill.items : []).map((item) =>
+          String(item.productCode || item.ProductCode || item.productId || item.code ||
+            String(item.product || "").split(" - ")[0] || "").trim()
+        ).filter(Boolean)
+      ))];
+      const products = await Product.find({ ...scope, productCode: { $in: productCodes }, isActive: true }).lean();
+      const productMap = new Map(products.map((product) => [String(product.productCode), product]));
+      const preConfirmationValidation = sales.map((bill) => validateEinvoiceGeneration({
+        bill,
+        firm,
+        party: parties[bill.PartyCode],
+        productMap,
+      })).filter((validation) => !validation.valid);
+      if (preConfirmationValidation.length) {
+        const results = preConfirmationValidation.map((validation) => {
+          const bill = sales.find((row) => `${row.BillSeries || ""}${row.BillNo ?? ""}` === validation.invoiceNumber);
+          return buildGstInvoiceResult({
+            bill,
+            documentType: "E_INVOICE",
+            outcome: GST_OUTCOME.FAILED,
+            processingStage: "VALIDATION",
+            errorCode: "EINVOICE_VALIDATION_FAILED",
+            message: "E-Invoice validation failed.",
+            correctiveAction: "Correct the listed Customer, Firm or Product Master fields and generate again.",
+            retryEligible: true,
+            errors: validation.errors,
+          });
+        });
+        return res.status(422).json({
+          success: false,
+          outcome: "FAILED",
+          stage: "VALIDATION",
+          code: "EINVOICE_VALIDATION_FAILED",
+          operationType: "E-Invoice JSON Generation",
+          overallOutcome: "FAILED",
+          requestId: crypto.randomUUID(),
+          message: "E-Invoice validation failed.",
+          summary: summarizeGstOperationResults(results),
+          results,
+        });
       }
       if (confirmationRequired) {
         let payload;
@@ -14374,15 +14700,12 @@ app.post(
           return res.status(409).json({ success: false, code: "CONFIRMATION_ALREADY_USED", message: "This confirmation authorization has already been used or expired." });
         }
       }
-      const firm = await Register.findOne({ ...scope, isActive: { $ne: false } }).lean();
-      const codes = [...new Set(sales.map((bill) => bill.PartyCode).filter(Boolean))];
-      const accounts = await Account.find({ ...scope, accountCode: { $in: codes } }).lean();
-      const parties = Object.fromEntries(accounts.map((account) => [account.accountCode, account]));
       const payload = sales.map((bill) => buildEInvoiceJson(bill, firm, parties[bill.PartyCode]));
       const saved = await saveEInvoiceJson({
         payload,
         firmId: req.auth.firmId,
       });
+      const batch = await createGeneratedGstBatch({ ...scope, sellerGstin: firm?.gstNo, invoiceIds: ids, documentType: "E-Invoice", payload, userId: req.auth.id });
       await Promise.all(sales.map((bill) => createGstOperation({
         operationId: crypto.randomUUID(),
         distributorId: req.auth.distributorId,
@@ -14395,25 +14718,444 @@ app.post(
         manualOrAutomatic: "manual",
         initiatingUserId: req.auth.id,
       })));
-      return res.status(201).json({ success: true, ...saved });
+      return res.status(201).json({ success: true, ...saved, ...batch, payload });
     } catch (error) {
       if (error.message?.startsWith("Select a valid E-Invoice")) {
         return res.status(400).json({ success: false, message: error.message });
       }
       console.error("E-Invoice JSON save error:", error);
-      return res.status(500).json({ success: false, message: "Could not save E-Invoice JSON." });
+      return res.status(500).json({
+        success: false,
+        outcome: "FAILED",
+        stage: "FILE_SAVE",
+        code: "EINVOICE_FILE_SAVE_FAILED",
+        message: "The valid E-Invoice JSON was generated, but the server file could not be saved.",
+        requestId: crypto.randomUUID(),
+      });
     }
   }
 );
 app.post(
   "/api/sales/einvoice-upload",
+  ensureConnection,
   securityRouter.authorizeRequest("SALES", "SALES_BILLING", "view"),
-  (req, res) => {
-    return res.status(501).json({
-      success: false,
-      code: "DSS_NOT_CONFIGURED",
-      message: "You are not registered for Automatic E-Invoicing. Please contact Total Solution support to activate this service.",
-    });
+  async (req, res) => {
+    try {
+      const ids = req.body?.ids;
+      const selection = req.body?.documentSelection;
+      const transport = req.body?.transport && typeof req.body.transport === "object" ? req.body.transport : {};
+      if (!Array.isArray(ids) || !ids.length || ids.length > 100 ||
+          ids.some((id) => !mongoose.isValidObjectId(id)) ||
+          new Set(ids.map(String)).size !== ids.length) {
+        return res.status(400).json({ success: false, code: "INVALID_INVOICE_ID", message: "Select valid, unique invoices (maximum 100 at a time)." });
+      }
+      const includeEInvoice = selection?.einvoice === true;
+      const includeEWayBill = selection?.ewayBill === true;
+      if (!includeEInvoice && !includeEWayBill) {
+        return res.status(400).json({ success: false, code: "INVALID_DOCUMENT_ACTION", message: "Select E-Invoice, E-Way Bill or both." });
+      }
+      if (includeEInvoice && includeEWayBill) {
+        return res.status(400).json({ success: false, code: "GENERATED_BATCH_REQUIRED", message: "Generate each document type separately before upload." });
+      }
+
+      const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+      const salesmanScope = req.auth.role === "SALESMAN" ? { SalesmanCode: req.auth.salesmanCode || "__UNASSIGNED__" } : {};
+      const sales = await SalesHeader.find({
+        ...scope,
+        ...salesmanScope,
+        _id: { $in: ids },
+        isActive: { $ne: false },
+        IsBillCancelled: { $ne: true },
+        IsCancelled: { $ne: true },
+        BillStatus: { $not: /^cancelled$/i },
+        SalesEntryType: { $ne: "COUNTER_SALES" },
+      }).sort({ _id: 1 }).lean();
+      if (sales.length !== ids.length) {
+        return res.status(404).json({ success: false, code: "ACCESS_DENIED", message: "One or more selected invoices are unavailable or cancelled." });
+      }
+      const invoiceValues = {};
+      const actions = {};
+      for (const bill of sales) {
+        const id = String(bill._id);
+        const defaultAction = includeEInvoice && includeEWayBill
+          ? "E-Invoice + E-Way Bill"
+          : includeEInvoice ? "E-Invoice Only" : "E-Way Bill";
+        const action = String(req.body?.decisions?.[id] || defaultAction).trim();
+        const allowedActions = includeEInvoice && includeEWayBill
+          ? ["E-Invoice Only", "E-Invoice + E-Way Bill"]
+          : [defaultAction];
+        if (!allowedActions.includes(action)) {
+          return res.status(400).json({ success: false, code: "INVALID_DOCUMENT_ACTION", message: "Select a valid document action for every invoice." });
+        }
+        const eligibility = evaluateEwaybillEligibility(bill, transport);
+        if (eligibility.businessConfirmationRequired || eligibility.manualReviewRequired) {
+          if (!req.body?.decisions?.[id] || req.body.decisions[id] === "Review") {
+            return res.status(403).json({ success: false, code: "CONFIRMATION_REQUIRED", message: "The selected GST documents require explicit confirmation." });
+          }
+        }
+        if (action !== "E-Way Bill" && String(bill.IRNNo || "").trim()) {
+          const results = [buildGstInvoiceResult({
+            bill,
+            documentType: "E-Invoice",
+            outcome: GST_OUTCOME.DUPLICATE,
+            processingStage: "Duplicate check",
+            errorCode: "DOCUMENT_ALREADY_GENERATED",
+            message: `An E-Invoice is already registered with IRN ${String(bill.IRNNo).trim()}.`,
+            correctiveAction: "No new E-Invoice is required; generate or reconcile E-Way Bill independently.",
+            retryEligible: false,
+            externalRegistrationConfirmed: true,
+            existingReference: String(bill.IRNNo).trim(),
+          })];
+          return res.status(409).json({
+            success: false,
+            code: "DOCUMENT_ALREADY_GENERATED",
+            operationType: "Automatic GST Upload",
+            overallOutcome: "DUPLICATE",
+            requestId: crypto.randomUUID(),
+            summary: summarizeGstOperationResults(results),
+            results,
+            message: "One or more invoices are already registered.",
+          });
+        }
+        if (action !== "E-Invoice Only" && String(bill.EwayBillNo || "").trim()) {
+          const results = [buildGstInvoiceResult({
+            bill,
+            documentType: "E-Way Bill",
+            outcome: GST_OUTCOME.DUPLICATE,
+            processingStage: "Duplicate check",
+            errorCode: "DOCUMENT_ALREADY_GENERATED",
+            message: `An E-Way Bill already exists: ${String(bill.EwayBillNo).trim()}.`,
+            correctiveAction: "No duplicate E-Way Bill will be submitted.",
+            retryEligible: false,
+            externalRegistrationConfirmed: true,
+            existingReference: String(bill.EwayBillNo).trim(),
+          })];
+          return res.status(409).json({
+            success: false,
+            code: "DOCUMENT_ALREADY_GENERATED",
+            operationType: "Automatic GST Upload",
+            overallOutcome: "DUPLICATE",
+            requestId: crypto.randomUUID(),
+            summary: summarizeGstOperationResults(results),
+            results,
+            message: "One or more invoices already have an E-Way Bill.",
+          });
+        }
+        actions[id] = action;
+        invoiceValues[id] = {
+          netAmount: safeInvoiceAmount(bill.NetAmount),
+          billSeries: String(bill.BillSeries || ""),
+          billNo: Number(bill.BillNo || 0),
+          billDate: String(bill.BillDate || ""),
+        };
+      }
+      const needsEInvoice = Object.values(actions).some((action) => action !== "E-Way Bill");
+      const needsEWayBill = Object.values(actions).some((action) => action !== "E-Invoice Only");
+      const firm = await Register.findOne({ ...scope, isActive: { $ne: false } }).lean();
+      const registration = await dssRegistrationStatus(req.auth, firm);
+      if (!registration.automaticSubmissionEnabled ||
+          (needsEInvoice && registration.einvoiceRegistered !== true) ||
+          (needsEWayBill && registration.ewayBillRegistered !== true)) {
+        return res.status(403).json({
+          success: false,
+          code: "DSS_NOT_REGISTERED",
+          message: needsEInvoice
+            ? "You are not registered for Automatic E-Invoicing."
+            : "You are not registered for Automatic E-Way Bill generation.",
+        });
+      }
+      let confirmation;
+      try {
+        confirmation = verifyEinvoiceConfirmation({
+          token: req.body?.confirmationAuthorization,
+          auth: req.auth,
+          invoiceIds: ids.map(String),
+          invoiceValues,
+          actions,
+          transport,
+        });
+      } catch (error) {
+        return res.status(error.code === "CONFIRMATION_EXPIRED" ? 410 : 403).json({
+          success: false,
+          code: error.code,
+          message: error.message,
+        });
+      }
+      const consumed = await mongoose.connection.collection("Sys_EinvoiceConfirmation").updateOne(
+        {
+          jti: confirmation.jti,
+          status: "pending",
+          userId: String(req.auth.id || ""),
+          distributorId: String(req.auth.distributorId || ""),
+          firmId: String(req.auth.firmId || ""),
+          expiresAt: { $gt: new Date() },
+        },
+        { $set: { status: "used", usedAt: new Date() } },
+      );
+      if (Number(consumed.modifiedCount || 0) !== 1) {
+        return res.status(409).json({ success: false, code: "CONFIRMATION_ALREADY_USED", message: "This confirmation authorization has already been used or expired." });
+      }
+
+      const accountCodes = [...new Set(sales.map((bill) => bill.PartyCode).filter(Boolean))];
+      const accounts = await Account.find({ ...scope, accountCode: { $in: accountCodes } }).lean();
+      const parties = Object.fromEntries(accounts.map((account) => [account.accountCode, account]));
+      const documentType = includeEInvoice ? "E-Invoice" : "E-Way Bill";
+      const generatedPayload = includeEInvoice
+        ? sales.map((bill) => buildEInvoiceJson(bill, firm, parties[bill.PartyCode]))
+        : { version: "1.0.1118", billLists: sales.flatMap((bill) => buildManualEWayBillJson({ bill, firm, party: parties[bill.PartyCode], transport }).billLists) };
+      const claimedBatch = await claimGeneratedGstBatch({ ...scope, batchId: req.body?.batchId, sellerGstin: firm.gstNo, invoiceIds: ids, documentType, payload: generatedPayload });
+      if (!claimedBatch) {
+        return res.status(409).json({ success: false, code: "GENERATED_BATCH_MISMATCH", message: "The generated batch is stale, already submitted, or does not match this firm and invoice selection." });
+      }
+      const operationIdFor = (invoiceId, documentType) => crypto.createHash("sha256")
+        .update(JSON.stringify([req.auth.distributorId, req.auth.firmId, invoiceId, documentType]))
+        .digest("hex");
+      const providerSucceeded = (response) => normalizeGstStatus(normalizeGstResponse(response).status) === "Success";
+      const results = [];
+
+      for (const bill of sales) {
+        const invoiceId = String(bill._id);
+        const billAction = actions[invoiceId];
+        const billIncludesEInvoice = billAction !== "E-Way Bill";
+        const billIncludesEWayBill = billAction !== "E-Invoice Only";
+        const invoicePayload = billIncludesEInvoice ? buildEInvoiceJson(bill, firm, parties[bill.PartyCode]) : null;
+        let irn = String(bill.IRNNo || "").trim();
+        const invoiceResult = { invoiceId, einvoiceStatus: billIncludesEInvoice ? "Pending" : "Not Requested", ewayBillStatus: billIncludesEWayBill ? "Pending" : "Not Requested" };
+
+        const runProviderOperation = async (documentType, operation, providerPayload, service) => {
+          const operationId = operationIdFor(invoiceId, documentType);
+          const financialYear = gstFinancialYearForInvoiceDate(bill.BillDate);
+          await createGstOperation({
+            operationId,
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            sellerGstin: firm.gstNo,
+            invoiceIdentity: invoiceId,
+            financialYear,
+            environment: "production",
+            documentType,
+            operationType: operation,
+            status: "Pending",
+            manualOrAutomatic: "automatic",
+            initiatingUserId: req.auth.id,
+          });
+          const claim = await claimGstOperation({ ...scope, operationId });
+          const claimed = claim?.value || claim;
+          if (claimed?.status !== "Submitting") {
+            const error = new Error("DSS operation is already in progress or has a completed result.");
+            error.code = "GST_OPERATION_ALREADY_CLAIMED";
+            throw error;
+          }
+          let providerAttempted = false;
+          try {
+            providerAttempted = true;
+            const response = await submitDssDocument({ service, operation, sellerGstin: firm.gstNo, payload: providerPayload });
+            if (!providerSucceeded(response)) {
+              await updateGstOperation({ ...scope, operationId, status: "Failed", errorCode: "DSS_REJECTED" });
+              return {
+                response,
+                operationId,
+                success: false,
+                errorMessage: getDssResponseErrorMessage(response, { service, sellerGstin: firm.gstNo }),
+              };
+            }
+            const normalized = normalizeGstResponse(response);
+            if (!hasRequiredGstResponse(response, documentType)) {
+              await updateGstOperation({
+                ...scope, operationId, status: "Outcome Unknown", reconciliationStatus: "Reconciliation Required",
+                errorCode: "DSS_RESULT_INCOMPLETE",
+                ...(documentType === "E-Invoice" ? { einvoiceStatus: "Outcome Unknown" } : { ewayBillStatus: "Outcome Unknown" }),
+              });
+              return {
+                response,
+                operationId,
+                success: false,
+                unknown: true,
+                errorMessage: "DSS returned an incomplete official result. Reconcile before retrying.",
+              };
+            }
+            await persistGstResponse({
+              ...scope,
+              sellerGstin: firm.gstNo,
+              invoiceIdentity: invoiceId,
+              invoiceDate: bill.BillDate,
+              documentType,
+              operationId,
+              response,
+              verified: true,
+            });
+            await syncVerifiedGstMetadata({
+              ...scope,
+              sellerGstin: firm.gstNo,
+              invoiceIdentity: invoiceId,
+              invoiceDate: bill.BillDate,
+              documentType,
+              response,
+            });
+            await updateGstOperation({
+              ...scope,
+              operationId,
+              status: "Success",
+              reconciliationStatus: "Reconciled",
+              financialYear,
+              providerReference: normalized.irn || normalized.ewayBillNo,
+              ...(documentType === "E-Invoice" ? { einvoiceStatus: "Generated" } : { ewayBillStatus: "Generated" }),
+            });
+            return { response, operationId, success: true };
+          } catch (error) {
+            const unknown = providerAttempted;
+            await updateGstOperation({
+              ...scope,
+              operationId,
+              status: unknown ? "Outcome Unknown" : "Failed",
+              reconciliationStatus: unknown ? "Reconciliation Required" : undefined,
+              errorCode: String(error.code || "DSS_SUBMISSION_FAILED"),
+              ...(documentType === "E-Invoice" ? { einvoiceStatus: unknown ? "Outcome Unknown" : "Failed" } : { ewayBillStatus: unknown ? "Outcome Unknown" : "Failed" }),
+            });
+            if (error instanceof DssProviderError) throw error;
+            const safeError = new Error("The DSS provider request could not be completed.");
+            safeError.code = String(error.code || "DSS_SUBMISSION_FAILED");
+            throw safeError;
+          }
+        };
+
+        if (billIncludesEInvoice) {
+          try {
+            const result = await runProviderOperation("E-Invoice", "einvoice", invoicePayload, "einvoice");
+            if (!result.success) {
+              invoiceResult.einvoiceStatus = result.unknown ? "Outcome Unknown" : "Failed";
+              invoiceResult.errorMessage = result.errorMessage;
+              results.push(invoiceResult);
+              continue;
+            }
+            irn = normalizeGstResponse(result.response).irn;
+            invoiceResult.einvoiceStatus = "Generated";
+          } catch (error) {
+            invoiceResult.einvoiceStatus = error.code === "GST_OPERATION_ALREADY_CLAIMED" ? "In Progress" : "Failed";
+            invoiceResult.errorCode = String(error.code || "DSS_SUBMISSION_FAILED");
+            invoiceResult.errorMessage = error instanceof DssProviderError
+              ? error.message
+              : "The DSS provider request could not be completed.";
+            results.push(invoiceResult);
+            continue;
+          }
+        }
+
+        if (billIncludesEWayBill) {
+          try {
+            const party = parties[bill.PartyCode];
+            const mode = ({ Road: 1, Rail: 2, Air: 3, Ship: 4 })[String(transport.transportMode || "")] || Number(transport.transMode || 0);
+            const vehicleType = ({ Regular: "R", ODC: "O" })[String(transport.vehicleType || "")] || String(transport.vehicleType || "");
+            const rawDate = String(transport.transportDocumentDate || transport.transDocDate || "");
+            const docDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+              ? `${rawDate.slice(8, 10)}/${rawDate.slice(5, 7)}/${rawDate.slice(0, 4)}`
+              : rawDate;
+            const ewayPayload = buildManualEWayBillJson({
+              bill,
+              firm,
+              party,
+              transport: {
+                ...transport,
+                transMode: mode,
+                transType: Number(transport.transType || 1),
+                transDistance: Number(transport.distance || transport.transDistance || 0),
+                vehicleNo: transport.vehicleNumber || transport.vehicleNo || "",
+                vehicleType,
+                transDocNo: transport.transportDocumentNumber || transport.transDocNo || "",
+                transDocDate: docDate,
+              },
+            });
+            const adapted = buildDssEWayBillRequest(ewayPayload, firm.gstNo);
+            const billRequest = adapted.billLists[0];
+            const providerPayload = irn
+              ? {
+                  Irn: irn,
+                  Distance: Number(billRequest.transDistance),
+                  TransMode: String(billRequest.transMode),
+                  TransId: String(billRequest.transporterId || ""),
+                  TransName: String(billRequest.transporterName || ""),
+                  TransDocDt: String(billRequest.transDocDate || ""),
+                  TransDocNo: String(billRequest.transDocNo || ""),
+                  VehNo: String(billRequest.vehicleNo || ""),
+                  VehType: String(billRequest.vehicleType || ""),
+                }
+              : billRequest;
+            const operation = irn ? "ewaybillForIrn" : "ewaybill";
+            const result = await runProviderOperation("E-Way Bill", operation, providerPayload, "ewaybill");
+            invoiceResult.ewayBillStatus = result.success ? "Generated" : result.unknown ? "Outcome Unknown" : "Failed";
+            if (!result.success) invoiceResult.errorMessage = result.errorMessage;
+          } catch (error) {
+            invoiceResult.ewayBillStatus = error.code === "GST_OPERATION_ALREADY_CLAIMED" ? "In Progress" : "Failed";
+            invoiceResult.errorCode = String(error.code || "DSS_SUBMISSION_FAILED");
+            invoiceResult.errorMessage = error instanceof DssProviderError
+              ? error.message
+              : "The DSS provider request could not be completed.";
+          }
+        }
+        results.push(invoiceResult);
+      }
+      const failed = results.some((result) => ["Failed", "Outcome Unknown", "In Progress"].includes(result.einvoiceStatus) ||
+        ["Failed", "Outcome Unknown", "In Progress"].includes(result.ewayBillStatus));
+      await completeGeneratedGstBatch({ ...scope, batchId: req.body.batchId, status: failed ? "Review Required" : "Completed" });
+      const operationResults = results.flatMap((item) => {
+        const bill = sales.find((row) => String(row._id) === String(item.invoiceId));
+        const documentResults = [];
+        if (item.einvoiceStatus !== "Not Requested") {
+          const outcome = item.einvoiceStatus === "Generated" ? GST_OUTCOME.SUCCESS
+            : item.einvoiceStatus === "Outcome Unknown" ? GST_OUTCOME.UNCONFIRMED
+              : item.einvoiceStatus === "In Progress" ? GST_OUTCOME.PENDING
+                : GST_OUTCOME.FAILED;
+          documentResults.push(buildGstInvoiceResult({
+            bill,
+            documentType: "E-Invoice",
+            outcome,
+            processingStage: item.einvoiceStatus === "Generated" ? "Verified provider response and database persistence" : "Provider submission",
+            errorCode: item.errorCode || "",
+            message: item.einvoiceStatus === "Generated" ? "E-Invoice registration confirmed and verified metadata synchronized." : item.errorMessage || `E-Invoice status: ${item.einvoiceStatus}`,
+            correctiveAction: outcome === GST_OUTCOME.UNCONFIRMED ? "Reconcile the operation before retrying." : outcome === GST_OUTCOME.FAILED ? "Correct the affected GST fields and retry this invoice." : "No action required.",
+            retryEligible: outcome === GST_OUTCOME.FAILED,
+            externalRegistrationConfirmed: outcome === GST_OUTCOME.SUCCESS,
+            databasePersistenceConfirmed: outcome === GST_OUTCOME.SUCCESS,
+          }));
+        }
+        if (item.ewayBillStatus !== "Not Requested") {
+          const outcome = item.ewayBillStatus === "Generated" ? GST_OUTCOME.SUCCESS
+            : item.ewayBillStatus === "Outcome Unknown" ? GST_OUTCOME.UNCONFIRMED
+              : item.ewayBillStatus === "In Progress" ? GST_OUTCOME.PENDING
+                : GST_OUTCOME.FAILED;
+          documentResults.push(buildGstInvoiceResult({
+            bill,
+            documentType: "E-Way Bill",
+            outcome,
+            processingStage: item.ewayBillStatus === "Generated" ? "Verified provider response and database persistence" : "Provider submission",
+            errorCode: item.errorCode || "",
+            message: item.ewayBillStatus === "Generated" ? "E-Way Bill registration confirmed and verified metadata synchronized." : item.errorMessage || `E-Way Bill status: ${item.ewayBillStatus}`,
+            correctiveAction: outcome === GST_OUTCOME.UNCONFIRMED ? "Reconcile the operation before retrying." : outcome === GST_OUTCOME.FAILED ? "Correct the affected transport or GST fields and retry this invoice." : "No action required.",
+            retryEligible: outcome === GST_OUTCOME.FAILED,
+            externalRegistrationConfirmed: outcome === GST_OUTCOME.SUCCESS,
+            databasePersistenceConfirmed: outcome === GST_OUTCOME.SUCCESS,
+          }));
+        }
+        return documentResults;
+      });
+      const summary = summarizeGstOperationResults(operationResults);
+      return res.status(failed ? 207 : 200).json({
+        success: !failed,
+        operationId: String(req.body?.batchId || crypto.randomUUID()),
+        requestId: crypto.randomUUID(),
+        operationType: "Automatic GST Upload",
+        overallOutcome: failed ? "FAILED" : "SUCCESS",
+        summary,
+        results: operationResults,
+        invoiceResults: results,
+      });
+    } catch (error) {
+      return res.status(500).json({
+        success: false,
+        code: String(error.code || "GST_SUBMISSION_FAILED"),
+        message: "The automatic GST submission could not be completed.",
+      });
+    }
   }
 );
 
@@ -21977,6 +22719,9 @@ app.get("/api/print-load", ensureConnection, securityRouter.authorizeRequest("SA
         loadNo: load.LoadNo,
         loadDate: load.LoadDate,
         narration: load.Narration || "",
+        driverNo: load.DeliveryBoyCode || "",
+        driverMobile: load.DriverMobile || "",
+        vehicleNo: load.VehicleNo || "",
         totalBills: load.TotalBills || loadBills.length,
         totalParty: new Set(loadBills.map((b) => b.PartyCode || b.partyCode)).size,
         totalAmount: Number(load.TotalAmount || 0),

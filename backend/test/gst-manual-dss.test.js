@@ -22,6 +22,6 @@ test("DSS registration and submission remain disabled without configuration", as
 
 test("manual portal response imports cannot be marked verified by browser input", () => {
   const source = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8");
-  assert.match(source, /const verified = false/);
+  assert.match(source, /const verified = hasTrustedGstImportEvidence\(req\.body\.response\)/);
   assert.doesNotMatch(source, /const verified = Boolean\(req\.body\?\.verified/);
 });

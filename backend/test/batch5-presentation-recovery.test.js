@@ -128,3 +128,22 @@ test("critical transaction master lookups retain safe sequential reads", async (
   assert.match(server, /const noteParty = await Account\.findOne/);
   assert.match(server, /resolvedLoadedInvoices = referencedInvoiceIds\.size/);
 });
+
+test("Batch 5 dashboard navigation preserves unsaved exit protection", async () => {
+  const dashboard = await readFile(path.join(root, "src/Dashboard.jsx"), "utf8");
+  assert.match(dashboard, /dashboard-header-logo[\s\S]*?restoreDashboard/);
+  assert.match(dashboard, /if \(openFormFor && \(dashboardFormDirty \|\| saving\)\)/);
+  assert.match(dashboard, /requestDashboardFormExit\(async \(\) =>/);
+  assert.ok(
+    dashboard.indexOf("const returnToDashboard")
+      > dashboard.indexOf("const [invoiceSaving, setInvoiceSaving] = useState(false);"),
+    "Escape navigation effect must be declared after the state it reads"
+  );
+});
+
+test("Batch 5 preview source retains working GRN edit and reorder summaries", async () => {
+  const preview = await readFile(path.join(root, "src/features/uiPreview/FeaturePreview.jsx"), "utf8");
+  assert.match(preview, /const openEdit=\(index\)=>/);
+  assert.match(preview, /onView=\{openApproval\} onEdit=\{openEdit\}/);
+  assert.match(preview, /\{label:"Reorder Formula",value:"Not defined"\}/);
+});

@@ -4,6 +4,9 @@ import fs from "node:fs";
 import vm from "node:vm";
 
 const source = fs.readFileSync(new URL("../../src/Dashboard.jsx", import.meta.url), "utf8");
+const headerHelperStart = source.indexOf("const resolvePrintLoadHeader =");
+const headerHelperEnd = source.indexOf("\n});", headerHelperStart) + 4;
+assert.ok(headerHelperStart >= 0 && headerHelperEnd > headerHelperStart);
 const start = source.indexOf("  const openPrintLoadFromList =");
 const end = source.indexOf("  const handlePrintLoadInputChange =", start);
 assert.ok(start >= 0 && end > start);
@@ -24,7 +27,7 @@ test("Print Load opens for the selected list row and previews that load", async 
     setOpenFormFor: set("openForm"), setShowDashboard: set("dashboard"), setShowCreateLoadList: set("loadList"),
     setPrintLoadLoading: set("loading"), alert: (message) => { throw new Error(message); },
   };
-  vm.runInNewContext(`${source.slice(start, end)}\nopenPrintLoadFromList({ loadSeries: "UE", loadNo: 5, loadDate: "2026-11-26" }); this.previewSelectedLoad = loadPrintLoadData;`, context);
+  vm.runInNewContext(`${source.slice(headerHelperStart, headerHelperEnd)}\n${source.slice(start, end)}\nopenPrintLoadFromList({ loadSeries: "UE", loadNo: 5, loadDate: "2026-11-26", VehicleNo: "MH 12 AB 1234", DriverMobile: "8956895689", DeliveryBoyCode: "DB" }); this.previewSelectedLoad = loadPrintLoadData;`, context);
   assert.equal(state.form.loadSeries, "UE");
   assert.equal(state.form.loadNo, "5");
   assert.equal(state.form.loadDate, "2026-11-26");
@@ -42,4 +45,7 @@ test("Print Load opens for the selected list row and previews that load", async 
   assert.equal(params.get("reportLevel"), "party_wise");
   assert.equal(state.items[0].partyName, "Shop");
   assert.equal(state.preview, true);
+  assert.equal(state.data.header.vehicleNo, "MH 12 AB 1234");
+  assert.equal(state.data.header.driverMobile, "8956895689");
+  assert.equal(state.data.header.driverNo, "DB");
 });

@@ -81,7 +81,10 @@ export const writeGstJsonFile = async ({
   if (!granted) return false;
   const safeFirm = safeGstFilename(firmCode, "FIRM");
   const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(String(date)) ? date : "UNKNOWN_DATE";
-  const firmHandle = await directoryHandle.getDirectoryHandle(safeFirm, { create: true });
+  const rootHandle = String(directoryHandle.name || "").toLowerCase() === "ts_einvoice"
+    ? directoryHandle
+    : await directoryHandle.getDirectoryHandle("TS_Einvoice", { create: true });
+  const firmHandle = await rootHandle.getDirectoryHandle(safeFirm, { create: true });
   const dateHandle = await firmHandle.getDirectoryHandle(safeDate, { create: true });
   const documentHandle = await dateHandle.getDirectoryHandle(safeGstFilename(documentFolder, "GST"), { create: true });
   const fileHandle = await documentHandle.getFileHandle(safeGstFilename(fileName), { create: true });

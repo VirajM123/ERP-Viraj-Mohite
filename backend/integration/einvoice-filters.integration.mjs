@@ -25,7 +25,7 @@ try {
   ]);
   const base = { distributorId: "D-A", firmId: "F-A", BillDate: "2026-04-01", BillSeries: "S", isActive: true, IsBillCancelled: false, SalesEntryType: "BILLING", IRNNo: "", PartyCode: "P", PartyName: "Synthetic Buyer", TaxableValue: 100, CGSTAmount: 9, SGSTAmount: 9, IGSTAmount: 0, NetAmount: 118 };
   await db.collection("T_Sal_Header").insertMany([
-    { ...base, BillNo: 1, LoadSeries: "LD", LoadNo: 1, IsLoaded: true, GrossAmount: 100, items: [{ hsn: "1234", qty: 1, taxable: 100, gst: 18, cgst: 9, sgst: 9, igst: 0, productName: "Synthetic Item", rate: 100, amount: 118 }] },
+    { ...base, BillNo: 1, LoadSeries: "LD", LoadNo: 1, IsLoaded: true, GrossAmount: 100, items: [{ productCode: "P1", hsn: "1234", qty: 1, unit: "NOS", taxable: 100, gst: 18, cgst: 9, sgst: 9, igst: 0, productName: "Synthetic Item", rate: 100, amount: 118 }] },
     { ...base, BillNo: 2, LoadSeries: "LD", LoadNo: 1, IsLoaded: true, IsBillCancelled: true },
     { ...base, BillNo: 3, LoadSeries: "LX", LoadNo: 1, IsLoaded: true },
     { ...base, BillNo: 4, LoadSeries: "LD", LoadNo: 1, IsLoaded: false },
@@ -36,7 +36,7 @@ try {
     { ...base, firmId: "F-B", BillNo: 1, LoadSeries: "LD", LoadNo: 1, IsLoaded: true },
     { ...base, distributorId: "D-B", BillNo: 1, LoadSeries: "LD", LoadNo: 1, IsLoaded: true },
   ]);
-  await db.collection("Mas_Account").insertOne({ distributorId: "D-A", firmId: "F-A", accountCode: "P", accountName: "Synthetic Buyer", gstNo: "27ABCDE1234F1Z5", address: "Synthetic Address", town: "Pune", pinCode: "411001" });
+  await db.collection("Mas_Account").insertOne({ distributorId: "D-A", firmId: "F-A", accountCode: "P", accountName: "Synthetic Buyer", gstNo: "27ABCDE1234F1Z5", address: "Synthetic Address", town: "Pune", pinCode: "411001", state: "Maharashtra" });
   server = app.listen(0, "127.0.0.1");
   await new Promise((resolve) => server.once("listening", resolve));
   const root = `http://127.0.0.1:${server.address().port}`;
@@ -53,12 +53,15 @@ try {
   assert.deepEqual(numbers.body.loadNumbers, [1, 2]);
   const load = await get(`einvoice-candidates?${common}&level=Load%20Wise&series=LD&loadNo=1`);
   assert.equal(load.status, 200);
-  assert.deepEqual(load.body.sales.map((row) => row.BillNo), [1, 7, 5, 6]);
+  assert.deepEqual(load.body.sales.map((row) => row.BillNo), [1, 5, 6, 7]);
+  const pendingLoad = await get(`einvoice-candidates?${common}&level=Load%20Wise&series=LD&loadNo=1&documentStatus=Pending%20E-Invoice`);
+  assert.equal(pendingLoad.body.total, 3);
+  assert.deepEqual(pendingLoad.body.sales.map((row) => row.BillNo), [1, 5, 6]);
   assert.equal(load.body.sales[0].NetAmount, 118);
   const bill = await get(`einvoice-candidates?${common}&level=Bill%20Wise&series=S&startNo=1`);
   assert.deepEqual(bill.body.sales.map((row) => row.BillNo), [1]);
   const date = await get(`einvoice-candidates?${common}&level=Date%20Wise&series=S`);
-  assert.deepEqual(date.body.sales.map((row) => row.BillNo), [1, 3, 4, 7, 5]);
+  assert.deepEqual(date.body.sales.map((row) => row.BillNo), [1, 3, 4, 5, 7]);
   assert.equal(String(load.body.sales[0]._id), String(bill.body.sales[0]._id));
   assert.equal(String(bill.body.sales[0]._id), String(date.body.sales[0]._id));
   const evaluationResponse = await fetch(`${root}/api/sales/einvoice-evaluate`, {
@@ -93,16 +96,46 @@ try {
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
     body: JSON.stringify({ ids: [load.body.sales[0]._id], confirmationAuthorization: confirmed.confirmationAuthorization, transport: {} }),
   });
-  assert.equal(browserExport.status, 200);
   const browserExportBody = await browserExport.json();
+  assert.equal(browserExport.status, 200);
   assert.equal(browserExportBody.count, 1);
+  await db.collection("Mas_Account").updateOne(
+    { distributorId: "D-A", firmId: "F-A", accountCode: "P" },
+    { $set: { gstNo: "", address: "", town: "", pinCode: "", state: "" } },
+  );
+  const invalidExport = await fetch(`${root}/api/sales/einvoice-export`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ ids: [load.body.sales[0]._id], confirmationAuthorization: confirmed.confirmationAuthorization, transport: {} }),
+  });
+  assert.equal(invalidExport.status, 422);
+  const invalidExportBody = await invalidExport.json();
+  assert.equal(invalidExportBody.stage, "VALIDATION");
+  assert.equal(invalidExportBody.results[0].invoiceNumber, "S1");
+  assert.ok(invalidExportBody.results[0].errors.some((error) => error.code === "CUSTOMER_PIN_INVALID"));
+  assert.ok(invalidExportBody.results[0].errors.some((error) => error.code === "CUSTOMER_ADDRESS_MISSING"));
+  assert.ok(invalidExportBody.results[0].errors.some((error) => error.code === "CUSTOMER_GSTIN_MISSING"));
+  const invalidSave = await fetch(`${root}/api/sales/einvoice-json`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ ids: [load.body.sales[0]._id], confirmationAuthorization: confirmed.confirmationAuthorization, transport: {} }),
+  });
+  assert.equal(invalidSave.status, 422);
+  const invalidSaveBody = await invalidSave.json();
+  assert.equal(invalidSaveBody.stage, "VALIDATION");
+  assert.equal(invalidSaveBody.results[0].invoiceNumber, "S1");
+  assert.ok(invalidSaveBody.results[0].errors.length >= 3);
+  await db.collection("Mas_Account").updateOne(
+    { distributorId: "D-A", firmId: "F-A", accountCode: "P" },
+    { $set: { gstNo: "27ABCDE1234F1Z5", address: "Synthetic Address", town: "Pune", pinCode: "411001", state: "Maharashtra" } },
+  );
   const ewayConfirm = await fetch(`${root}/api/sales/einvoice-confirm`, {
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
     body: JSON.stringify({
       ids: [load.body.sales[0]._id],
       documentSelection: { einvoice: false, ewayBill: true },
-      decisions: { [load.body.sales[0]._id]: "E-Invoice Only" },
+      decisions: { [load.body.sales[0]._id]: "E-Way Bill" },
       transport: { supplyType: "O", subSupplyType: 1, docType: "INV", transType: 1, transMode: 1, transDistance: 100, vehicleNo: "MH12AB1234", vehicleType: "R" },
     }),
   });
@@ -126,7 +159,7 @@ try {
       sellerGstin: "27ABCDE1234F1Z5",
       documentType: "E-Invoice",
       verified: false,
-      response: { IRN: "synthetic-unverified-irn" },
+      response: { IRN: "synthetic-unverified-irn", SellerGstin: "27ABCDE1234F1Z5", DocNo: "S1", DocDate: "01/04/2026" },
     }),
   });
   assert.equal(syntheticResponse.status, 202);
@@ -141,10 +174,11 @@ try {
       documentType: "E-Invoice",
       verified: true,
       operationId: "synthetic-operation",
-      response: { IRN: "synthetic-irn", AckNo: "synthetic-ack", SignedQRCode: "synthetic-qr" },
+      response: { IRN: "synthetic-irn", AckNo: "synthetic-ack", SignedQRCode: "synthetic-qr", SellerGstin: "27ABCDE1234F1Z5", DocNo: "S1", DocDate: "01/04/2026" },
     }),
   });
-  assert.equal(verifiedResponse.status, 200);
+  assert.equal(verifiedResponse.status, 202);
+  assert.equal((await verifiedResponse.json()).verified, false);
   const replaySave = await fetch(`${root}/api/sales/einvoice-json`, {
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -152,6 +186,11 @@ try {
   });
   const replaySaved = await replaySave.json();
   assert.equal(replaySave.status, 201, JSON.stringify(replaySaved));
+  assert.ok(replaySaved.batchId);
+  const generatedBatch = await db.collection("GST_GeneratedBatches").findOne({ _id: replaySaved.batchId, distributorId: "D-A", firmId: "F-A" });
+  assert.equal(generatedBatch.status, "Generated");
+  assert.equal(generatedBatch.sellerGstin, "27ABCDE1234F1Z5");
+  assert.deepEqual(generatedBatch.invoiceIds, [String(load.body.sales[0]._id)]);
   try {
     unlinkSync(path.resolve("backend/TsEinvoiceJSon", replaySaved.fileName));
   } catch {}
@@ -193,6 +232,10 @@ try {
   assert.equal(generatedDetails.status, 404);
   const perfRows = Array.from({ length: 1000 }, (_, index) => ({ ...base, BillSeries: "PERF", BillNo: index + 1, LoadSeries: "", LoadNo: null, IsLoaded: false }));
   await db.collection("T_Sal_Header").insertMany(perfRows);
+  const pendingPage = await get(`einvoice-candidates?${common}&level=Bill%20Wise&series=PERF&startNo=1&endNo=1000&documentStatus=Pending%20E-Invoice&page=2&pageSize=50`);
+  assert.equal(pendingPage.body.total, 1000);
+  assert.equal(pendingPage.body.sales.length, 50);
+  assert.equal(pendingPage.body.sales[0].BillNo, 51);
   const performanceResults = [];
   let queryCount = 0;
   mongoose.set("debug", () => { queryCount += 1; });

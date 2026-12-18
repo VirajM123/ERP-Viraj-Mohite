@@ -5,6 +5,28 @@ import path from "node:path";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const einvoiceJsonDirectory = path.join(projectRoot, "TsEinvoiceJSon");
+const authorizedWindowsDirectories = [
+  "D:\\TS_Einvoice",
+  "E:\\TS_Einvoice",
+  "C:\\TS_Einvoice",
+];
+
+export const firstAuthorizedWritableGstDirectory = async () => {
+  if (process.platform !== "win32") return einvoiceJsonDirectory;
+  for (const directory of authorizedWindowsDirectories) {
+    try {
+      await mkdir(directory, { recursive: true });
+      const probe = path.join(directory, `.gst-write-${randomUUID()}.probe`);
+      await writeFile(probe, "ok", { flag: "wx" });
+      const { unlink } = await import("node:fs/promises");
+      await unlink(probe);
+      return directory;
+    } catch {
+      // Try the next explicitly authorized Windows location.
+    }
+  }
+  return einvoiceJsonDirectory;
+};
 
 export const validateEInvoicePayload = (payload) => {
   if (!Array.isArray(payload) || !payload.length || payload.length > 1000 ||
@@ -54,7 +76,8 @@ export async function saveEInvoiceJson({ payload, firmId }) {
   validateEInvoicePayload(payload);
   const safeFirmId = String(firmId || "firm").replace(/[^a-zA-Z0-9_-]/g, "_");
   const fileName = `E-InvoiceJSON_${safeFirmId}_${new Date().toISOString().replace(/[:.]/g, "-")}_${randomUUID().slice(0, 8)}.json`;
-  await mkdir(einvoiceJsonDirectory, { recursive: true });
-  await writeFile(path.join(einvoiceJsonDirectory, fileName), `${JSON.stringify(payload, null, 2)}\n`, { flag: "wx" });
-  return { fileName, folder: "TsEinvoiceJSon", count: payload.length };
+  const directory = await firstAuthorizedWritableGstDirectory();
+  await mkdir(directory, { recursive: true });
+  await writeFile(path.join(directory, fileName), `${JSON.stringify(payload, null, 2)}\n`, { flag: "wx" });
+  return { fileName, folder: process.platform === "win32" ? path.basename(directory) : "TsEinvoiceJSon", count: payload.length, directory };
 }

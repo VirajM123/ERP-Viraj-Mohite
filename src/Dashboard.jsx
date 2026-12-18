@@ -64,6 +64,88 @@ const ImportData = lazyWithFallback(() => import("./ImportData"));
 const ImportDataFromDesktop = lazyWithFallback(() => import("./ImportDataFromDesktop"));
 
 const DEFAULT_INVOICE_TERMS = "1. Goods once sold will not be taken back or exchanged.\n2. Interest will be charged on overdue payments.\n3. Subject to local jurisdiction only.";
+const PRINT_LOAD_ROWS_PER_PAGE = 30;
+
+const resolveSalesInvoicePrintOriginalNetAmount = ({
+  savedOriginalNetAmount,
+  calculatedNetAmount,
+  creditNoteAmount = 0,
+}) => {
+  const savedAmount = Number(savedOriginalNetAmount);
+  const hasSavedAmount = savedOriginalNetAmount !== null &&
+    savedOriginalNetAmount !== undefined &&
+    savedOriginalNetAmount !== "" &&
+    Number.isFinite(savedAmount);
+  const calculatedAmount = hasSavedAmount
+    ? savedAmount
+    : Number(calculatedNetAmount);
+  const roundedAmount = Number.isFinite(calculatedAmount)
+    ? Math.round((calculatedAmount + Number.EPSILON) * 100) / 100
+    : 0;
+  return Number(creditNoteAmount) > 0 ? roundedAmount : Math.round(roundedAmount);
+};
+
+const resolveSalesInvoicePrintNetAmount = ({
+  savedNetAmount,
+  calculatedNetAmount,
+  creditNoteAmount = 0,
+}) => {
+  const savedAmount = Number(savedNetAmount);
+  const hasSavedAmount = savedNetAmount !== null &&
+    savedNetAmount !== undefined &&
+    savedNetAmount !== "" &&
+    Number.isFinite(savedAmount);
+
+  const calculatedAmount = hasSavedAmount
+    ? savedAmount
+    : Number(calculatedNetAmount);
+  const amount = Number.isFinite(calculatedAmount)
+    ? Math.round((calculatedAmount + Number.EPSILON) * 100) / 100
+    : 0;
+  const creditNote = Number(creditNoteAmount);
+  if (Number.isFinite(creditNote) && creditNote > 0) {
+    if (hasSavedAmount) return amount;
+    return Math.round((Math.max(0, amount - creditNote) + Number.EPSILON) * 100) / 100;
+  }
+  return Math.round(amount);
+};
+
+const resolveSalesInvoicePrintRoundingAmount = ({
+  calculatedNetAmount,
+  payableAmount,
+  savedRoundingAmount = 0,
+  creditNoteAmount = 0,
+}) => {
+  const creditNote = Number(creditNoteAmount);
+  if (Number.isFinite(creditNote) && creditNote > 0) {
+    const savedRounding = Number(savedRoundingAmount);
+    return Number.isFinite(savedRounding) ? savedRounding : 0;
+  }
+
+  const calculatedAmount = Number(calculatedNetAmount);
+  const payable = Number(payableAmount);
+  if (!Number.isFinite(calculatedAmount) || !Number.isFinite(payable)) return 0;
+  return Math.round((payable - calculatedAmount + Number.EPSILON) * 100) / 100;
+};
+
+const resolvePrintLoadHeader = (header = {}, fallback = {}) => ({
+  ...fallback,
+  ...header,
+  narration: header.narration || header.Narration || fallback.narration || fallback.Narration || "",
+  vehicleNo: header.vehicleNo || header.VehicleNo || fallback.vehicleNo || fallback.VehicleNo || "",
+  driverMobile: header.driverMobile || header.DriverMobile || fallback.driverMobile || fallback.DriverMobile || "",
+  driverNo: header.driverNo || header.DeliveryBoyCode || fallback.driverNo || fallback.DeliveryBoyCode || "",
+});
+
+const paginatePrintLoadRows = (rows) => {
+  const safeRows = Array.isArray(rows) ? rows : [];
+  if (safeRows.length === 0) return [[]];
+  const pages = [];
+  for (let offset = 0; offset < safeRows.length; offset += PRINT_LOAD_ROWS_PER_PAGE) {
+    pages.push(safeRows.slice(offset, offset + PRINT_LOAD_ROWS_PER_PAGE));
+  }
+  return pages;
+};
 
 const billingCustomerAddress = (account = {}) => [
   account.address || account.address1 || account.Address1,
@@ -86,6 +168,25 @@ const SecuritySetup = lazyWithFallback(() => import("./SecuritySetup"));
 const StockManagement = lazyWithFallback(() => import("./StockManagement"));
 const SalesService = lazyWithFallback(() => import("./ServiceManagement").then((module) => ({ default: module.SalesService })));
 const ServiceMaster = lazyWithFallback(() => import("./ServiceManagement").then((module) => ({ default: module.ServiceMaster })));
+const FeaturePreview = lazyWithFallback(() => import("./features/uiPreview/FeaturePreview"));
+const FEATURE_PREVIEW_MENU = Object.freeze({
+  "Mobile Order Billing": "sales",
+  "Purchase Order": "vouchers",
+  "Goods Receipt Note": "vouchers",
+  "Reorder Planning": "stockManagement",
+  "Physical Stock Reconciliation": "stockManagement",
+  "Collection Reconciliation": "transactions",
+  "Product Profitability": "reports",
+  "Customer Profitability": "reports",
+});
+const FEATURE_PREVIEW_LIST_ITEMS = new Set([
+  "Mobile Order Billing",
+  "Purchase Order",
+  "Goods Receipt Note",
+  "Reorder Planning",
+  "Physical Stock Reconciliation",
+  "Collection Reconciliation",
+]);
 import {
   LineChart,
   Line,
@@ -473,8 +574,11 @@ const Dashboard = ({ onLogout }) => {
   const [expandedNavMenu, setExpandedNavMenu] = useState(null);
   const navCloseTimerRef = useRef(null);
   const [activeSubMenu, setActiveSubMenu] = useState(null);
+  const [featurePreviewKey, setFeaturePreviewKey] = useState(null);
+  const [featurePreviewView, setFeaturePreviewView] = useState("entry");
   const [openFormFor, setOpenFormFor] = useState(null);
   const {
+    dirty: dashboardFormDirty,
     markDirty: markDashboardFormDirty,
     resetDirty: resetDashboardFormDirty,
     requestCancel: requestDashboardFormCancel,
@@ -1517,7 +1621,62 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     setExpandedReportCategory(category);
   };
 
+  const openFeaturePreview = (item, view) => {
+    const menuKey = FEATURE_PREVIEW_MENU[item];
+    if (!menuKey) return;
+    setFeaturePreviewKey(item);
+    setFeaturePreviewView(view);
+    setActiveMenu(menuKey);
+    setActiveSubMenu(item);
+    setOpenFormFor(null);
+    setExpandedNavMenu(null);
+    setSidebarCollapsed(true);
+    setShowDashboard(false);
+    setShowSalesList(false);
+    setShowPurchaseList(false);
+    setShowCreditNoteList(false);
+    setShowDebitNoteList(false);
+    setShowCreateLoadList(false);
+    setShowSettleLoadList(false);
+    setShowSettleLoad(false);
+    setShowPrintPreview(false);
+    setShowMyReports(false);
+    setSelectedReport(null);
+  };
+
+  const requestFeaturePreview = (item, view) => {
+    const open = () => openFeaturePreview(item, view);
+    const isInvoiceForm = openFormFor === "Billing" || openFormFor === "Quotation";
+    const saving = invoiceSaving || invoiceSaveInFlightRef.current;
+    if (!isInvoiceForm) {
+      if (featurePreviewKey && dashboardFormDirty) {
+        requestDashboardFormExit(open);
+        return;
+      }
+      open();
+      return;
+    }
+    if (!dashboardFormDirty && !saving) {
+      open();
+      return;
+    }
+    requestDashboardFormExit(async () => {
+      await (isSettleAdjustMode ? closeSettleAdjustInvoice() : closeForm());
+      open();
+    }, saving);
+  };
+
   const handleReportClick = (reportName) => {
+    if (reportName === "Collection Reconciliation") {
+      requestFeaturePreview(reportName, "list");
+      return;
+    }
+    if (["Product Profitability", "Customer Profitability"].includes(reportName)) {
+      requestFeaturePreview(reportName, "report");
+      return;
+    }
+    setFeaturePreviewKey(null);
+    setFeaturePreviewView("entry");
     setSidebarCollapsed(true);
     setExpandedNavMenu(null);
     setActiveMenu("reports");
@@ -4096,7 +4255,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       readBillValue(["TCSAmount", "tcsAmount"], 0)
     );
 
-    const roundingAmount = safeNumber(
+    const savedRoundingAmount = safeNumber(
       readBillValue(
         ["RoundingAmount", "roundingAmount", "Rounding"],
         0
@@ -4107,9 +4266,25 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       readBillValue(["AddLessAmount", "addLessAmount"], 0)
     );
 
-    const netAmount = items.reduce(
+    const calculatedNetAmount = items.reduce(
       (sum, item) => sum + safeNumber(item.netAmount), 0
-    ) + tcsAmount + addLessAmount + roundingAmount;
+    ) + tcsAmount + addLessAmount;
+    const netAmount = resolveSalesInvoicePrintOriginalNetAmount({
+      savedOriginalNetAmount: readBillValue(["OriginalNetAmount", "originalNetAmount"], null),
+      calculatedNetAmount,
+      creditNoteAmount,
+    });
+    const payableAmount = resolveSalesInvoicePrintNetAmount({
+      savedNetAmount: readBillValue(["NetAmount", "netAmount", "NetAmt", "netAmt"], null),
+      calculatedNetAmount: netAmount,
+      creditNoteAmount,
+    });
+    const roundingAmount = resolveSalesInvoicePrintRoundingAmount({
+      calculatedNetAmount,
+      payableAmount,
+      savedRoundingAmount,
+      creditNoteAmount,
+    });
     const goodsReturnAmount = safeNumber(
       readBillValue(
         [
@@ -4142,7 +4317,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
     const amountInWords =
       typeof convertAmountToWords === "function"
-        ? convertAmountToWords(netAmount)
+        ? convertAmountToWords(payableAmount)
         : "";
 
     const firmName = getInvoiceValue(
@@ -4557,7 +4732,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         <section class="r2-items"><table><colgroup><col style="width:4%"><col style="width:26%"><col style="width:9%"><col style="width:8%"><col style="width:5%"><col style="width:5%"><col style="width:8%"><col style="width:10%"><col style="width:6%"><col style="width:9%"><col style="width:10%"></colgroup><thead><tr><th>Sr No</th><th>Product Name</th><th>HSN<br>Code</th><th>MRP</th><th>Qty</th><th>Free</th><th>Rate</th><th>Taxable</th><th>GST<br>%</th><th>GST<br>Amt</th><th>Net<br>Amount</th></tr></thead><tbody>${reportTwoItemRows}</tbody></table></section>
         <section class="r2-bottom">${showTaxSummary ? `<div class="r2-tax"><table><thead><tr><th colspan="2">** CGST **</th><th colspan="2">** SGST **</th><th></th></tr><tr><th>TAX %</th><th>TAX Amt</th><th>TAX%</th><th>Tax Amt</th><th>Taxable Amt</th></tr></thead><tbody>${reportTwoTaxRows}</tbody></table></div>` : ""}
           <div class="r2-adjustments">${goodsReturn ? `<div>Goods Return <b>:</b><span>${money(goodsReturnAmount)}</span></div>` : ""}${damageReturn ? `<div>Damage Return <b>:</b><span>${money(damageReturnAmount)}</span></div>` : ""}<div>Spl Disc <b>:</b><span>${money(starDiscountAmount)}</span></div>${showScheme ? `<div>Sch <b>:</b><span>${money(schemeAmount)}</span></div>` : ""}<div>Sec Sch / Display <b>:</b><span>${money(displayAmount)}</span></div><div>Other Disc <b>:</b><span>${money(couponAmount)}</span></div><div>CD <b>:</b><span>${money(cashDiscountAmount)}</span></div><div>Total Units (pcs) <b>:</b><span>${qty(totalItemQuantity)}</span></div><div>Round Off <b>:</b><span>${money(roundingAmount)}</span></div></div>
-          <div class="r2-totals"><div>Gross Amt <b>:</b><strong>${money(grossAmount)}</strong></div><div>Discount Amt <b>:</b><span>${money(totalSchemeCash + totalCnStarDis)}</span></div><div>Total Tax <b>:</b><span>${money(cgstAmount + sgstAmount + igstAmount)}</span></div><div>Credit Note Amt <b>:</b><span>${money(creditNoteAmount)}</span></div><div><strong>Net Amt</strong> <b>:</b><strong>${money(netAmount)}</strong></div><div>Program Payout <b>:</b><span>0.00</span></div><div>TCS Amt <b>:</b><span>${money(tcsAmount)}</span></div><div><strong>Receivable Amt</strong> <b>:</b><strong>${money(netAmount - creditNoteAmount)}</strong></div></div></section>
+          <div class="r2-totals"><div>Gross Amt <b>:</b><strong>${money(grossAmount)}</strong></div><div>Discount Amt <b>:</b><span>${money(totalSchemeCash + totalCnStarDis)}</span></div><div>Total Tax <b>:</b><span>${money(cgstAmount + sgstAmount + igstAmount)}</span></div><div>Credit Note Amt <b>:</b><span>${money(creditNoteAmount)}</span></div><div><strong>Net Amt</strong> <b>:</b><strong>${money(netAmount)}</strong></div><div>Program Payout <b>:</b><span>0.00</span></div><div>TCS Amt <b>:</b><span>${money(tcsAmount)}</span></div><div><strong>Receivable Amt</strong> <b>:</b><strong>${money(payableAmount)}</strong></div></div></section>
         <footer class="r2-footer">
           <div>Amt in Words : &nbsp;&nbsp; ${text(amountInWords, "Zero Only")}</div>
           ${showBankDetails && (bankName || bankAccountName || bankAccountNo || bankIfsc || bankQrCode) ? `<div class="r2-bank"><b>Bank:</b> ${text(bankName)} &nbsp; <b>A/C:</b> ${text(bankAccountNo)} &nbsp; <b>IFSC:</b> ${text(bankIfsc)} ${bankQrCode ? `<img class="payment-qr" src="${escapeInvoiceHtml(bankQrCode)}" alt="Payment QR code" style="width:18mm;height:18mm;vertical-align:middle">` : ""}</div>` : ""}
@@ -4637,7 +4812,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
             <div><span>Total Discount</span><b>${money(totalSchemeCash + totalCnStarDis)}</b></div>
             <div><span>Total GST</span><b>${money(cgstAmount + sgstAmount + igstAmount)}</b></div>
             <div><span>Cess Amount</span><b>0.00</b></div>
-            <div class="r3-net"><strong>Net Payable</strong><strong>${money(netAmount)}</strong></div>
+            <div class="r3-net"><strong>Net Payable</strong><strong>${money(payableAmount)}</strong></div>
             <p>FOR &nbsp;&nbsp;&nbsp; ${text(firmName)}</p>
           </div>
         </footer>` : ""}
@@ -4718,7 +4893,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
               <div><span>CN/STAR/DIS:</span><span>${money(totalCnStarDis)}</span></div>
               <div><span>ROUNDING :</span><span>${money(roundingAmount)}</span></div>
               <div><span>TCS :</span><span>${money(tcsAmount)}</span></div>
-              <div class="unique-net-total"><strong>NET AMOUNT</strong><strong>${money(netAmount)}</strong></div>
+              <div class="unique-net-total"><strong>NET AMOUNT</strong><strong>${money(payableAmount)}</strong></div>
             </div>
           </footer>` : ""}
         </main>`).join("");
@@ -4977,7 +5152,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         : ""
       }
               <div class="footer-total-row"><span>Round Off</span><b>:</b><strong>&#8377; ${money(roundingAmount)}</strong></div>
-              <div class="grand-total-row"><span>Grand Total</span><b>:</b><strong>&#8377; ${money(netAmount)}</strong></div>
+              <div class="grand-total-row"><span>Grand Total</span><b>:</b><strong>&#8377; ${money(payableAmount)}</strong></div>
               <div class="rounded-off-label">(Rounded Off)</div>
             </div>
           </div>
@@ -8314,19 +8489,6 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
   const [selectedProductForBatch, setSelectedProductForBatch] = useState(null);
 
   const [showDashboard, setShowDashboard] = useState(true); // Set to true by default
-  useEffect(() => {
-    const returnToDashboard = (event) => {
-      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
-      if (showDashboard && !activeMenu && !activeSubMenu && !openFormFor && !expandedNavMenu) return;
-      setShowDashboard(true);
-      setActiveMenu(null);
-      setExpandedNavMenu(null);
-      setActiveSubMenu(null);
-      setOpenFormFor(null);
-    };
-    window.addEventListener("keydown", returnToDashboard);
-    return () => window.removeEventListener("keydown", returnToDashboard);
-  }, [showDashboard, activeMenu, activeSubMenu, openFormFor, expandedNavMenu]);
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [revenuePeriod, setRevenuePeriod] = useState("7D");
   // VOUCHER LIST STATE VARIABLES
@@ -8393,6 +8555,35 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
   const [isInvoiceSalesmanFirstSelection, setIsInvoiceSalesmanFirstSelection] = useState(false);
 
   const [isSettleAdjustMode, setIsSettleAdjustMode] = useState(false);
+  useEffect(() => {
+    const returnToDashboard = (event) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      if (showDashboard && !activeMenu && !activeSubMenu && !openFormFor && !expandedNavMenu) return;
+      const restoreDashboard = () => {
+        setShowDashboard(true);
+        setActiveMenu(null);
+        setExpandedNavMenu(null);
+        setActiveSubMenu(null);
+        setOpenFormFor(null);
+        setFeaturePreviewKey(null);
+        setFeaturePreviewView("entry");
+      };
+      const saving = invoiceSaveInFlightRef.current || invoiceSaving || dashboardSaveBusy;
+      if (openFormFor && (dashboardFormDirty || saving)) {
+        requestDashboardFormExit(async () => {
+          await (isSettleAdjustMode ? closeSettleAdjustInvoice() : closeForm());
+          restoreDashboard();
+        }, saving);
+        return;
+      }
+      if (openFormFor) {
+        closeForm();
+      }
+      restoreDashboard();
+    };
+    window.addEventListener("keydown", returnToDashboard);
+    return () => window.removeEventListener("keydown", returnToDashboard);
+  }, [showDashboard, activeMenu, activeSubMenu, openFormFor, expandedNavMenu, dashboardFormDirty, invoiceSaving, dashboardSaveBusy, isSettleAdjustMode]);
   const settleAdjustHeaderReadOnly = isSettleAdjustMode === true;
   const [settleAdjustRowIndex, setSettleAdjustRowIndex] = useState(null);
   const [settleAdjustHeader, setSettleAdjustHeader] = useState(null);
@@ -14582,6 +14773,13 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         .map((report) => report.name),
     ]).filter(([, reports]) => reports.length > 0)
   );
+  if (reportMenuItems["Sales"]) {
+    reportMenuItems["Sales"] = [
+      ...reportMenuItems["Sales"],
+      "Product Profitability",
+      "Customer Profitability",
+    ];
+  }
   const menuItems = {
     dashboard: {
       title: "Dashboard",
@@ -14628,7 +14826,8 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         "Settle Load",
         "Bill Print",
         "E-Invoice",
-        "Load Transfer"
+        "Load Transfer",
+        "Mobile Order Billing"
       ]
     },
 
@@ -14639,14 +14838,16 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         "Stock In",
         "Stock Out",
         "Self Damage (Godown Damage)",
-        "Damage Stock Out"
+        "Damage Stock Out",
+        "Reorder Planning",
+        "Physical Stock Reconciliation"
       ]
     },
 
     vouchers: {
       title: "Vouchers",
       icon: "📄",
-      items: ["Purchase", "Credit Note", "Debit Note"]
+      items: ["Purchase", "Credit Note", "Debit Note", "Purchase Order", "Goods Receipt Note"]
     },
 
     transactions: {
@@ -14660,7 +14861,8 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         "Contra",
         "Payment",
         "Collection Voucher",
-        "Bank Reconciliation / Unreconciliation"
+        "Bank Reconciliation / Unreconciliation",
+        "Collection Reconciliation"
       ]
     },
 
@@ -42465,7 +42667,14 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       loadNo: String(load.loadNo ?? ""),
       loadDate: load.loadDate || businessDateIST(),
     });
-    setPrintLoadData(null);
+    setPrintLoadData({
+      header: {
+        narration: load.Narration || load.narration || "",
+        vehicleNo: load.VehicleNo || load.vehicleNo || "",
+        driverMobile: load.DriverMobile || load.driverMobile || "",
+        driverNo: load.DeliveryBoyCode || load.deliveryBoyCode || load.deliverBoy || "",
+      },
+    });
     setPrintLoadItems([]);
     setPrintLoadError("");
     setShowPrintPreview(false);
@@ -42543,7 +42752,13 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         );
       }
 
-      setPrintLoadData(result);
+      setPrintLoadData((current) => ({
+        ...result,
+        header: resolvePrintLoadHeader(
+          result.header || {},
+          current?.header || {}
+        ),
+      }));
 
       setPrintLoadItems(
         result.rows ||
@@ -43372,20 +43587,20 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         )
     );
   const printLoadColumnGroups = [selectedPrintLoadColumnOptions];
-  /*
-   * Keep the report as one continuous table. The browser can then use the
-   * exact rendered height of each row (including wrapped party/product names)
-   * to move only the overflow rows onto the next physical sheet.
-   */
-  const printLoadPages = printLoadColumnGroups.map(
-    (columns, columnGroupIndex) => ({
-      rows: printLoadItems,
-      columns,
-      rowOffset: 0,
-      rowPageIndex: 0,
-      columnGroupIndex,
-      columnGroupCount: printLoadColumnGroups.length,
-    })
+  const printLoadPages = printLoadColumnGroups.flatMap(
+    (columns, columnGroupIndex) => {
+      const rowPages = paginatePrintLoadRows(printLoadItems);
+      return rowPages.map((rows, rowPageIndex) => ({
+        rows,
+        columns,
+        rowOffset: rowPageIndex * PRINT_LOAD_ROWS_PER_PAGE,
+        rowPageIndex,
+        columnGroupIndex,
+        columnGroupCount: printLoadColumnGroups.length,
+        isFinalRowPage: columnGroupIndex === printLoadColumnGroups.length - 1 &&
+          rowPageIndex === rowPages.length - 1,
+      }));
+    }
   );
 
   const printLoadHeader =
@@ -43491,6 +43706,10 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
               html, body { width: 100%; margin: 0; padding: 0; }
               body { color: #000; font: 10.5pt Arial, sans-serif; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
               .print-load-document-page { width: 200mm; margin: 0; }
+              .print-load-document-page + .print-load-document-page {
+                break-before: page;
+                page-break-before: always;
+              }
               .print-load-document-header h1 { font-size: 15pt; margin: 0 0 3mm; }
               .print-load-document-details { font-size: 10.5pt; line-height: 1.35; margin-bottom: 4mm; }
               .print-load-header-gap { margin-left: 6mm; }
@@ -43519,6 +43738,12 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
                 body {
                   background: white;
                   padding: 0;
+                }
+                .print-load-document-table th,
+                .print-load-document-table td {
+                  padding: .4mm .35mm;
+                  font-size: 7pt;
+                  line-height: 1.05;
                 }
                 .no-print {
                   display: none !important;
@@ -44180,6 +44405,14 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
   };
 
   const handleSubMenuClick = async (item) => {
+    if (FEATURE_PREVIEW_MENU[item]) {
+      requestFeaturePreview(
+        item,
+        FEATURE_PREVIEW_LIST_ITEMS.has(item) ? "list" : "report"
+      );
+      return;
+    }
+    setFeaturePreviewKey(null);
     setIsFormReadOnly(false);
     setSidebarCollapsed(true);
     setExpandedNavMenu(null);
@@ -44743,6 +44976,10 @@ if (item === "Import Data") {
   const handlePlusClick = (item, e) => {
     e?.preventDefault();
     e?.stopPropagation();
+    if (FEATURE_PREVIEW_MENU[item]) {
+      requestFeaturePreview(item, "entry");
+      return;
+    }
     setIsFormReadOnly(false);
 
     if (item === "Invoice Print Setup") {
@@ -62464,7 +62701,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
         onChangeCapture={(event) => {
           if (isFormReadOnly) return;
           const form = event.target.closest(
-            ".sales-billing-page, .purchase-billing-page, .compact-master-page, .debit-note-credit-style, .premium-create-load-page, .settle-premium-page"
+            ".sales-billing-page, .purchase-billing-page, .compact-master-page, .debit-note-credit-style, .premium-create-load-page, .settle-premium-page, .native-feature-preview"
           );
           if (!form || form.closest(".sales-service-form, .stock-in-entry-page, .service-master-page")) return;
           markDashboardFormDirty();
@@ -62473,7 +62710,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
           if (!isFormReadOnly) {
             const button = event.target.closest("button");
             const form = button?.closest(
-              ".sales-billing-page, .purchase-billing-page, .compact-master-page, .debit-note-credit-style, .premium-create-load-page, .settle-premium-page"
+              ".sales-billing-page, .purchase-billing-page, .compact-master-page, .debit-note-credit-style, .premium-create-load-page, .settle-premium-page, .native-feature-preview"
             );
             const descriptor = button && `${button.getAttribute("aria-label") || ""} ${button.title || ""} ${button.textContent || ""}`;
             if (
@@ -62654,6 +62891,10 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                             className={`nav-subitem ${activeSubMenu === item ? "active" : ""
                               }`}
                             onClick={() => {
+                              if (FEATURE_PREVIEW_MENU[item]) {
+                                handleSubMenuClick(item);
+                                return;
+                              }
                               if (key === "transactions") {
                                 navigateTransaction(item);
                                 return;
@@ -62666,6 +62907,10 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                               onClick={(event) => {
                                 event.stopPropagation();
 
+                                if (FEATURE_PREVIEW_MENU[item]) {
+                                  handleSubMenuClick(item);
+                                  return;
+                                }
                                 if (key === "transactions") {
                                   navigateTransaction(item);
                                   return;
@@ -62682,7 +62927,9 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                               {item}
                             </span>
 
-                            {item !== "Bank Reconciliation / Unreconciliation" && (key !== "tools" ||
+                            {![
+                              "Bank Reconciliation / Unreconciliation",
+                            ].includes(item) && (key !== "tools" ||
                               item === "Company Wise Series Setup" ||
                               item === "Batch Lock and Change Sales Rate") && (
                               <span
@@ -62693,9 +62940,13 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                 title={`Add ${item}`}
                                 onClick={(event) => {
                                   event.stopPropagation();
+
+                                  if (FEATURE_PREVIEW_MENU[item]) {
+                                    handlePlusClick(item, event);
+                                    return;
+                                  }
                                   setSidebarCollapsed(true);
                                   setExpandedNavMenu(null);
-
                                   if (key === "transactions") {
                                     navigateTransaction(item, true);
                                     return;
@@ -62705,8 +62956,12 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                 }}
                                 onKeyDown={(event) => {
                                   if (event.key === "Enter" || event.key === " ") {
+                                    event.preventDefault();
+                                    if (FEATURE_PREVIEW_MENU[item]) {
+                                      handlePlusClick(item, event);
+                                      return;
+                                    }
                                     if (key === "transactions") {
-                                      event.preventDefault();
                                       navigateTransaction(item, true);
                                       return;
                                     }
@@ -62752,14 +63007,34 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
         <main className="main-content">
           <header className="top-nav lovable-top-nav">
             <div className="dashboard-header-left">
-              <button type="button" className="dashboard-header-logo" aria-label="Open Dashboard" onClick={() => { setShowDashboard(true); setActiveMenu(null); setExpandedNavMenu(null); setActiveSubMenu(null); setOpenFormFor(null); }}>
+              <button type="button" className="dashboard-header-logo" aria-label="Open Dashboard" onClick={() => {
+                const restoreDashboard = () => {
+                  setFeaturePreviewKey(null);
+                  setFeaturePreviewView("entry");
+                  setShowDashboard(true);
+                  setActiveMenu(null);
+                  setExpandedNavMenu(null);
+                  setActiveSubMenu(null);
+                  setOpenFormFor(null);
+                };
+                const saving = invoiceSaveInFlightRef.current || invoiceSaving || dashboardSaveBusy;
+                if (openFormFor && (dashboardFormDirty || saving)) {
+                  requestDashboardFormExit(async () => {
+                    await (isSettleAdjustMode ? closeSettleAdjustInvoice() : closeForm());
+                    restoreDashboard();
+                  }, saving);
+                  return;
+                }
+                if (openFormFor) closeForm();
+                restoreDashboard();
+              }}>
                 <span className="dashboard-brand"><span className="dashboard-brand-icon"><img src={dashLogo} alt="" /></span><span className="dashboard-brand-text"><strong>Total Solution ERP</strong></span></span>
               </button>
               <div className="dashboard-global-search">
                 <Search size={21} aria-hidden="true" />
                 <input ref={headerSearchRef} type="search" value={headerSearch} onChange={(event) => setHeaderSearch(event.target.value)} placeholder="Search anything... (e.g. product, party, invoice...)" aria-label="Search modules" />
                 <span className="dashboard-search-shortcut" aria-hidden="true">Ctrl + K</span>
-                {headerSearch.trim() && <div className="dashboard-search-results" role="listbox">{Object.entries(menuItems).flatMap(([key, menu]) => menu.items.map((item) => ({ key, item }))).filter(({ item }) => item.toLowerCase().includes(headerSearch.trim().toLowerCase())).slice(0, 8).map(({ key, item }) => <button type="button" key={`${key}-${item}`} onClick={() => { setHeaderSearch(""); setShowDashboard(false); if (key === "transactions") { navigateTransaction(item); } else { setActiveMenu(key); handlePlusClick(item); } }}>{item}</button>)}</div>}
+                {headerSearch.trim() && <div className="dashboard-search-results" role="listbox">{Object.entries(menuItems).flatMap(([key, menu]) => menu.items.map((item) => ({ key, item }))).filter(({ item }) => item.toLowerCase().includes(headerSearch.trim().toLowerCase())).slice(0, 8).map(({ key, item }) => <button type="button" key={`${key}-${item}`} onClick={() => { setHeaderSearch(""); if (FEATURE_PREVIEW_MENU[item]) { requestFeaturePreview(item, FEATURE_PREVIEW_LIST_ITEMS.has(item) ? "list" : "report"); return; } setShowDashboard(false); if (key === "transactions") { navigateTransaction(item); } else { setActiveMenu(key); handlePlusClick(item); } }}>{item}</button>)}</div>}
               </div>
             </div>
 
@@ -62797,6 +63072,9 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
           {showProfileModal && <UserProfileModal onClose={() => setShowProfileModal(false)} />}
 
           <div className="content-body">
+            {featurePreviewKey && !showDashboard && (
+              <FeaturePreview feature={featurePreviewKey} view={featurePreviewView} />
+            )}
             {activeSubMenu === "E-Invoice" && openFormFor === "E-Invoice" && (
               <EInvoiceReport onClose={() => {
                 setActiveSubMenu(null);
@@ -70346,7 +70624,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                 (page, pageIndex) => {
                                   const pageRows = page.rows;
                                   const pageColumns = page.columns;
-                                  const isFinalRowPage = true;
+                                  const isFinalRowPage = page.isFinalRowPage;
                                   const totalColumnKey =
                                     printLoadFormData.reportLevel === "party_wise"
                                       ? "billAmount"
@@ -70409,9 +70687,22 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                           </div>
 
                                           <div>
-                                            <b>Narration :</b>{" "}
+                                            <b>Narration / Driver Name :</b>{" "}
                                             {printLoadHeader.narration ||
                                               "-"}
+                                          </div>
+
+                                          <div>
+                                            <b>Vehicle No :</b>{" "}
+                                            {printLoadHeader.vehicleNo || "-"}
+                                            <span className="print-load-header-gap">
+                                              <b>Driver Mobile :</b>{" "}
+                                              {printLoadHeader.driverMobile || "-"}
+                                            </span>
+                                            <span className="print-load-header-gap">
+                                              <b>Driver No :</b>{" "}
+                                              {printLoadHeader.driverNo || "-"}
+                                            </span>
                                           </div>
 
                                           <div>
