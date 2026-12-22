@@ -22,6 +22,9 @@ async function waitFor(fn, label, timeoutMs = 30000) {
 test("Purchase browser save, quantity edits and cancellation commit stock and accounting", { timeout: 300000 }, async () => {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
   const backend = path.join(root, "backend");
+  const poScreenshotDir = process.env.PO_SCREENSHOT_DIR || path.join(root, "output", "verification-screenshots", "po-runtime");
+  await mkdir(poScreenshotDir, { recursive: true });
+  process.env.BATCH5_VISUAL_EVIDENCE = poScreenshotDir;
   const replica = await MongoMemoryReplSet.create({ replSet: { count: 1, name: "erpPurchaseBrowserLifecycle", storageEngine: "wiredTiger" } });
   const mongoUri = replica.getUri();
   const apiPort = 5112, vitePort = 5189, chromePort = 9230;
@@ -36,14 +39,21 @@ test("Purchase browser save, quantity edits and cancellation commit stock and ac
     const fixture = "purchase-browser-admin";
     await db.collection("Mas_Register").insertOne({ userName: fixture, password: await hashPassword("SyntheticBrowser1!"), ...scope, firmCode: "PUR-FIRM", firmName: "Purchase Synthetic Firm", role: "DISTRIBUTOR_ADMIN", isActive: true });
     await db.collection("Mas_Godown").insertOne({ ...scope, godownCode: "G1", gdCode: "G1", code: "G1", godownName: "Main Godown", name: "Main Godown", isActive: true });
-    await db.collection("Mas_Company").insertOne({ ...scope, companyCode: "C1", code: "C1", companyName: "Purchase Company", name: "Purchase Company", isActive: true });
+    await db.collection("Mas_Company").insertMany([
+      { ...scope, companyCode: "C1", code: "C1", companyName: "Purchase Company", name: "Purchase Company", isActive: true },
+      { ...scope, companyCode: "C2", code: "C2", companyName: "Other Company", name: "Other Company", isActive: true },
+    ]);
     const { insertedId: supplierId } = await db.collection("Mas_OtherAccount").insertOne({ ...scope, accountCode: "SUP-1", accountName: "Synthetic Supplier", accountGroup: "SUNDRY CREDITORS", isActive: true });
-    await db.collection("Mas_Product").insertOne({ ...scope, productCode: "P-1", ProdCode: "P-1", productName: "Synthetic Product", ProdName: "Synthetic Product", companyId: "C1", companyCode: "C1", companyName: "Purchase Company", basicUnit: "PCS", defaultUnit: "BAG", boxPack: 30, inboxPack: 1, gst: 18, hsn: "1234", srateSelection: "MRP", salesRate: 30, purchaseRate: 28.0334444, mrp: 900, Rate_Per_Unit: 28.0334444, isActive: true, active: true });
+    await db.collection("Mas_Product").insertMany([
+      { ...scope, productCode: "P-1", ProdCode: "P-1", productName: "Synthetic Product", ProdName: "Synthetic Product", companyId: "C1", companyCode: "C1", companyName: "Purchase Company", basicUnit: "PCS", defaultUnit: "BAG", boxPack: 30, inboxPack: 1, gst: 18, hsn: "1234", srateSelection: "MRP", salesRate: 30, purchaseRate: 28.0334444, mrp: 900, Rate_Per_Unit: 28.0334444, isActive: true, active: true },
+      { ...scope, productCode: "P-2", ProdCode: "P-2", productName: "Second Synthetic Product", ProdName: "Second Synthetic Product", companyId: "C1", companyCode: "C1", companyName: "Purchase Company", basicUnit: "PCS", defaultUnit: "PCS", boxPack: 1, inboxPack: 1, gst: 18, hsn: "2345", salesRate: 30, purchaseRate: 28, mrp: 900, isActive: true, active: true },
+      { ...scope, productCode: "P-3", ProdCode: "P-3", productName: "Other Company Product", ProdName: "Other Company Product", companyId: "C2", companyCode: "C2", companyName: "Other Company", basicUnit: "PCS", defaultUnit: "PCS", boxPack: 1, inboxPack: 1, gst: 18, hsn: "3456", salesRate: 30, purchaseRate: 28, mrp: 900, isActive: true, active: true },
+    ]);
     await db.collection("Mas_Stock").insertOne({ ...scope, GDCode: "G1", ProdCode: "P-1", Batch: "BATCH-1", MRP: 900, PRate: 28.0334444, SRate: 30, Qty: 100, BoxPack: 30, InBoxPack: 1, IsLocked: "N" });
     await db.collection("Sys_DocumentCounter").insertOne({ ...scope, documentType: "PURCHASE", series: "PUR", value: 0 });
     await mongoose.disconnect();
     let apiLogs = "";
-    apiProcess = spawn(process.execPath, ["server.js"], { cwd: backend, env: { ...process.env, MONGODB_URI: mongoUri, JWT_SECRET: "synthetic-local-only-secret-at-least-32-characters", CORS_ORIGINS: frontend, PORT: String(apiPort), BCRYPT_ONLY: "true" }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    apiProcess = spawn(process.execPath, ["server.js"], { cwd: backend, env: { ...process.env, MONGODB_URI: mongoUri, JWT_SECRET: "synthetic-local-only-secret-at-least-32-characters", CORS_ORIGINS: frontend, PORT: String(apiPort), BCRYPT_ONLY: "true", PURCHASE_ORDER_CONVERSION_ENABLED: "true", GRN_ENABLED: "true" }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     apiProcess.stdout.on("data", chunk => { apiLogs = (apiLogs + chunk).slice(-6000); });
     apiProcess.stderr.on("data", chunk => { apiLogs = (apiLogs + chunk).slice(-6000); });
     apiProcess.on("error", error => { apiLogs = `${apiLogs}\n${error.stack || error.message}`.slice(-6000); });
@@ -68,7 +78,8 @@ test("Purchase browser save, quantity edits and cancellation commit stock and ac
     socket.onmessage = ({ data }) => {
       const message = JSON.parse(data);
       if (message.method === "Runtime.exceptionThrown") {
-        browserErrors.push(message.params.exceptionDetails.text);
+        const details = message.params.exceptionDetails;
+        browserErrors.push(`${details.text}: ${details.exception?.description || ""}`);
       }
       if (message.method === "Runtime.consoleAPICalled" && message.params.type === "error") {
         browserErrors.push(message.params.args.map(argument => argument.value || argument.description || "").join(" "));
@@ -79,8 +90,21 @@ test("Purchase browser save, quantity edits and cancellation commit stock and ac
       if (message.method === "Network.responseReceived" && message.params.response.status >= 400) {
         browserErrors.push(`${message.params.response.status} ${message.params.response.url}`);
       }
+      if (message.method === "Network.requestWillBeSent" &&
+          (message.params.request.url.includes("/purchase-orders") || message.params.request.url.includes("/grns"))) {
+        observedRequests.push(JSON.stringify({
+          url: message.params.request.url,
+          method: message.params.request.method,
+          postData: message.params.request.postData || "",
+        }));
+      }
+      if (message.method === "Network.responseReceived" &&
+          (message.params.response.url.includes("/purchase-orders") || message.params.response.url.includes("/grns") || message.params.response.url.includes("/api/purchase"))) {
+        browserErrors.push(`WORKFLOW_RESPONSE ${message.params.response.status} ${message.params.response.url}`);
+      }
       if (message.method === "Page.javascriptDialogOpening" &&
-          message.params.type === "confirm" && message.params.message.includes("delete this Purchase")) {
+          (message.params.type === "alert" || (message.params.type === "confirm" && message.params.message.includes("delete this Purchase")))) {
+        browserErrors.push(`BROWSER_DIALOG ${message.params.type}: ${message.params.message}`);
         void call("Page.handleJavaScriptDialog", { accept: true });
       }
       if (message.method === "Network.requestWillBeSent" &&
@@ -104,7 +128,7 @@ test("Purchase browser save, quantity edits and cancellation commit stock and ac
         pending.delete(callId);
         const expression = method === "Runtime.evaluate" ? `; expression=${String(params.expression || "").slice(0,240)}` : "";
         reject(new Error(`Chrome DevTools call timed out: ${method}${expression}`));
-        }, method === "Page.navigate" ? 60000 :
+        }, method === "Page.navigate" || method === "Input.dispatchKeyEvent" ? 60000 :
           method === "Runtime.evaluate" && String(params.expression || "").includes("/api/reports/")
           ? 60000
           : 15000);
@@ -119,12 +143,40 @@ test("Purchase browser save, quantity edits and cancellation commit stock and ac
       if (result.exceptionDetails) throw new Error(result.exceptionDetails.text);
       return result.result.value;
     };
+    const replaceInputValue = async (selector, value) => {
+      await evalJS(`(() => { const input=document.querySelector(${JSON.stringify(selector)}); if(!input)throw new Error('Missing input: '+${JSON.stringify(selector)}); input.focus(); input.select?.(); })()`);
+      await call("Input.insertText", { text: String(value) });
+    };
+    const selectOptionByLabel = async (labelText, value) => {
+      const optionIndex = await evalJS(`(() => {
+        const label=[...document.querySelectorAll('label')].find(element=>element.textContent.includes(${JSON.stringify(labelText)}));
+        const select=label?.parentElement?.querySelector('select');
+        if(!select)throw new Error('Missing '+${JSON.stringify(labelText)}+' selector.');
+        select.focus();
+        return [...select.options].findIndex(option=>option.value===${JSON.stringify(value)});
+      })()`);
+      if (optionIndex < 0) throw new Error(`Missing ${labelText} option ${value}.`);
+      const selectedIndex = await evalJS(`(() => {
+        const label=[...document.querySelectorAll('label')].find(element=>element.textContent.includes(${JSON.stringify(labelText)}));
+        return label.parentElement.querySelector('select').selectedIndex;
+      })()`);
+      for (let index = selectedIndex; index < optionIndex; index += 1) {
+        await call("Input.dispatchKeyEvent", { type: "keyDown", key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 });
+        await call("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 });
+      }
+      await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+      await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+      await waitFor(() => evalJS(`(() => {
+        const label=[...document.querySelectorAll('label')].find(element=>element.textContent.includes(${JSON.stringify(labelText)}));
+        return label?.parentElement?.querySelector('select')?.value===${JSON.stringify(value)};
+      })()`), `${labelText} selected`);
+    };
     await call("Page.enable");
     await call("Runtime.enable");
     await call("Network.enable");
     await call("Page.navigate", { url: frontend });
     try {
-      await waitFor(() => evalJS('!!document.querySelector(".landing-login")'), "landing login");
+      await waitFor(() => evalJS('!!document.querySelector(".landing-login")'), "landing login", 120000);
     } catch (error) {
       const state = await evalJS(`JSON.stringify({url:location.href,title:document.title,body:document.body?.innerText?.slice(0,1000),html:document.body?.innerHTML?.slice(0,2000)})`).catch(() => "unavailable");
       throw new Error(`${error.message}; page=${state}; browserErrors=${JSON.stringify(browserErrors)}`);
@@ -156,7 +208,10 @@ test("Purchase browser save, quantity edits and cancellation commit stock and ac
     await waitFor(() => evalJS('!document.querySelector("input[name=userName]")'), "dashboard");
 
     try {
-      await waitFor(() => evalJS(`[...document.querySelectorAll("button,a,[role=button],div,span")].some(e=>e.textContent?.trim()==='Purchase' && e.offsetParent)`), "Purchase quick action", 90000);
+      await waitFor(() => evalJS(`!!document.querySelector('input[aria-label="Search modules"]')`), "module search", 90000);
+      await evalJS(`(() => { const input=document.querySelector('input[aria-label="Search modules"]'); if(!input)return; const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value")?.set; setter?.call(input,"Purchase"); input.dispatchEvent(new Event("input",{bubbles:true})); })()`);
+      await waitFor(() => evalJS(`[...document.querySelectorAll('.dashboard-search-results button')].some(e=>e.textContent?.trim()==='Purchase')`), "Purchase search result", 90000);
+      await evalJS(`[...document.querySelectorAll('.dashboard-search-results button')].find(e=>e.textContent?.trim()==='Purchase')?.click()`);
     } catch (error) {
       const state = await evalJS(`JSON.stringify({url:location.href,title:document.title,body:document.body?.innerText?.slice(0,2000),buttons:[...document.querySelectorAll("button,a,[role=button]")].filter(e=>e.offsetParent).map(e=>e.textContent.trim()).slice(0,80)})`).catch(() => "unavailable");
       throw new Error(`${error.message}; page=${state}; browserErrors=${JSON.stringify(browserErrors)}; apiLogs=${apiLogs}`);
@@ -174,7 +229,7 @@ test("Purchase browser save, quantity edits and cancellation commit stock and ac
     await waitFor(() => evalJS(`document.querySelector('input[type="hidden"][name="supplier"]')?.value === ${JSON.stringify(String(supplierId))}`), "supplier selected");
 
     await evalJS(`(() => { const e=document.querySelector('[data-purchase-product-index="0"]'); if(!e) throw new Error("Purchase product input missing"); e.focus(); e.select(); })()`);
-    await call("Input.insertText", { text: "Synthetic Product" });
+    await call("Input.insertText", { text: "P-1" });
     await call("Input.dispatchKeyEvent", { type: "keyDown", key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 });
     await call("Input.dispatchKeyEvent", { type: "keyUp", key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 });
     await waitFor(() => evalJS('!!document.querySelector("[data-purchase-dropdown-row=\'0\']")'), "Purchase product dropdown");
@@ -469,11 +524,438 @@ test("Purchase browser save, quantity edits and cancellation commit stock and ac
     const deleteButton = `document.querySelector('.is-purchase tbody button[title="Delete"]')`;
     await waitFor(() => evalJS(`!!(${deleteButton})`), "saved Purchase cancellation action");
     await evalJS(`setTimeout(() => (${deleteButton}).click(), 0)`);
+    await waitFor(() => evalJS(`!!document.querySelector('.erp-app-dialog-confirm')`), "custom ERP delete confirmation");
+    await evalJS(`document.querySelector('.erp-app-dialog-confirm')?.click()`);
+    await sleep(1500);
+    console.log("NORMAL_PURCHASE_CANCEL_DIAGNOSTIC " + JSON.stringify({
+      stock: await mongoose.connection.db.collection("Mas_Stock").findOne({ _id: stock._id }),
+      purchase: await mongoose.connection.db.collection("T_Pur_Header").findOne({ _id: purchase._id }),
+      movements: await mongoose.connection.db.collection("Inv_StockMovement").find(posting).toArray(),
+    }));
     await waitFor(async () => (await mongoose.connection.db.collection("Mas_Stock").findOne({ _id: stock._id })).Qty === 100, "persisted cancellation stock");
     const cancellation = await mongoose.connection.db.collection("Inv_StockMovement").findOne({ ...posting, sourceType: "PURCHASE_CANCEL" });
     assert.equal(cancellation.quantityOut, 30);
     assert.equal((await mongoose.connection.db.collection("T_Pur_Header").findOne({ _id: purchase._id })).isActive, false);
     await verifyPurchaseReports({ quantity: 0, active: false });
+    await waitFor(() => evalJS(`!!document.querySelector('.erp-app-dialog-confirm')`), "normal Purchase deletion success dialog", 5000).catch(() => {});
+    await evalJS(`[...document.querySelectorAll('.erp-app-dialog-confirm')].find(button => button.textContent.trim() === 'OK')?.click()`);
+    await sleep(300);
+    await evalJS(`document.querySelector('button[aria-label="Open Dashboard"]')?.click()`);
+    await waitFor(() => evalJS(`!!document.querySelector('input[aria-label="Search modules"]')`), "Dashboard module search after Normal Purchase cancellation");
+    await evalJS(`(() => { const input=document.querySelector('input[aria-label="Search modules"]'); if(!input)return; const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value")?.set; setter?.call(input,"Purchase Order"); input.dispatchEvent(new Event("input",{bubbles:true})); })()`);
+    await waitFor(() => evalJS(`[...document.querySelectorAll('.dashboard-search-results button')].some(button => button.textContent.trim() === 'Purchase Order')`), "Purchase Order search result");
+    await evalJS(`[...document.querySelectorAll('.dashboard-search-results button')].find(button => button.textContent.trim() === 'Purchase Order')?.click()`);
+    try {
+      await waitFor(() => evalJS(`!![...document.querySelectorAll('h2')].find(element => element.textContent.trim() === 'Purchase Order List') || !![...document.querySelectorAll('*')].find(element => element.textContent?.trim() === 'Purchase Order List')`), "Purchase Order list");
+    } catch (error) {
+      const state = await evalJS(`JSON.stringify({ url:location.href, body:document.body?.innerText?.slice(0,2000), buttons:[...document.querySelectorAll('button,a,[role=button]')].filter(element=>element.offsetParent).map(element=>element.textContent.trim()).slice(0,80) })`).catch(() => "unavailable");
+      throw new Error(`${error.message}; page=${state}; browserErrors=${JSON.stringify(browserErrors)}; apiLogs=${apiLogs}`);
+    }
+    await evalJS(`[...document.querySelectorAll('button')].find(button => button.textContent.includes('New Purchase Order'))?.click()`);
+    await waitFor(() => evalJS(`!!document.querySelector('.purchase-billing-page') && !![...document.querySelectorAll('label')].find(label => label.textContent.includes('Supplier'))`), "Purchase Order entry");
+
+    await waitFor(() => evalJS(`(() => {
+      const hasOption=(labelText,value)=>{
+        const label=[...document.querySelectorAll('label')].find(element=>element.textContent.includes(labelText));
+        return [...(label?.parentElement?.querySelector('select')?.options||[])].some(option=>option.value===value);
+      };
+      return hasOption('Supplier','SUP-1') && hasOption('Company','C1') && hasOption('Godown','G1');
+    })()`), "Purchase Order supplier, company and godown lookup options");
+    await selectOptionByLabel("Supplier", "SUP-1");
+    await selectOptionByLabel("Company", "C1");
+    await selectOptionByLabel("Godown", "G1");
+    await waitFor(() => evalJS(`!!document.querySelector('.po-product-search')`), "PO inline product field");
+    await evalJS(`(() => {
+      const input=document.querySelector('.po-product-search');
+      if(!input)return;
+      input.scrollIntoView({block:'center'});
+      input.focus();
+      const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value")?.set;
+      setter?.call(input,'P-1');
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+    })()`);
+    await waitFor(() => evalJS(`!!document.querySelector('.po-inline-product-dropdown')`), "PO inline product dropdown");
+    const setPoProductSearch = query => evalJS(`(() => {
+      const input=document.querySelector('.po-product-search');
+      if(!input)return;
+      const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;
+      setter.call(input,${JSON.stringify(query)});
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+    })()`);
+    await waitFor(() => evalJS(`(() => {
+      const dropdown=document.querySelector('.po-inline-product-dropdown');
+      return dropdown?.getAttribute('aria-busy') === 'false' && dropdown.querySelectorAll('button[role="option"]').length === 1;
+    })()`), "single company-matched PO product result");
+    await setPoProductSearch("P-");
+    await waitFor(() => evalJS(`(() => {
+      const dropdown=document.querySelector('.po-inline-product-dropdown');
+      return dropdown?.getAttribute('aria-busy') === 'false' && dropdown.querySelectorAll('button[role="option"]').length === 2;
+    })()`), "multiple PO product search results");
+    await setPoProductSearch("P-3");
+    await waitFor(() => evalJS(`(() => {
+      const dropdown=document.querySelector('.po-inline-product-dropdown');
+      return dropdown?.getAttribute('aria-busy') === 'false' && dropdown.querySelectorAll('button[role="option"]').length === 0;
+    })()`), "company-filtered PO product search with no results");
+    await setPoProductSearch("P-1");
+    await waitFor(() => evalJS(`(() => {
+      const dropdown=document.querySelector('.po-inline-product-dropdown');
+      return dropdown?.getAttribute('aria-busy') === 'false' && dropdown.querySelectorAll('button[role="option"]').length === 1;
+    })()`), "PO product result restored after empty search");
+    const poDropdownGeometry = await evalJS(`(() => {
+      const input=document.querySelector('.po-product-search')?.getBoundingClientRect();
+      const dropdown=document.querySelector('.po-inline-product-dropdown')?.getBoundingClientRect();
+      return input && dropdown ? { inputBottom:input.bottom, dropdownTop:dropdown.top, dropdownBottom:dropdown.bottom, viewportHeight:window.innerHeight } : null;
+    })()`);
+    assert.ok(poDropdownGeometry && poDropdownGeometry.dropdownTop >= poDropdownGeometry.inputBottom, `PO product results should open below the search field when space is available: ${JSON.stringify(poDropdownGeometry)}`);
+    await waitFor(() => evalJS(`(() => {
+      const dropdown=document.querySelector('.po-inline-product-dropdown');
+      const firstProduct=dropdown?.querySelector('button[role="option"] span:first-child');
+      return dropdown?.getAttribute('aria-busy') === 'false' && firstProduct?.textContent.trim() === 'P-1';
+    })()`), "PO product search result");
+    const poInlineDropdownScreenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+    await writeFile(path.join(poScreenshotDir, "po-inline-product-dropdown.png"), Buffer.from(poInlineDropdownScreenshot.data, "base64"));
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await waitFor(() => evalJS(`(() => {
+      const search=document.querySelector('.po-product-search');
+      const batchPicker=document.querySelector('.po-batch-picker');
+      return search?.value.includes('Synthetic Product') && batchPicker && !batchPicker.disabled;
+    })()`), "PO product selection");
+
+    await evalJS(`(() => {
+      const batchButton=[...document.querySelectorAll('.po-batch-picker')].find(button => button.offsetParent);
+      batchButton?.click();
+    })()`);
+    await waitFor(() => evalJS(`!!document.querySelector('.po-purchase-batch-modal')`), "PO Batch Details modal");
+    const poBatchScreenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+    await writeFile(path.join(poScreenshotDir, "po-batch-existing.png"), Buffer.from(poBatchScreenshot.data, "base64"));
+    await evalJS(`[...document.querySelectorAll('.po-batch-tabs button')].find(button => button.textContent.trim() === 'New Batch')?.click()`);
+    await waitFor(() => evalJS(`!!document.querySelector('.po-prospective-batch')`), "PO New Batch tab");
+    const poNewBatchScreenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+    await writeFile(path.join(poScreenshotDir, "po-batch-new.png"), Buffer.from(poNewBatchScreenshot.data, "base64"));
+    await evalJS(`[...document.querySelectorAll('.po-batch-tabs button')].find(button => button.textContent.trim() === 'Existing Batch')?.click()`);
+    await waitFor(() => evalJS(`!![...document.querySelectorAll('.po-batch-table-wrap tbody tr')].length`), "PO existing batch row");
+    await evalJS(`[...document.querySelectorAll('.po-batch-table-wrap tbody tr')][0]?.click()`);
+    await waitFor(() => evalJS(`!document.querySelector('.po-purchase-batch-modal')`), "PO batch modal close");
+    await evalJS(`(() => {
+      const setInput=(labelText,value)=>{
+        const input=[...document.querySelectorAll('input')].find(element=>element.getAttribute('aria-label')===labelText);
+        if(!input)return;
+        const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;
+        setter?.call(input,String(value));
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+      };
+      setInput('Order quantity row 1',100);
+      setInput('Free quantity row 1',0);
+      setInput('Purchase rate row 1',28.0334444);
+      setInput('Discount row 1',0);
+      setInput('GST row 1',18);
+    })()`);
+    await sleep(300);
+    const poRowsScreenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+    await writeFile(path.join(poScreenshotDir, "po-populated-row-summary.png"), Buffer.from(poRowsScreenshot.data, "base64"));
+    const poSaveRect = await evalJS(`(() => { const button=[...document.querySelectorAll('.purchase-billing-header-actions button')].find(element => /Save Draft|Update Draft/.test(element.textContent)); if(!button)return null; button.scrollIntoView({block:'center'}); const rect=button.getBoundingClientRect(); return {x:rect.left+rect.width/2,y:rect.top+rect.height/2}; })()`);
+    if (!poSaveRect) throw new Error("PO Save Draft button bounds unavailable.");
+    console.log("PO_SAVE_DOM " + JSON.stringify(await evalJS(`(() => {
+      const button=[...document.querySelectorAll('.purchase-billing-header-actions button')].find(element=>/Save Draft|Update Draft/.test(element.textContent));
+      const form=button?.closest('form');
+      return {disabled:button?.disabled, text:button?.textContent, rect:button?.getBoundingClientRect()?.toJSON(), validity:form ? [...form.elements].map(element=>({name:element.name,tag:element.tagName,value:element.value,disabled:element.disabled,required:element.required,valid:element.checkValidity?.(),validationMessage:element.validationMessage})) : [], formValid:form?.checkValidity()};
+    })()`)));
+    await call("Input.dispatchMouseEvent", { type: "mousePressed", x: poSaveRect.x, y: poSaveRect.y, button: "left", clickCount: 1 });
+    await call("Input.dispatchMouseEvent", { type: "mouseReleased", x: poSaveRect.x, y: poSaveRect.y, button: "left", clickCount: 1 });
+    await sleep(2000);
+    console.log("PO_SAVE_DIAGNOSTIC " + JSON.stringify(await evalJS(`({
+      body:document.body?.innerText?.slice(-2500),
+      error:[...document.querySelectorAll('[role="alert"]')].map(element=>element.textContent),
+      title:[...document.querySelectorAll('h2')].map(element=>element.textContent),
+      poNumber:document.querySelector('[aria-label="Combined Purchase Order number"]')?.value
+    })`)));
+    console.log("PO_REQUESTS " + JSON.stringify(observedRequests));
+    console.log("PO_DB_DIAGNOSTIC " + JSON.stringify({ count: await mongoose.connection.db.collection("T_PurchaseOrder").countDocuments({ ...scope }), records: await mongoose.connection.db.collection("T_PurchaseOrder").find({ ...scope }).toArray() }));
+    await waitFor(() => evalJS(`[...document.querySelectorAll('*')].some(element => element.textContent?.includes('PO/') && element.textContent?.includes('Assigned on save') === false)`), "saved PO details");
+    const poSavedScreenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+    await writeFile(path.join(poScreenshotDir, "po-saved-details.png"), Buffer.from(poSavedScreenshot.data, "base64"));
+    await evalJS(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Submit for Approval')?.click()`);
+    await sleep(1500);
+    console.log("PO_SUBMIT_DIAGNOSTIC " + JSON.stringify(await evalJS(`({
+      body:document.body?.innerText?.slice(-1800),
+      buttons:[...document.querySelectorAll('button')].map(button=>button.textContent.trim()).filter(Boolean),
+      alerts:[...document.querySelectorAll('[role="alert"]')].map(element=>element.textContent)
+    })`)));
+    console.log("PO_SUBMIT_DB " + JSON.stringify(await mongoose.connection.db.collection("T_PurchaseOrder").find({ distributorId:"PURCHASE-DIST", firmId:"PURCHASE-FIRM" }).toArray()));
+    await waitFor(() => evalJS(`[...document.querySelectorAll('button')].some(button => button.textContent.trim() === 'Approve')`), "PO approve action");
+    await evalJS(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Approve')?.click()`);
+    await sleep(1500);
+    console.log("PO_APPROVE_DIAGNOSTIC " + JSON.stringify(await evalJS(`({body:document.body?.innerText?.slice(-1800),buttons:[...document.querySelectorAll('button')].map(button=>button.textContent.trim()).filter(Boolean),alerts:[...document.querySelectorAll('[role="alert"]')].map(element=>element.textContent)})`)));
+    console.log("PO_APPROVE_DB " + JSON.stringify(await mongoose.connection.db.collection("T_PurchaseOrder").find({ distributorId:"PURCHASE-DIST", firmId:"PURCHASE-FIRM" }).toArray()));
+    await waitFor(() => evalJS(`!![...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Convert to Purchase') || document.body?.innerText?.includes('Approved / Not Purchased')`), "PO approved");
+    const poApprovedScreenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+    await writeFile(path.join(poScreenshotDir, "po-approved-details.png"), Buffer.from(poApprovedScreenshot.data, "base64"));
+    await evalJS(`(() => { const input=document.querySelector('input[aria-label="Search modules"]'); if(!input)return; const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value")?.set; setter?.call(input,"Goods Receipt Note"); input.dispatchEvent(new Event("input",{bubbles:true})); })()`);
+    await waitFor(() => evalJS(`[...document.querySelectorAll('.dashboard-search-results button')].some(button => button.textContent.trim() === 'Goods Receipt Note')`), "Goods Receipt Note search result");
+    await evalJS(`[...document.querySelectorAll('.dashboard-search-results button')].find(button => button.textContent.trim() === 'Goods Receipt Note')?.click()`);
+    await waitFor(() => evalJS(`document.body?.innerText?.includes('Goods Receipt Note') && !document.body?.innerText?.includes('Preview - Backend Disabled')`), "real Goods Receipt Note entry");
+    await sleep(500);
+    console.log("GRN_BROWSER_ENTRY " + JSON.stringify(await evalJS(`({body:document.body?.innerText?.slice(-2200), selects:[...document.querySelectorAll('.purchase-billing-card select')].map(select=>({text:select.closest('.labeled-input')?.textContent,options:[...select.options].map(option=>option.text)})), numbers:[...document.querySelectorAll('.purchase-billing-card input[type="number"]')].length})`)));
+    await evalJS(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'New GRN')?.click()`);
+    await waitFor(() => evalJS(`!!document.querySelector('.grn-entry-page [data-testid="grn-po-reference"]')`), "GRN entry form");
+    await waitFor(() => evalJS(`(() => {
+      const button=document.querySelector('button[aria-label="Search eligible Purchase Orders"]');
+      return button && !button.disabled;
+    })()`), "enabled GRN Purchase Order picker action");
+    await evalJS(`document.querySelector('button[aria-label="Search eligible Purchase Orders"]')?.click()`);
+    const grnPoSelect = `.grn-po-picker-row button[aria-label="Select Purchase Order PO/1"]`;
+    await waitFor(() => evalJS(`!!document.querySelector('.grn-po-picker[role="dialog"]')`), "GRN Purchase Order picker");
+    try {
+      await waitFor(() => evalJS(`!!document.querySelector(${JSON.stringify(grnPoSelect)}) && !document.querySelector(${JSON.stringify(grnPoSelect)})?.disabled`), "eligible GRN Purchase Order option");
+    } catch (error) {
+      console.log("GRN_PO_PICKER_TIMEOUT " + JSON.stringify({
+        picker: await evalJS(`document.querySelector('.grn-po-picker')?.innerText`),
+        requests: observedRequests.filter(item => item.includes("/grns/eligible-purchase-orders")),
+        po: await mongoose.connection.db.collection("T_PurchaseOrder").findOne({ ...scope, poSeries: "PO", poNumber: 1 }, { projection: { approvalStatus: 1, fulfillmentStatus: 1, supplierCode: 1, companyCode: 1, godownCode: 1 } }),
+      }));
+      throw error;
+    }
+    await evalJS(`document.querySelector(${JSON.stringify(grnPoSelect)})?.click()`);
+    try {
+      await waitFor(() => evalJS(`document.querySelector('[data-testid="grn-po-reference"]')?.value === 'PO/1' && document.querySelectorAll('[data-testid^="grn-paid-"]').length > 0`), "GRN Purchase Order details and product rows");
+    } catch (error) {
+      console.log("GRN_PO_SELECTION_TIMEOUT " + JSON.stringify({
+        selected: await evalJS(`document.querySelector('[data-testid="grn-po-reference"]')?.value`),
+        status: await evalJS(`document.body?.innerText?.slice(-1000)`),
+        requests: observedRequests.filter(item => item.includes("/purchase-orders/") || item.includes("/grns")),
+        browserErrors,
+      }));
+      throw error;
+    }
+    const grnSelectionDiagnostic = await evalJS(`({body:document.body?.innerText?.slice(-1400),selected:document.querySelector('[data-testid="grn-po-reference"]')?.value,rows:document.querySelectorAll('[data-testid^="grn-paid-"]').length,error:document.querySelector('[data-testid="grn-error"]')?.innerText})`);
+    console.log("GRN_PO_SELECTION " + JSON.stringify(grnSelectionDiagnostic));
+    if (!grnSelectionDiagnostic.rows) throw new Error(`GRN receipt line grid did not render: ${JSON.stringify(grnSelectionDiagnostic)}; requests=${JSON.stringify(observedRequests.filter(item => item.includes("/purchase-orders/") || item.includes("/grns")))}; browserErrors=${JSON.stringify(browserErrors)}`);
+    await waitFor(() => evalJS(`!!document.querySelector('[data-testid="grn-paid-0"]') && !!document.querySelector('[data-testid="grn-free-0"]')`), "GRN receipt quantity inputs");
+    await evalJS(`(() => {
+      const inputs=[document.querySelector('[data-testid="grn-paid-0"]'),document.querySelector('[data-testid="grn-free-0"]')];
+      const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;
+      if(inputs[0]){setter?.call(inputs[0],'35');inputs[0].dispatchEvent(new Event('input',{bubbles:true}));}
+    })()`);
+    const grnDraftEntryScreenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+    await writeFile(path.join(poScreenshotDir, "grn-draft-entry.png"), Buffer.from(grnDraftEntryScreenshot.data, "base64"));
+    await evalJS(`[...document.querySelectorAll('button')].find(button => button.textContent.includes('Save Draft'))?.click()`);
+    await waitFor(async () => (await mongoose.connection.db.collection("T_GRN").countDocuments({ ...scope })) === 1, "browser persisted Draft GRN");
+    const draftAllocation = await mongoose.connection.db.collection("T_GRNReceiptAllocation").findOne({ ...scope });
+    assert.equal(Number(draftAllocation?.paidBasicQuantity), 35);
+    assert.equal(Number(draftAllocation?.freeBasicQuantity), 0);
+    await evalJS(`([...document.querySelectorAll('.grn-details-page button')].find(button => button.textContent.trim() === 'Back to List'))?.click()`);
+    await waitFor(() => evalJS(`!!document.querySelector('.grn-preview-page')`), "GRN list after draft save");
+    await waitFor(() => evalJS(`!!document.querySelector('.grn-preview-page button[aria-label="Edit record"]')`), "Draft GRN edit action");
+    await evalJS(`document.querySelector('.grn-preview-page button[aria-label="Edit record"]')?.click()`);
+    await waitFor(() => evalJS(`document.querySelector('[data-testid="grn-paid-0"]')?.value === '35'`), "reopened GRN draft quantity");
+    await evalJS(`(() => {
+      const input=document.querySelector('[data-testid="grn-paid-0"]');
+      const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;
+      if(input){setter?.call(input,'40');input.dispatchEvent(new Event('input',{bubbles:true}));}
+    })()`);
+    await waitFor(() => evalJS(`document.querySelector('[data-testid="grn-paid-0"]')?.value === '40'`), "edited GRN draft quantity");
+    await evalJS(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Update Draft')?.click()`);
+    try {
+      await waitFor(async () => Number((await mongoose.connection.db.collection("T_GRNReceiptAllocation").findOne({ ...scope }))?.paidBasicQuantity) === 40, "browser updated Draft GRN allocation");
+    } catch (error) {
+      console.log("GRN_DRAFT_UPDATE_TIMEOUT " + JSON.stringify({
+        body: await evalJS("document.body?.innerText?.slice(-1800)"),
+        allocation: await mongoose.connection.db.collection("T_GRNReceiptAllocation").findOne({ ...scope }),
+        requests: observedRequests.filter(item => item.includes("/grns")),
+        browserErrors,
+      }));
+      throw error;
+    }
+    assert.equal((await mongoose.connection.db.collection("T_GRN").findOne({ ...scope }))?.status, "Draft");
+    await waitFor(() => evalJS(`[...document.querySelectorAll('button')].some(button => button.textContent.trim() === 'Approve')`), "GRN approve action after update");
+    const grnDraftDetailsScreenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+    await writeFile(path.join(poScreenshotDir, "grn-draft-details.png"), Buffer.from(grnDraftDetailsScreenshot.data, "base64"));
+    await evalJS(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Approve')?.click()`);
+    await waitFor(async () => (await mongoose.connection.db.collection("T_GRN").findOne({ ...scope }))?.status === "Approved", "browser approved GRN");
+    const grnApprovedScreenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+    await writeFile(path.join(poScreenshotDir, "grn-approved-working-details.png"), Buffer.from(grnApprovedScreenshot.data, "base64"));
+    await waitFor(() => evalJS(`[...document.querySelectorAll('button')].some(button => button.textContent.trim() === 'Convert to Purchase')`), "GRN conversion action");
+    await evalJS(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Convert to Purchase')?.click()`);
+    const purchaseEntryReady = `document.querySelector('input[data-purchase-product-index="0"]')?.value?.includes('P-1 - Synthetic Product') && document.querySelector('.purchase-billing-badge')?.textContent.trim() === 'New GRN-linked Purchase' && !!document.querySelector('.purchase-link-banner')`;
+    await waitFor(() => evalJS(`(${purchaseEntryReady}) || document.querySelector('#erp-discard-dialog-title')?.textContent.trim() === 'Unsaved changes'`), "GRN conversion routing");
+    const conversionExitPrompt = await evalJS(`document.querySelector('#erp-discard-dialog-title')?.textContent.trim() === 'Unsaved changes'`);
+    assert.equal(conversionExitPrompt, false, "clean approved GRN conversion must not prompt to discard changes");
+    try {
+      await waitFor(() => evalJS(`(${purchaseEntryReady})`), "GRN details loaded into Purchase Entry");
+    } catch (error) {
+      console.log("GRN_CONVERSION_TIMEOUT " + JSON.stringify({
+        body: await evalJS("document.body?.innerText?.slice(-2400)"),
+        alerts: await evalJS(`[...document.querySelectorAll('[role="alert"]')].map(element => element.textContent)`),
+        requests: observedRequests.filter(item => item.includes("/grns/") || item.includes("/purchase-orders/product-lookup")),
+        browserErrors,
+      }));
+      throw error;
+    }
+    assert.equal(await evalJS(`document.querySelector('.purchase-billing-page tbody tr select')?.value`), "PCS");
+    assert.equal(await evalJS(`document.querySelector('select[name="company"]')?.disabled`), true);
+    assert.equal(await evalJS(`document.querySelector('select[name="storageLocation"]')?.disabled`), true);
+    assert.equal(await evalJS(`document.querySelector('input[data-purchase-product-index="0"]')?.readOnly`), true);
+    assert.equal(await evalJS(`[...document.querySelectorAll('.purchase-billing-page .billing-toolbar-button')].some(button => button.textContent.includes('Add Product') && button.disabled)`), true);
+    assert.equal(Number(await evalJS(`document.querySelector('[data-purchase-field="quantity"][data-purchase-index="0"]')?.value`)), 40);
+    await evalJS(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Confirm batch')?.click()`);
+    await waitFor(() => evalJS(`[...document.querySelectorAll('h2')].some(heading => heading.textContent.trim() === 'Batch Details')`), "GRN Purchase Batch Details modal");
+    await evalJS(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Existing Batch')?.click()`);
+    const grnBatchRow = `[...document.querySelectorAll('tr')].find(row => [...row.cells].some(cell => cell.textContent.trim() === 'BATCH-1'))`;
+    await waitFor(() => evalJS(`!!(${grnBatchRow})`), "existing Purchase batch for GRN-linked entry");
+    await evalJS(`(${grnBatchRow}).dispatchEvent(new MouseEvent('mousedown',{bubbles:true}))`);
+    await waitFor(() => evalJS(`![...document.querySelectorAll('h2')].some(heading => heading.textContent.trim() === 'Batch Details')`), "GRN Purchase batch confirmation");
+    await waitFor(() => evalJS(`Number(document.querySelector('[data-purchase-field="mrp"][data-purchase-index="0"]')?.value) === 900`), "GRN Purchase selected batch MRP");
+    for (const [width, height] of [[1366, 768], [1440, 900], [1920, 1080]]) {
+      await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+      const screenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+      const filename = width === 1440
+        ? "purchase-entry-from-grn.png"
+        : `purchase-entry-from-grn-${width}x${height}.png`;
+      await writeFile(path.join(poScreenshotDir, filename), Buffer.from(screenshot.data, "base64"));
+    }
+    await call("Emulation.setDeviceMetricsOverride", { width: 800, height: 600, deviceScaleFactor: 1, mobile: false });
+    await replaceInputValue('input[name="invoiceNumber"]', "GRN-BROWSER-40");
+    await waitFor(() => evalJS(`document.querySelector('input[name="invoiceNumber"]')?.value === 'GRN-BROWSER-40'`), "GRN Purchase invoice number entry");
+    const browserGrnRecord = await mongoose.connection.db.collection("T_GRN").findOne({ ...scope });
+    await evalJS(`[...document.querySelectorAll('.purchase-billing-header-actions .purchase-header-save-invoice')].find(button => button.offsetParent)?.click()`);
+    try {
+      await waitFor(async () => {
+        const purchase = await mongoose.connection.db.collection("T_Pur_Header").findOne({ ...scope, grnId: String(browserGrnRecord._id), isActive: true });
+        return purchase?.grnId && Number((await mongoose.connection.db.collection("T_GRNReceiptAllocation").findOne({ ...scope, grnId: new mongoose.Types.ObjectId(purchase.grnId) }))?.invoicedPaidBasicQuantity) === 40;
+      }, "GRN-linked Purchase saved with persisted allocation", 30000);
+    } catch (error) {
+      console.log("GRN_PURCHASE_SAVE_TIMEOUT " + JSON.stringify({
+        body: await evalJS("document.body?.innerText?.slice(-1600)"),
+        invoice: await evalJS(`document.querySelector('input[name="invoiceNumber"]')?.value`),
+        grnId: String(browserGrnRecord._id),
+        purchases: await mongoose.connection.db.collection("T_Pur_Header").find({ ...scope, isActive: true }, { projection: { invoiceNumber: 1, grnId: 1, poId: 1, items: 1 } }).toArray(),
+        requests: observedRequests.slice(-8),
+        browserErrors,
+      }));
+      throw error;
+    }
+    const grnPurchase = await mongoose.connection.db.collection("T_Pur_Header").findOne({ ...scope, grnId: String(browserGrnRecord._id), isActive: true });
+    assert.equal(grnPurchase.invoiceNumber, "GRN-BROWSER-40");
+    assert.equal(grnPurchase.items[0].batchNo, "BATCH-1");
+    assert.equal(Number(grnPurchase.items[0].mrp), 900);
+    assert.equal(Number((await mongoose.connection.db.collection("T_PurchaseOrder").findOne({ ...scope, _id: new mongoose.Types.ObjectId(String(grnPurchase.poId)) })).lines[0].convertedPaidQuantity), 40);
+    const grnPurchaseStock = await mongoose.connection.db.collection("Mas_Stock").findOne({ ...scope, GDCode: "G1", ProdCode: "P-1", Batch: "BATCH-1" });
+    assert.equal(Number(grnPurchaseStock.Qty), 140);
+    assert.ok(await mongoose.connection.db.collection("Acc_Journal").countDocuments({ ...scope, sourceType: "PURCHASE", sourceId: String(grnPurchase._id) }));
+    await call("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    const grnPurchaseEntrySavedScreenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+    await writeFile(path.join(poScreenshotDir, "purchase-entry-from-grn-saved.png"), Buffer.from(grnPurchaseEntrySavedScreenshot.data, "base64"));
+    await call("Emulation.setDeviceMetricsOverride", { width: 800, height: 600, deviceScaleFactor: 1, mobile: false });
+    const grnPurchaseListRow = `([...document.querySelectorAll('.is-purchase tbody tr')].find(row => row.innerText.includes('SUP-1')))`;
+    const grnPurchaseEditButton = `(${grnPurchaseListRow})?.querySelector('button[title="Edit"]')`;
+    await evalJS(`document.querySelector('.purchase-billing-page .erp-form-cancel-button')?.click()`);
+    await evalJS(`document.querySelector('button[aria-label="Open Dashboard"]')?.click()`);
+    await waitFor(() => evalJS(`!!document.querySelector('input[aria-label="Search modules"]')`), "Dashboard before reopening GRN-linked Purchase");
+    await evalJS(`(() => { const input=document.querySelector('input[aria-label="Search modules"]'); if(!input)return; const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value")?.set; setter?.call(input,"Purchase"); input.dispatchEvent(new Event("input",{bubbles:true})); })()`);
+    await waitFor(() => evalJS(`[...document.querySelectorAll('.dashboard-search-results button')].some(button => button.textContent.trim() === 'Purchase')`), "Purchase module search result for GRN-linked Purchase");
+    await evalJS(`[...document.querySelectorAll('.dashboard-search-results button')].find(button => button.textContent.trim() === 'Purchase')?.click()`);
+    await waitFor(() => evalJS(`!!document.querySelector('input[name="invoiceNumber"]')`), "Purchase Entry before opening Purchase List");
+    await evalJS(`document.querySelector('.purchase-billing-page .erp-form-cancel-button')?.click()`);
+    try {
+      await waitFor(() => evalJS(`!!(${grnPurchaseEditButton})`), "saved GRN-linked Purchase edit action");
+    } catch (error) {
+      console.log("GRN_PURCHASE_LIST_DIAGNOSTIC " + JSON.stringify({
+        page: await evalJS(`({url:location.href,body:document.body?.innerText?.slice(-1800),inputs:[...document.querySelectorAll('input')].map(input=>({name:input.name,label:input.getAttribute('aria-label'),value:input.value})),purchaseRows:[...document.querySelectorAll('.is-purchase tbody tr')].map(row=>row.innerText)})`),
+        purchases: await mongoose.connection.db.collection("T_Pur_Header").find({ ...scope }, { projection: { invoiceNumber: 1, grnId: 1, isActive: 1, status: 1 } }).toArray(),
+        browserErrors,
+      }));
+      throw error;
+    }
+    await evalJS(`(${grnPurchaseEditButton})?.click()`);
+    await waitFor(() => evalJS(`document.querySelector('input[name="invoiceNumber"]')?.value === 'GRN-BROWSER-40'`), "GRN-linked Purchase reopened for update");
+    assert.equal(await evalJS(`document.querySelector('.purchase-billing-badge')?.textContent.trim()`), "Edit GRN-linked Purchase");
+    assert.equal(await evalJS(`document.querySelector('.purchase-link-banner strong')?.textContent.trim()`), "GRN GRN/1");
+    assert.equal(await evalJS(`document.querySelectorAll('.purchase-batch-confirmation').length`), 0);
+    await replaceInputValue('input[name="invoiceNumber"]', "GRN-BROWSER-40-EDIT");
+    await evalJS(`[...document.querySelectorAll('.purchase-billing-header-actions .purchase-header-save-invoice')].find(button => button.offsetParent)?.click()`);
+    await waitFor(async () => {
+      const updated = await mongoose.connection.db.collection("T_Pur_Header").findOne({ ...scope, _id: grnPurchase._id });
+      return updated?.invoiceNumber === "GRN-BROWSER-40-EDIT" && updated.isActive !== false;
+    }, "GRN-linked Purchase update persisted", 30000);
+    assert.equal(Number((await mongoose.connection.db.collection("Mas_Stock").findOne({ ...scope, GDCode: "G1", ProdCode: "P-1", Batch: "BATCH-1" })).Qty), 140);
+    await evalJS(`document.querySelector('.purchase-billing-page .erp-form-cancel-button')?.click()`);
+    const updatedGrnPurchaseListRow = `([...document.querySelectorAll('.is-purchase tbody tr')].find(row => row.innerText.includes('SUP-1')))`;
+    const grnPurchaseDeleteButton = `(${updatedGrnPurchaseListRow})?.querySelector('button[title="Delete"]')`;
+    await waitFor(() => evalJS(`!!(${grnPurchaseDeleteButton})`), "updated GRN-linked Purchase cancellation action");
+    await evalJS(`setTimeout(() => (${grnPurchaseDeleteButton})?.click(), 0)`);
+    await waitFor(() => evalJS(`!!document.querySelector('.erp-app-dialog-confirm')`), "GRN-linked Purchase cancellation confirmation");
+    await evalJS(`document.querySelector('.erp-app-dialog-confirm')?.click()`);
+    await waitFor(async () => {
+      const cancelled = await mongoose.connection.db.collection("T_Pur_Header").findOne({ ...scope, _id: grnPurchase._id });
+      const stock = await mongoose.connection.db.collection("Mas_Stock").findOne({ ...scope, GDCode: "G1", ProdCode: "P-1", Batch: "BATCH-1" });
+      return cancelled?.isActive === false && Number(stock?.Qty) === 100;
+    }, "GRN-linked Purchase cancellation restored stock", 30000);
+    const cancelledGrnAllocation = await mongoose.connection.db.collection("T_GRNReceiptAllocation").findOne({ ...scope, grnId: browserGrnRecord._id });
+    const cancelledGrnPo = await mongoose.connection.db.collection("T_PurchaseOrder").findOne({ ...scope, _id: new mongoose.Types.ObjectId(String(grnPurchase.poId)) });
+    const cancelledGrnLink = await mongoose.connection.db.collection("T_GRNPurchaseLink").findOne({ ...scope, purchaseId: grnPurchase._id });
+    assert.equal(Number(cancelledGrnAllocation.invoicedPaidBasicQuantity), 0);
+    assert.equal(Number(cancelledGrnAllocation.paidBasicQuantity) - Number(cancelledGrnAllocation.invoicedPaidBasicQuantity), 40);
+    assert.equal(Number(cancelledGrnPo.lines[0].convertedPaidQuantity), 0);
+    assert.equal(cancelledGrnLink.status, "Cancelled");
+    assert.equal(await mongoose.connection.db.collection("T_PurchaseOrderAllocation").countDocuments({ ...scope, purchaseId: grnPurchase._id, status: "ACTIVE" }), 0);
+    assert.ok(await mongoose.connection.db.collection("T_PurchaseOrderAllocation").countDocuments({ ...scope, purchaseId: grnPurchase._id, status: "REVERSED" }));
+    const purchaseCancellationJournals = await mongoose.connection.db.collection("Acc_Journal").find({ ...scope, sourceId: String(grnPurchase._id) }).toArray();
+    assert.equal(purchaseCancellationJournals.length, 4);
+    assert.equal(purchaseCancellationJournals.filter(journal => journal.status === "REVERSED").length, 2);
+    assert.equal(purchaseCancellationJournals.filter(journal => journal.reversalOf).length, 2);
+    await waitFor(() => evalJS(`!![...document.querySelectorAll('.erp-app-dialog-confirm')].find(button => button.textContent.trim() === 'OK')`), "GRN-linked Purchase cancellation success dialog", 5000).catch(() => {});
+    await evalJS(`[...document.querySelectorAll('.erp-app-dialog-confirm')].find(button => button.textContent.trim() === 'OK')?.click()`);
+    await evalJS(`document.querySelector('button[aria-label="Open Dashboard"]')?.click()`);
+    await waitFor(() => evalJS(`!!document.querySelector('input[aria-label="Search modules"]')`), "Dashboard after GRN-linked Purchase cancellation");
+    await evalJS(`(() => { const input=document.querySelector('input[aria-label="Search modules"]'); if(!input)return; const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value")?.set; setter?.call(input,"Purchase"); input.dispatchEvent(new Event("input",{bubbles:true})); })()`);
+    await waitFor(() => evalJS(`[...document.querySelectorAll('.dashboard-search-results button')].some(button => button.textContent.trim() === 'Purchase')`), "Purchase module search result");
+    await evalJS(`[...document.querySelectorAll('.dashboard-search-results button')].find(button => button.textContent.trim() === 'Purchase')?.click()`);
+    await waitFor(() => evalJS(`!!document.querySelector('input[name="vno"]')`), "Purchase Entry with PO reference field");
+    await evalJS(`(() => { const input=document.querySelector('input[name="vno"]'); if(!input)return; input.focus(); const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value")?.set; setter?.call(input,'PO/1'); input.dispatchEvent(new Event('input',{bubbles:true})); })()`);
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    await waitFor(() => evalJS(`document.querySelector('input[data-purchase-product-index="0"]')?.value?.includes('P-1 - Synthetic Product') && document.querySelector('.purchase-billing-badge')?.textContent.trim() === 'New PO-linked Purchase' && !!document.querySelector('.purchase-link-banner')`), "PO product loaded into Purchase Entry");
+    assert.equal(await evalJS(`document.querySelector('.purchase-billing-page tbody tr select')?.value`), "PCS");
+    await evalJS(`document.querySelector('input[data-purchase-product-index="0"]')?.scrollIntoView({block:'center'})`);
+    console.log("PO_DIRECT_LOOKUP_BROWSER " + JSON.stringify(await evalJS(`({
+      url:location.href,
+      poReference:document.querySelector('input[name="vno"]')?.value,
+      supplier:document.querySelector('input[name="supplier"]')?.value || document.querySelector('[name="supplier"]')?.value,
+      body:document.body?.innerText?.slice(-3000),
+      poConversionText:document.querySelector('.purchase-link-banner')?.textContent || "",
+      dialogs:[...document.querySelectorAll('.erp-app-dialog')].map(element=>element.textContent)
+    })`)));
+    console.log("PO_DIRECT_LOOKUP_REQUESTS " + JSON.stringify(observedRequests.filter((request) => String(request).includes("purchase-orders"))));
+    const poLookupScreenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+    await writeFile(path.join(poScreenshotDir, "purchase-entry-po-reference.png"), Buffer.from(poLookupScreenshot.data, "base64"));
+    await evalJS(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Confirm batch')?.click()`);
+    await waitFor(() => evalJS(`[...document.querySelectorAll('h2')].some(heading => heading.textContent.trim() === 'Batch Details')`), "PO Purchase Batch Details modal");
+    await evalJS(`[...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Existing Batch')?.click()`);
+    const poBatchRow = `[...document.querySelectorAll('tr')].find(row => [...row.cells].some(cell => cell.textContent.trim() === 'BATCH-1'))`;
+    await waitFor(() => evalJS(`!!(${poBatchRow})`), "existing Purchase batch for PO-linked entry");
+    await evalJS(`(${poBatchRow}).dispatchEvent(new MouseEvent('mousedown',{bubbles:true}))`);
+    await waitFor(() => evalJS(`![...document.querySelectorAll('h2')].some(heading => heading.textContent.trim() === 'Batch Details')`), "PO Purchase batch confirmation");
+    await evalJS(`(() => {
+      const setValue=(element,value)=>{ const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set; setter.call(element,String(value)); element.dispatchEvent(new Event('input',{bubbles:true})); };
+      setValue(document.querySelector('input[name="invoiceNumber"]'),'PO-BROWSER-100');
+      setValue(document.querySelector('[data-purchase-field="quantity"][data-purchase-index="0"]'),100);
+    })()`);
+    await waitFor(() => evalJS(`Number(document.querySelector('[data-purchase-field="quantity"][data-purchase-index="0"]')?.value) === 100`), "full PO Purchase quantity");
+    await evalJS(`[...document.querySelectorAll('.purchase-billing-header-actions .purchase-header-save-invoice')].find(button => button.offsetParent)?.click()`);
+    await waitFor(async () => {
+      const po = await mongoose.connection.db.collection("T_PurchaseOrder").findOne({ ...scope, poSeries: "PO", poNumber: 1 });
+      return Number(po?.lines?.[0]?.convertedQuantity) === 100 && po.fulfillmentStatus === "Fully Purchased";
+    }, "browser saved full PO Purchase", 30000);
+    assert.equal(await mongoose.connection.db.collection("T_PurchaseOrderAllocation").countDocuments({ ...scope, status: "ACTIVE" }), 1);
+
+    console.log("PO_AUTH_BROWSER_ENTRY " + JSON.stringify(await evalJS(`({
+      url:location.href,
+      title:document.querySelector('.purchase-billing-title-wrap h2')?.textContent,
+      poNumber:document.querySelector('[aria-label="Combined Purchase Order number"]')?.value,
+      inlineDropdown:!!document.querySelector('.po-inline-product-dropdown'),
+      batchModal:!!document.querySelector('.po-purchase-batch-modal')
+    })`)));
     await mongoose.disconnect();
   } finally {
     socket?.close();

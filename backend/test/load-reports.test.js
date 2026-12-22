@@ -11,6 +11,27 @@ test("load summary uses original bill amounts and recorded receipt amounts", () 
   assert.deepEqual([row.totalBill, row.totalBillAmt, row.recBill, row.recBillAmt], [1, 100, 1, 40]);
 });
 
+test("load reports prefer persisted rounded Sales NetAmount over fractional snapshots", () => {
+  const roundedSale = { ...sale, NetAmount: 1250, BillAmount: 1250.49 };
+  const fractionalLoad = { ...load, Bills: [{ ...load.Bills[0], Amount: 1250.49 }] };
+  const fractionalSettlement = {
+    ...settlement,
+    bills: [{ ...settlement.bills[0], originalBillAmount: 1250.49, billAmount: 1250.49 }],
+  };
+  const [summary] = buildLoadReports({
+    type: "summary", loads: [fractionalLoad], settlements: [fractionalSettlement], sales: [roundedSale],
+  });
+  const [collection] = buildLoadReports({
+    type: "collection",
+    loads: [fractionalLoad],
+    settlements: [fractionalSettlement],
+    sales: [roundedSale],
+    receipts: [{ billSeries: "S", billNo: "1", receiptAmount: 500, receiptBills: [{ trnSeries: "S", trnNo: "1", nowAdjust: 500 }] }],
+  });
+  assert.equal(summary.totalBillAmt, 1250);
+  assert.deepEqual([collection.billAmount, collection.finalAmount, collection.pendingAmount], [1250, 1250, 750]);
+});
+
 test("collection uses allocated cash and does not double count header and allocation", () => {
   const receipts = [{ billSeries: "S", billNo: "1", receiptAmount: 40, bankCash: "Cash", rno: 12, receiptBills: [{ trnSeries: "S", trnNo: "1", nowAdjust: 40 }] }];
   const [row] = buildLoadReports({ type: "collection", loads: [load], settlements: [settlement], sales: [sale], receipts, accounts: [{ accountCode: "P", accountName: "Renamed" }] });

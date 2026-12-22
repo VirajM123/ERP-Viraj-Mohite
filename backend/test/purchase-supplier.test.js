@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import { findPurchaseSupplier, purchaseSupplierValue } from "../../src/utils/purchaseSupplier.js";
+import { authorizeLinkedPurchaseOrderConversion, authorizeLinkedPurchaseOrderMutation } from "../purchaseOrders.js";
 import { purchaseSupplierFilter } from "../purchaseSupplier.js";
 import { validateFinancialEnvelope } from "../financialValidation.js";
 import { runRetryableTransaction } from "../transactionCommit.js";
@@ -85,6 +86,7 @@ for (const method of ["post", "put"]) {
     const context = vm.createContext({
       app: { [method](...args) { handler = args.at(-1); } },
       ensureConnection() {}, securityRouter: { authorizeRequest() {} },
+      authorizeLinkedPurchaseOrderConversion, authorizeLinkedPurchaseOrderMutation,
       mongoose: { startSession: async () => session }, purchaseSupplierFilter, validateFinancialEnvelope,
       applyProductMasterTaxRates: async () => {}, nextDocumentNumber: async () => 1,
       loadFirmGeneralSetup: async () => ({}), assertSalesDateAllowed, runRetryableTransaction,
@@ -116,7 +118,7 @@ for (const method of ["post", "put"]) {
     const start = server.indexOf(`app.${method}(\n  "/api/purchase${method === "put" ? "/:id" : ""}",`);
     const end = server.indexOf(method === "post" ? "\n});" : "\n);", start) + 4;
     vm.runInContext(server.slice(start, end), context);
-    const req = { auth: { ...scope, userId: "U1" }, params: { id: "purchase-id" }, body: {
+    const req = { auth: { ...scope, userId: "U1" }, params: { id: "purchase-id" }, get() { return undefined; }, body: {
       ...scope, supplierId: duplicateName._id, supplierCode: "STALE-CODE", supplierName: "Stale name",
       company: "C1", gdCode: "G1", vouNo: 1, invoiceDate: "2026-09-10",
       items: [{ productCode: "P1", quantity: 1, mrp: 110, purRate: 100, tax: 5 }],

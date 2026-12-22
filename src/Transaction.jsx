@@ -1994,30 +1994,28 @@ if (menu === "PDC Docket") {
         const billAmount =
           Number(
             pickValue(
-              invoice.amount,
-              invoice.netAmount,
               invoice.NetAmount,
+              invoice.netAmount,
+              invoice.BillAmount,
               invoice.billAmount,
+              invoice.amount,
               invoice.grandTotal,
 
-              summary.net,
-              summary.netAmount,
               summary.NetAmount,
+              summary.netAmount,
+              summary.net,
               summary.grandTotal,
               summary.totalAmount
             )
           ) || 0;
 
-        const storedBalance = pickValue(
-          invoice.BalanceAmount,
-          invoice.balanceAmount,
-          header.BalanceAmount,
-          header.balanceAmount
-        );
-        const receiptCollection = getReceiptAdjustedAmount(billSeries, billNo);
-        const balance = storedBalance !== undefined && storedBalance !== null && storedBalance !== ""
-          ? Math.max(Number(storedBalance) || 0, 0)
-          : Math.max(billAmount - receiptCollection, 0);
+        const hasPersistedPendingAmount =
+          invoice.pendingAmount !== undefined &&
+          invoice.pendingAmount !== null &&
+          Number.isFinite(Number(invoice.pendingAmount));
+        const balance = hasPersistedPendingAmount
+          ? Math.max(Number(invoice.pendingAmount), 0)
+          : Math.max(billAmount - getReceiptAdjustedAmount(billSeries, billNo), 0);
         const oldCollection = Math.max(billAmount - balance, 0);
 
         return {
@@ -2741,7 +2739,14 @@ if (menu === "PDC Docket") {
         let page = 1;
         let totalPages = 1;
         while (page <= totalPages) {
-          const query = new URLSearchParams({ distributorId, firmId, page: String(page), limit: "100", salesEntryType: "BILLING" });
+          const query = new URLSearchParams({
+            distributorId,
+            firmId,
+            page: String(page),
+            limit: "100",
+            salesEntryType: "BILLING",
+            includeReceiptBalances: "1",
+          });
           const response = await secureFetch(`${API_URL}/sales/list?${query.toString()}`);
           const result = await response.json();
           if (!response.ok || result.success === false) throw new Error(result.message || "Unable to load pending bills.");
@@ -3230,6 +3235,15 @@ if (menu === "PDC Docket") {
           value;
       }
 
+      if (name === "receiptMode" && String(value || "").trim() !== "Cheque") {
+        updatedData.chequeNo = "";
+        updatedData.chequeDate = "";
+        updatedData.drawerBank = "";
+        updatedData.drawerBankName = "";
+        updatedData.drawerBankId = "";
+        updatedData.micr = "";
+      }
+
       /*
        * Keep Bank/Cash clean when Cash is selected.
        */
@@ -3238,13 +3252,17 @@ if (menu === "PDC Docket") {
         const existingMode = String(
           previous.receiptMode || previous.paymentMode || ""
         ).trim();
+        const selectedAccount = isCash ? null : (bankCashAccounts || []).find((account) =>
+          String(getBankAccountName(account)).trim().toLowerCase() === String(value || "").trim().toLowerCase()
+        );
+        const defaultMode = String(selectedAccount?.defaultPaymentMode || "").trim();
         updatedData.receiptMode = isCash
           ? "Cash"
           : value
-            ? (/^cash$/i.test(existingMode) || !existingMode ? "Cheque" : existingMode)
+            ? ((!/^cash$/i.test(existingMode) && existingMode) ? existingMode : (defaultMode || "Cheque"))
             : "";
         updatedData.paymentMode = "";
-        if (isCash) {
+        if (isCash || updatedData.receiptMode !== "Cheque") {
           updatedData.chequeNo = "";
           updatedData.chequeDate = "";
           updatedData.drawerBank = "";
@@ -3764,7 +3782,7 @@ const selectParty = (
         alert("Please select a payment mode for this bank receipt.");
         return;
       }
-      if (!isCashReceipt && !String(receiptFormData.chequeNo || "").trim()) {
+      if (String(receiptFormData.receiptMode || receiptFormData.paymentMode || "") === "Cheque" && !String(receiptFormData.chequeNo || "").trim()) {
         alert("Cheque or reference number is required for a bank receipt.");
         return;
       }
@@ -3809,6 +3827,8 @@ const selectParty = (
 
       const payload = {
         ...receiptFormData,
+        chequeNo: String(receiptFormData.receiptMode || "") === "Cheque" ? (receiptFormData.chequeNo || "") : "",
+        chequeDate: String(receiptFormData.receiptMode || "") === "Cheque" ? (receiptFormData.chequeDate || "") : "",
 
         rno: Number(receiptNumber),
 
@@ -11054,6 +11074,7 @@ setTransactionFormMode((prev) => ({
                 <option value="RTGS">RTGS</option>
                 <option value="IMPS">IMPS</option>
                 <option value="Bank Transfer">Bank Transfer</option>
+                <option value="Debit/Credit Card">Debit/Credit Card</option>
                 <option value="Other">Other</option>
               </select>
             </div>
@@ -11076,7 +11097,7 @@ setTransactionFormMode((prev) => ({
             />
           </div>
 
-          <div className="receipt-field">
+          {String(receiptFormData.receiptMode || "") === "Cheque" && <><div className="receipt-field">
             <label>Cheque / Reference No</label>
 
             <input
@@ -11186,7 +11207,7 @@ setTransactionFormMode((prev) => ({
               disabled={receiptFormData.bankCash === "Cash"}
               placeholder=""
             />
-          </div>
+          </div></>}
         </div>
       </section>
 

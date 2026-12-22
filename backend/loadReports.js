@@ -9,7 +9,10 @@ const hasRemovalFlag = (bill) => bill.cancel === "Y" || /^cancelled$/i.test(bill
 const isCancelled = (bill, sale) => sale
   ? sale.IsBillCancelled === true || /^cancelled$/i.test(sale.BillStatus || "")
   : bill.invoiceAction === "CANCEL_INVOICE";
-const billAmount = (bill, sale = {}) => number(bill.originalBillAmount || value(bill, "billAmount", "Amount", "BillAmount") || (sale.NetAmount ?? sale.BillAmount));
+const billAmount = (bill, sale = {}) => number(
+  sale.NetAmount ?? sale.netAmount ?? sale.BillAmount ?? sale.billAmount ??
+  value(bill, "originalBillAmount", "billAmount", "Amount", "BillAmount")
+);
 
 export function buildLoadReports({ type, loads = [], settlements = [], sales = [], receipts = [], products = [], accounts = [] }) {
   const salesById = new Map(sales.filter((sale) => sale._id).map((sale) => [String(sale._id), sale]));

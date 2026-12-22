@@ -9,6 +9,7 @@
     "dev": "node server.js",
     "test": "node --import ./test/phase1-isolation.mjs --test test/*.test.js",
     "test:purchase-save-integration": "node integration/run-disposable-workflows.js",
+    "test:purchase-grn-lifecycle": "node --test integration/persisted-purchase-grn-lifecycle.integration.test.js",
     "test:workflow-integration": "node integration/run-disposable-workflows.js",
     "test:sales-save-idempotency-integration": "node integration/sales-save-idempotency.integration.js",
     "test:sales-save-concurrency-integration": "node integration/sales-save-concurrency.integration.js",

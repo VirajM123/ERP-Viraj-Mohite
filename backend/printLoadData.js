@@ -31,6 +31,16 @@ function itemLoadWeight(item, master, pack, includeFree) {
 }
 export const loadBillKey = (item) => `${String(pick(item, ["BillSeries", "billSeries", "Series", "series"], "")).trim().toUpperCase()}:${String(pick(item, ["BillNo", "billNo"], "")).trim()}`;
 
+export function calculatePrintLoadTotal(loadBills, salesBills = []) {
+  const salesById = new Map(salesBills.filter((bill) => bill._id).map((bill) => [String(bill._id), bill]));
+  const salesByKey = new Map(salesBills.map((bill) => [loadBillKey(bill), bill]));
+  return loadBills.reduce((total, bill) => {
+    const id = String(bill.SalesBillId || bill.salesBillId || "").trim();
+    const sale = (id && salesById.get(id)) || salesByKey.get(loadBillKey(bill)) || {};
+    return total + number(pick(sale, ["NetAmount", "netAmount", "BillAmount", "billAmount"], pick(bill, ["Amount", "billAmount", "NetAmount"], 0)));
+  }, 0);
+}
+
 const loadProductMap = (products) => new Map(products.map((p) => [String(p.productCode || "").trim(), p]));
 
 export function buildPrintLoadProductRows(bills, products = [], includeFree = true) {
@@ -119,19 +129,33 @@ export function buildPrintLoadPartyRows(loadBills, salesBills = [], receipts = [
   const settled = new Map(settlements.map((item) => [loadBillKey(item), item]));
   const payments = new Map();
   for (const receipt of receipts) {
-    const key = loadBillKey(receipt);
-    if (!payments.has(key)) payments.set(key, []);
-    payments.get(key).push(receipt);
+    if (receipt.status === "REVERSED") continue;
+    const allocations = Array.isArray(receipt.receiptBills) ? receipt.receiptBills : [];
+    if (allocations.length) {
+      for (const allocation of allocations) {
+        if (allocation.openingTransactionId || allocation.legacyUnmatched) continue;
+        const key = loadBillKey({ BillSeries: allocation.trnSeries, BillNo: allocation.trnNo });
+        if (!payments.has(key)) payments.set(key, []);
+        const amount = allocation.legacyOverAllocation
+          ? number(allocation.appliedAmount)
+          : number(allocation.nowAdjust) + number(allocation.discAmt);
+        payments.get(key).push({ receipt, amount });
+      }
+    } else {
+      const key = loadBillKey(receipt);
+      if (!payments.has(key)) payments.set(key, []);
+      payments.get(key).push({ receipt, amount: number(receipt.receiptAmount) });
+    }
   }
   return loadBills.map((bill, index) => {
     const key = loadBillKey(bill);
     const sale = sales.get(key) || {};
     const settlement = settled.get(key);
-    const amount = number(pick(bill, ["Amount", "billAmount", "NetAmount"], pick(sale, ["NetAmount"], 0)));
+    const amount = number(pick(sale, ["NetAmount", "netAmount", "BillAmount", "billAmount"], pick(bill, ["Amount", "billAmount", "NetAmount"], 0)));
     const billReceipts = payments.get(key) || [];
     const values = { cash: 0, cheque: 0, upi: 0, other: 0 };
     if (billReceipts.length) {
-      for (const receipt of billReceipts) values[receiptKind(receipt, settlement)] += number(receipt.receiptAmount);
+      for (const { receipt, amount: allocatedAmount } of billReceipts) values[receiptKind(receipt, settlement)] += allocatedAmount;
     } else if (settlement && number(settlement.receiptAmount)) {
       values[receiptKind(settlement, settlement)] += number(settlement.receiptAmount);
     } else {

@@ -17,6 +17,7 @@ import { ensureReconciliationAccount } from "./reconciliationAccounts.js";
 import { documentExistingCheque, verifyLegacyCheque } from "./legacyChequeVerification.js";
 import { businessDateIST, validateBusinessDate } from "./businessDate.js";
 import { validateFinancialOperation } from "./financialPeriods.js";
+import { normalizePaymentMode, isChequePaymentMode } from "./paymentModes.js";
 
 export const paymentAmountFromBody = (body) => {
   const amount = Number(body.amount ?? body.drAmt ?? body.crAmt ?? body.summary?.totalDrAmt ?? 0);
@@ -1572,6 +1573,21 @@ router.delete(
    SAVE RECEIPT
 ========================== */
 
+async function resolveAccountDefaultPaymentMode(req, bankCash) {
+  const accountKey = String(bankCash || "").trim();
+  if (!accountKey) return "";
+  const escaped = accountKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`^\\s*${escaped}\\s*$`, "i");
+  const account = await mongoose.connection.collection("Mas_OtherAccount").findOne({
+    distributorId: req.auth.distributorId,
+    firmId: req.auth.firmId,
+    isActive: { $ne: false },
+    accountGroup: /^\s*bank\s+accounts?\s*$/i,
+    $or: [{ accountCode: pattern }, { accountName: pattern }],
+  }, { projection: { defaultPaymentMode: 1 } });
+  return normalizePaymentMode(account?.defaultPaymentMode);
+}
+
 async function postReceipt(req, res, alternate = false) {
     const session = await mongoose.startSession();
     const input = req.body || {};
@@ -1631,18 +1647,19 @@ async function postReceipt(req, res, alternate = false) {
       const discountTotal = bills.reduce((sum, item) => sum + item.discAmt, 0);
       const bankCash = String(body.bankCash || "").trim();
       const isCashReceipt = /^cash$/i.test(bankCash);
-      const requestedReceiptMode = String(
-        body.receiptMode || body.paymentMode || ""
-      ).trim();
+      const rawRequestedReceiptMode = String(body.receiptMode || body.paymentMode || "").trim();
+      const requestedReceiptMode = normalizePaymentMode(rawRequestedReceiptMode);
+      if (rawRequestedReceiptMode && !requestedReceiptMode) {
+        return res.status(400).json({ success: false, message: "Unsupported payment mode." });
+      }
+      const accountDefaultMode = isCashReceipt ? "" : await resolveAccountDefaultPaymentMode(req, bankCash);
       const receiptMode = isCashReceipt
         ? "Cash"
-        : /^cash$/i.test(requestedReceiptMode) || !requestedReceiptMode
-          ? "Cheque"
-          : requestedReceiptMode;
+        : requestedReceiptMode || accountDefaultMode || "Cheque";
       if (!bankCash) {
         return res.status(400).json({ success: false, message: "Cash or Bank account is required." });
       }
-      if (!isCashReceipt && !String(body.chequeNo || "").trim()) {
+      if (isChequePaymentMode(receiptMode) && !String(body.chequeNo || "").trim()) {
         return res.status(400).json({ success: false, message: "Cheque number is required for a bank receipt." });
       }
       if (!alternate && !String(body.partyId || body.partyName || "").trim()) {
@@ -1840,6 +1857,14 @@ async function postReceipt(req, res, alternate = false) {
           bankCash,
           receiptMode,
           paymentMode: "",
+          ...(isChequePaymentMode(receiptMode) ? {} : {
+            chequeNo: "",
+            chequeDate: "",
+            drawerBankId: "",
+            drawerBankName: "",
+            drawerBank: "",
+            micr: "",
+          }),
           salesman: body.salesmanName || body.salesman || "",
           salesmanId: body.salesmanId || "",
           salesmanName: body.salesmanName || body.salesman || "",
@@ -2608,18 +2633,20 @@ router.put(
       const discountTotal = adjustedBills.reduce((sum, bill) => sum + Number(bill.discAmt || 0), 0);
       const bankCash = String(body.bankCash || "").trim();
       const isCashReceipt = /^cash$/i.test(bankCash);
-      const requestedReceiptMode = String(
-        body.receiptMode || body.paymentMode || ""
-      ).trim();
+      const rawRequestedReceiptMode = String(body.receiptMode || body.paymentMode || "").trim();
+      const requestedReceiptMode = normalizePaymentMode(rawRequestedReceiptMode);
+      if (rawRequestedReceiptMode && !requestedReceiptMode) {
+        return res.status(400).json({ success: false, message: "Unsupported payment mode." });
+      }
+      const existingReceiptMode = normalizePaymentMode(existingReceipt.receiptMode || existingReceipt.paymentMode);
+      const accountDefaultMode = isCashReceipt ? "" : await resolveAccountDefaultPaymentMode(req, bankCash);
       const receiptMode = isCashReceipt
         ? "Cash"
-        : /^cash$/i.test(requestedReceiptMode) || !requestedReceiptMode
-          ? "Cheque"
-          : requestedReceiptMode;
+        : requestedReceiptMode || existingReceiptMode || accountDefaultMode || "Cheque";
       if (!bankCash) {
         return res.status(400).json({ success: false, message: "Cash or Bank account is required." });
       }
-      if (!isCashReceipt && !String(body.chequeNo || "").trim()) {
+      if (isChequePaymentMode(receiptMode) && !String(body.chequeNo || "").trim()) {
         return res.status(400).json({ success: false, message: "Cheque number is required for a bank receipt." });
       }
       if (!String(body.partyId || body.partyName || "").trim()) {
@@ -2986,6 +3013,14 @@ drawerBankName:
         });
         currentReceipt.receiptMode = receiptMode;
         currentReceipt.paymentMode = "";
+        if (!isChequePaymentMode(receiptMode)) {
+          currentReceipt.chequeNo = "";
+          currentReceipt.chequeDate = "";
+          currentReceipt.drawerBankId = "";
+          currentReceipt.drawerBankName = "";
+          currentReceipt.drawerBank = "";
+          currentReceipt.micr = "";
+        }
         if (body.upiId !== undefined) currentReceipt.upiId = String(body.upiId || "").trim();
         if (body.transactionNo !== undefined) currentReceipt.transactionNo = String(body.transactionNo || "").trim();
         updatedReceipt = await currentReceipt.save({ session });

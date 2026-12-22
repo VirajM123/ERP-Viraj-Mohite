@@ -32060,6 +32060,52 @@ button.premium-sales-apply-button {
   min-width: 2050px !important;
 }
 
+.purchase-billing-page .purchase-link-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  margin: 8px 16px 0;
+  padding: 7px 10px;
+  border: 1px solid #c8d9f3;
+  border-radius: 6px;
+  background: #f5f9ff;
+  color: #43536d;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.purchase-billing-page .purchase-link-banner strong {
+  color: #1d477f;
+  font-size: 11px;
+}
+
+.purchase-billing-page .purchase-batch-confirmation {
+  display: block;
+  margin-top: 3px;
+  color: #8a4b0f;
+  font-size: 9px;
+  line-height: 1.25;
+  white-space: normal;
+}
+
+.purchase-billing-page .purchase-batch-confirmation button {
+  margin-left: 3px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #24549a;
+  font: inherit;
+  font-weight: 700;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.purchase-billing-page .purchase-batch-confirmation button:disabled {
+  cursor: not-allowed;
+  opacity: .6;
+}
+
 .purchase-billing-page .purchase-product-table {
   width: 100% !important;
   border-collapse: separate !important;

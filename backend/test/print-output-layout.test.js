@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
+import { calculatePrintLoadTotal } from "../printLoadData.js";
 
 const dashboardSource = readFileSync(new URL("../../src/Dashboard.jsx", import.meta.url), "utf8");
 
@@ -49,7 +50,11 @@ test("sales invoice print uses saved payable or the Sales screen rounding rule",
   assert.equal(resolveSalesInvoicePrintNetAmount({
     savedNetAmount: 472.5,
     calculatedNetAmount: 472.5,
-  }), 473);
+  }), 472.5);
+  assert.equal(resolveSalesInvoicePrintNetAmount({
+    savedNetAmount: 1000.49,
+    calculatedNetAmount: 1000.49,
+  }), 1000.49);
   assert.equal(resolveSalesInvoicePrintNetAmount({
     savedNetAmount: null,
     calculatedNetAmount: 1200.49,
@@ -75,7 +80,7 @@ test("sales invoice print uses saved payable or the Sales screen rounding rule",
   assert.equal(resolveSalesInvoicePrintOriginalNetAmount({
     savedOriginalNetAmount: 472.5,
     calculatedNetAmount: 472.5,
-  }), 473);
+  }), 472.5);
   assert.equal(resolveSalesInvoicePrintRoundingAmount({
     calculatedNetAmount: 472.5,
     payableAmount: 473,
@@ -137,6 +142,7 @@ test("Print Load read response includes vehicle and driver details", async () =>
     LoadHeader: { findOne: () => ({ lean: async () => load }) },
     SettleLoad: { findOne: () => ({ lean: async () => null }) },
     calculateLoadWeight: () => 0,
+    calculatePrintLoadTotal,
     buildPrintLoadPartyRows: () => [],
     buildPrintLoadProductRows: () => [],
     console,

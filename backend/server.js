@@ -7,13 +7,14 @@ import createOpeningBalancesRouter, { saveAccountWithOpenings } from "./openingB
 import mongoose from "mongoose";
 import cors from "cors";
 import dotenv from "dotenv";
+import { normalizePaymentMode, isChequePaymentMode } from "./paymentModes.js";
 import { createHeldChequeInstrument, flushNewReceiptCheques } from "./chequeReceiptLifecycle.js";
 import createTransactionRouter from "./transaction.js"; 
 import generalSetupRoutes from "./generalSetup.js";
 import companyWiseSeriesRoutes from "./companyWiseSeries.js";
 import createBatchLockRouter from "./batchLock.js";
 import printAccountDetailsRoutes from "./printAccountDetails.js";
-import { buildPrintLoadProductRows, buildPrintLoadPartyRows, calculateLoadBillWeights, calculateLoadWeight } from "./printLoadData.js";
+import { buildPrintLoadProductRows, buildPrintLoadPartyRows, calculateLoadBillWeights, calculateLoadWeight, calculatePrintLoadTotal } from "./printLoadData.js";
 import { purchaseUnitFactor } from "../shared/purchaseUnits.js";
 import { excludeBillsInOtherLoads } from "./loadBillAvailability.js";
 import { buildLoadReports } from "./loadReports.js";
@@ -43,10 +44,19 @@ import { activeSettlementInvoiceReference, isUnchangedSettlementPayload, normali
 import { nextDocumentNumber, reserveDocumentNumberRange } from "./counters.js";
 import { businessDateIST } from "./businessDate.js";
 import { assertSalesDateAllowed } from "./generalSetupDatePolicy.js";
-import { validateFinancialEnvelope } from "./financialValidation.js";
+import { roundMoney, validateFinancialEnvelope } from "./financialValidation.js";
 import createP0FeaturesRouter, { isDamageReturnMovement, recordStockMovements, validateCustomerCredit } from "./p0Features.js";
 import createServiceRouter from "./service.js";
 import createProductMappingRouter from "./productMapping.js";
+import createPurchaseOrdersRouter, {
+  authorizeLinkedPurchaseOrderConversion,
+  authorizeLinkedPurchaseOrderMutation,
+  allocatePurchaseOrder,
+  releasePurchaseOrderAllocation,
+  replacePurchaseOrderAllocation,
+} from "./purchaseOrders.js";
+import createGrnRouter, { isGrnEnabled } from "./grn.js";
+import { allocateGrnPurchase, releaseGrnPurchaseAllocation } from "./grnPurchase.js";
 import { assertMasterNotUsed } from "./masterUsageGuard.js";
 import { apiErrorHandler } from "./apiError.js";
 import { buildAllowedOrigins, corsOriginAllowed } from "./corsOrigins.js";
@@ -406,6 +416,8 @@ app.use(
 );
 app.use("/api/transaction", transactionRoutes);         
 app.use("/api", ensureConnection, createServiceRouter(securityRouter));
+app.use("/api", ensureConnection, createPurchaseOrdersRouter(securityRouter));
+app.use("/api", ensureConnection, createGrnRouter(securityRouter));
 const registerSchema = new mongoose.Schema(
   {
     distributorId: { type: String, default: null },
@@ -1530,6 +1542,12 @@ const otherAccountSchema = new mongoose.Schema(
     accountCode: { type: String, required: true, trim: true },
     accountName: { type: String, required: true, trim: true },
     accountGroup: { type: String, default: "" },
+    defaultPaymentMode: {
+      type: String,
+      enum: ["", "Cash", "Cheque", "UPI", "NEFT", "RTGS", "IMPS", "Bank Transfer", "Debit/Credit Card"],
+      default: "",
+      trim: true,
+    },
 
     openingDate: { type: String, default: "" },
 
@@ -2375,6 +2393,9 @@ const purchaseHeaderSchema = new mongoose.Schema(
 
     gdCode: String,
     godownName: String,
+    poId: String,
+    poRevision: Number,
+    grnId: String,
 
     isIgst: { type: String, default: "N" },
     invoiceNumber: String,
@@ -2766,6 +2787,22 @@ const salesSaveOperationKey = (auth, operationId) =>
 const validSalesSaveOperationId = (value) =>
   typeof value === "string" &&
   /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value);
+
+const purchaseSaveOperationSchema = new mongoose.Schema(
+  {
+    _id: { type: String },
+    distributorId: { type: String, required: true },
+    firmId: { type: String, required: true },
+    operationId: { type: String, required: true },
+    payloadHash: { type: String, required: true },
+    purchaseId: { type: mongoose.Schema.Types.ObjectId, required: true },
+    nextVouNo: { type: Number, required: true },
+  },
+  { timestamps: true, collection: "T_PurchaseSaveOperation" }
+);
+const PurchaseSaveOperation =
+  mongoose.models.T_PurchaseSaveOperation ||
+  mongoose.model("T_PurchaseSaveOperation", purchaseSaveOperationSchema);
 
 const normalizeSalesEntryType = (value) =>
   String(value || "")
@@ -4935,6 +4972,11 @@ const quotationHeaderSchema =
         default: 0,
       },
 
+      RoundingAmount: {
+        type: Number,
+        default: 0,
+      },
+
       NetAmount: {
         type: Number,
         default: 0,
@@ -5246,6 +5288,16 @@ const LoadHeader = mongoose.model(
 
 
 const OtherAccount = mongoose.model("Mas_OtherAccount", otherAccountSchema);
+const normalizeOtherAccountPaymentMode = (value) => {
+  const raw = String(value ?? "").trim();
+  if (!raw || /^not specified$/i.test(raw)) return "";
+  const normalized = normalizePaymentMode(raw);
+  const supported = OtherAccount.schema.path("defaultPaymentMode").enumValues;
+  if (!normalized || !supported.includes(normalized)) {
+    throw Object.assign(new Error("Unsupported default payment mode."), { statusCode: 400 });
+  }
+  return normalized;
+};
 app.get(
   "/api/companies",
   ensureConnection,
@@ -7364,6 +7416,7 @@ app.post(
       ...req.body,
       accountCode,
       accountName,
+      defaultPaymentMode: normalizeOtherAccountPaymentMode(req.body.defaultPaymentMode),
       distributorId,
       firmId,
       firmName,
@@ -7387,10 +7440,10 @@ app.post(
       });
     }
 
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
-      message: "Other account creation failed",
-      error: error.message,
+      message: error.statusCode ? error.message : "Other account creation failed",
+      ...(error.statusCode ? {} : { error: error.message }),
     });
   }
 });
@@ -10876,12 +10929,14 @@ app.get(
 
 app.get("/api/purchase/next-vou-no", ensureConnection, async (req, res) => {
   try {
-    const { distributorId, firmId, vouSer = "" } = req.query;
+    const distributorId = String(req.auth?.distributorId || "").trim();
+    const firmId = String(req.auth?.firmId || "").trim();
+    const { vouSer = "" } = req.query;
 
     if (!distributorId || !firmId) {
       return res.status(400).json({
         success: false,
-        message: "distributorId and firmId are required",
+        message: "Authenticated distributor and firm are required",
       });
     }
 
@@ -10907,11 +10962,52 @@ app.post(
   "/api/purchase",
   ensureConnection,
   securityRouter.authorizeRequest("VOUCHERS", "PURCHASE", "add"),
+  authorizeLinkedPurchaseOrderConversion(securityRouter),
   async (req, res) => {
+  const linkedPurchaseOrderId = String(req.body?.poId || "").trim();
+  const operationId = String(req.get("Idempotency-Key") || "").trim();
+  if (linkedPurchaseOrderId && !validSalesSaveOperationId(operationId)) {
+    return res.status(400).json({
+      success: false,
+      outcome: "rejected",
+      message: "A valid Idempotency-Key is required for Purchase Order conversion.",
+    });
+  }
+  const operationKey = linkedPurchaseOrderId
+    ? salesSaveOperationKey(req.auth, operationId)
+    : null;
+  const payloadHash = operationKey
+    ? crypto.createHash("sha256").update(JSON.stringify(req.body ?? null)).digest("hex")
+    : null;
   const session = await mongoose.startSession();
 
   try {
     const purchaseResult = await runRetryableTransaction(session, async () => {
+      if (operationKey) {
+        const previousOperation = await PurchaseSaveOperation.findById(operationKey)
+          .session(session)
+          .lean();
+        if (previousOperation) {
+          if (previousOperation.payloadHash !== payloadHash) {
+            throw Object.assign(
+              new Error("This Purchase operation ID was already used with different request data."),
+              { statusCode: 409, code: "PURCHASE_OPERATION_PAYLOAD_MISMATCH" },
+            );
+          }
+          const previousPurchase = await PurchaseHeader.findOne({
+            _id: previousOperation.purchaseId,
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+          }).session(session).lean();
+          if (!previousPurchase) throw new Error("Committed Purchase operation is missing its Purchase record.");
+          return {
+            header: previousPurchase,
+            nextVouNo: previousOperation.nextVouNo,
+            replayed: true,
+          };
+        }
+      }
+
       let {
         distributorId,
         firmId,
@@ -10928,8 +11024,16 @@ app.post(
         isIgst,
         invoiceNumber,
         narration,
+        poId,
+        poRevision,
+        poLineAllocations,
+        grnId,
+        grnLineAllocations,
         items = [],
       } = req.body;
+      if (grnId && !isGrnEnabled()) {
+        throw Object.assign(new Error("GRN-linked Purchase is disabled."), { statusCode: 404 });
+      }
 
       if (!distributorId || !firmId) {
         throw new Error("Distributor/Firm not found");
@@ -11057,12 +11161,14 @@ app.post(
 
         const qty =
           Number(
+            item.purchaseUnitBasis?.basicQuantity ??
             item.quantity ??
             item.qty ??
             item.Qty ??
             0
           ) +
           Number(
+            item.purchaseUnitBasis?.freeBasicQuantity ??
             item.free ??
             item.Free ??
             0
@@ -11203,36 +11309,169 @@ app.post(
         userId: req.auth.userId, session,
       });
 
+      if (grnId) {
+        if (!poId) throw Object.assign(new Error("A GRN-linked Purchase requires its Purchase Order reference."), { statusCode: 400 });
+        await allocateGrnPurchase({ req, session, purchaseId: header[0]._id, purchaseItems: items, grnId, grnLineAllocations });
+      }
+      if (poId) {
+        await allocatePurchaseOrder({
+          req, session, purchaseId: header[0]._id, purchaseItems: items, poId, poRevision, poLineAllocations,
+          grnLinkedPurchaseValidated: Boolean(grnId),
+        });
+        await PurchaseHeader.updateOne(
+          { _id: header[0]._id, distributorId: req.auth.distributorId, firmId: req.auth.firmId },
+          { $set: { poId: String(poId), poRevision: Number(poRevision || 0), ...(grnId ? { grnId: String(grnId) } : {}) } },
+          { session },
+        );
+      }
+
       const nextVouNo = assignedVouNo + 1;
-      return { header: header[0], nextVouNo };
+      if (operationKey) {
+        const savedHeader = await PurchaseHeader.findOne({
+          _id: header[0]._id,
+          distributorId: req.auth.distributorId,
+          firmId: req.auth.firmId,
+        }).session(session).lean();
+        if (!savedHeader) throw new Error("Saved Purchase operation is missing its Purchase record.");
+        await PurchaseSaveOperation.create([{
+          _id: operationKey,
+          distributorId: req.auth.distributorId,
+          firmId: req.auth.firmId,
+          operationId,
+          payloadHash,
+          purchaseId: header[0]._id,
+          nextVouNo,
+        }], { session });
+        return { header: savedHeader, nextVouNo, replayed: false };
+      }
+      return { header: header[0], nextVouNo, replayed: false };
     });
 
-    res.status(201).json({
+    res.status(purchaseResult.replayed ? 200 : 201).json({
       success: true,
       message: "Purchase saved successfully",
       data: { header: purchaseResult.header },
       nextVouNo: purchaseResult.nextVouNo,
+      ...(purchaseResult.replayed ? { duplicate: true } : {}),
     });
   } catch (error) {
     if (session.inTransaction()) await session.abortTransaction();
 
+    const unknownCommit =
+      typeof error?.hasErrorLabel === "function"
+        ? error.hasErrorLabel("UnknownTransactionCommitResult")
+        : Array.isArray(error?.errorLabels) &&
+          error.errorLabels.includes("UnknownTransactionCommitResult");
+    const duplicateOperation =
+      operationKey &&
+      error.code === 11000 &&
+      error.keyValue?._id === operationKey;
+    if (operationKey && (unknownCommit || duplicateOperation)) {
+      try {
+        const committedOperation = await PurchaseSaveOperation.findById(operationKey)
+          .read("primary")
+          .readConcern("majority")
+          .lean();
+        if (committedOperation) {
+          if (committedOperation.payloadHash !== payloadHash) {
+            return res.status(409).json({
+              success: false,
+              outcome: "conflict",
+              message: "This Purchase operation ID was already used with different request data.",
+            });
+          }
+          const committedPurchase = await PurchaseHeader.findOne({
+            _id: committedOperation.purchaseId,
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+          }).read("primary").readConcern("majority").lean();
+          if (!committedPurchase) throw new Error("Committed Purchase operation is missing its Purchase record.");
+          return res.status(200).json({
+            success: true,
+            message: "The previous Purchase save was recovered.",
+            data: { header: committedPurchase },
+            nextVouNo: committedOperation.nextVouNo,
+            duplicate: true,
+          });
+        }
+      } catch (recoveryError) {
+        console.error("Purchase save outcome recovery error:", recoveryError);
+      }
+      return res.status(503).json({
+        success: false,
+        outcome: "unconfirmed",
+        operationId,
+        message: "The Purchase save outcome could not be confirmed. Check its status before retrying.",
+      });
+    }
+
     console.error("Purchase save error:", error);
+
+    if (error.code === "PURCHASE_OPERATION_PAYLOAD_MISMATCH") {
+      return res.status(409).json({
+        success: false,
+        outcome: "conflict",
+        message: error.message,
+      });
+    }
 
     if (error.code === 11000) {
       return res.status(409).json({
         success: false,
+        ...(operationKey ? { outcome: "rejected" } : {}),
         message: "This purchase voucher number already exists for this series",
       });
     }
 
-    res.status(error.statusCode || 500).json({
+    const responseStatus = error.statusCode || 500;
+    res.status(responseStatus).json({
       success: false,
+      ...(operationKey && {
+        outcome: responseStatus < 500 ? "rejected" : "unconfirmed",
+        ...(responseStatus >= 500 ? { operationId } : {}),
+      }),
       message: error.message || "Purchase save failed",
     });
   } finally {
     session.endSession();
   }
 });
+
+app.get(
+  "/api/purchase/save-status/:operationId",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "PURCHASE", "add"),
+  async (req, res) => {
+    const { operationId } = req.params;
+    if (!validSalesSaveOperationId(operationId)) {
+      return res.status(400).json({ success: false, message: "Invalid Purchase operation ID." });
+    }
+    const operation = await PurchaseSaveOperation.findById(
+      salesSaveOperationKey(req.auth, operationId)
+    ).read("primary").readConcern("majority").lean();
+    if (!operation) {
+      return res.set("Cache-Control", "no-store").json({
+        success: true,
+        committed: false,
+      });
+    }
+    const purchase = await PurchaseHeader.findOne({
+      _id: operation.purchaseId,
+      distributorId: req.auth.distributorId,
+      firmId: req.auth.firmId,
+    }).read("primary").readConcern("majority").lean();
+    if (!purchase) {
+      return res.status(500).json({ success: false, message: "Committed Purchase operation is missing its Purchase record." });
+    }
+    return res.set("Cache-Control", "no-store").json({
+      success: true,
+      committed: true,
+      payloadFingerprint: operation.payloadHash,
+      data: { header: purchase },
+      nextVouNo: operation.nextVouNo,
+    });
+  }
+);
 
 /* =========================================================
    APPLY PURCHASE STOCK MOVEMENT
@@ -11623,7 +11862,26 @@ app.get(
       if (!purchase) {
         return res.status(404).json({ success: false, message: "Purchase not found." });
       }
-      return res.json({ success: true, purchase });
+      const sourceReferences = {};
+      if (mongoose.Types.ObjectId.isValid(String(purchase.poId || ""))) {
+        const purchaseOrder = await mongoose.connection.collection("T_PurchaseOrder").findOne({
+          _id: new mongoose.Types.ObjectId(String(purchase.poId)),
+          distributorId: req.auth.distributorId,
+          firmId: req.auth.firmId,
+        }, { projection: { poSeries: 1, poNumber: 1 } });
+        if (purchaseOrder) {
+          sourceReferences.poReference = `${purchaseOrder.poSeries || "PO"}/${purchaseOrder.poNumber}`;
+        }
+      }
+      if (mongoose.Types.ObjectId.isValid(String(purchase.grnId || ""))) {
+        const grn = await mongoose.connection.collection("T_GRN").findOne({
+          _id: new mongoose.Types.ObjectId(String(purchase.grnId)),
+          distributorId: req.auth.distributorId,
+          firmId: req.auth.firmId,
+        }, { projection: { series: 1, grnNo: 1 } });
+        if (grn) sourceReferences.grnReference = `${grn.series || "GRN"}/${grn.grnNo}`;
+      }
+      return res.json({ success: true, purchase, sourceReferences });
     } catch (error) {
       return res.status(500).json({ success: false, message: "Failed to load Purchase." });
     }
@@ -11634,6 +11892,7 @@ app.put(
   "/api/purchase/:id",
   ensureConnection,
   securityRouter.authorizeRequest("VOUCHERS", "PURCHASE", "edit"),
+  authorizeLinkedPurchaseOrderMutation,
   async (req, res) => {
     const session = await mongoose.startSession();
 
@@ -11775,6 +12034,22 @@ app.put(
         sourceType: "PURCHASE", sourceId: id, documentNo: `${String(vouSer || "")}${Number(vouNo)}`,
         direction: 1, userId: req.auth.userId, session, replaceExisting: true,
       });
+      if (oldPurchase.poId) {
+        await replacePurchaseOrderAllocation({
+          req, session, purchaseId: id, poId: req.body.poId,
+          poRevision: Number(oldPurchase.poRevision || 0), purchaseItems: items,
+        });
+      }
+      if (oldPurchase.grnId) {
+        if (req.body.grnId && String(req.body.grnId) !== String(oldPurchase.grnId)) {
+          throw Object.assign(new Error("A GRN-linked Purchase cannot be moved to another GRN."), { statusCode: 409 });
+        }
+        await allocateGrnPurchase({
+          req, session, purchaseId: id, purchaseItems: items,
+          grnId: oldPurchase.grnId, grnLineAllocations: req.body.grnLineAllocations,
+          replaceExisting: true,
+        });
+      }
       await writeAuditEvent(req, { entityType: "PURCHASE", entityId: String(id), action: "UPDATE", before: oldPurchase.toObject(), after: updatedPurchase.toObject() }, session);
       await commitTransactionReliably(session);
 
@@ -11810,12 +12085,13 @@ app.get(
   securityRouter.authorizeRequest("VOUCHERS", "PURCHASE", "view"),
   async (req, res) => {
   try {
-    const { distributorId, firmId } = req.query;
+    const distributorId = String(req.auth?.distributorId || "").trim();
+    const firmId = String(req.auth?.firmId || "").trim();
 
     if (!distributorId || !firmId) {
       return res.status(400).json({
         success: false,
-        message: "distributorId and firmId are required",
+        message: "Authenticated distributor and firm are required",
       });
     }
 
@@ -16424,6 +16700,63 @@ app.get(
         ? requestedSales
         : await loadSalesPage(currentPage);
 
+      let responseSales = sales;
+      if (req.query.includeReceiptBalances === "1" && sales.length > 0) {
+        const salesById = new Map(sales.map((sale) => [String(sale._id), sale]));
+        const receiptReferences = [
+          { salesInvoiceId: { $in: [...salesById.keys()] } },
+          ...sales.map((sale) => ({
+            salesInvoiceId: { $in: [null, ""] },
+            trnSeries: String(sale.BillSeries ?? sale.billSeries ?? "").trim(),
+            trnNo: String(sale.BillNo ?? sale.billNo ?? "").trim(),
+          })),
+        ];
+        const receipts = await Receipt.find({
+          distributorId: req.auth.distributorId || distributorId,
+          firmId: req.auth.firmId || firmId,
+          status: { $ne: "REVERSED" },
+          receiptBills: { $elemMatch: { $or: receiptReferences } },
+        }).select("receiptBills").lean();
+        const allocatedBySalesId = new Map();
+
+        for (const receipt of receipts) {
+          for (const bill of receipt.receiptBills || []) {
+            if (bill.openingTransactionId || bill.legacyUnmatched) continue;
+
+            const sale = bill.salesInvoiceId
+              ? salesById.get(String(bill.salesInvoiceId))
+              : sales.find((candidate) =>
+                String(candidate.BillSeries ?? candidate.billSeries ?? "").trim() === String(bill.trnSeries ?? "").trim() &&
+                String(candidate.BillNo ?? candidate.billNo ?? "").trim() === String(bill.trnNo ?? "").trim() &&
+                (!bill.trnDate || !candidate.BillDate || bill.trnDate === candidate.BillDate)
+              );
+            if (!sale) continue;
+
+            const salesId = String(sale._id);
+            const appliedAmount = bill.legacyOverAllocation
+              ? Number(bill.appliedAmount || 0)
+              : Number(bill.nowAdjust || 0) + Number(bill.discAmt || 0);
+            allocatedBySalesId.set(
+              salesId,
+              (allocatedBySalesId.get(salesId) || 0) + appliedAmount,
+            );
+          }
+        }
+
+        responseSales = sales.map((sale) => {
+          const paidAmount = Math.max(
+            Number(sale.receiptAllocated || 0),
+            allocatedBySalesId.get(String(sale._id)) || 0,
+          );
+          const finalAmount = Number(sale.NetAmount ?? sale.BillAmount ?? 0);
+          return {
+            ...sale,
+            receiptPaidAmount: paidAmount,
+            pendingAmount: Math.max(finalAmount - paidAmount, 0),
+          };
+        });
+      }
+
       /* =====================================================
         RESPONSE
         ===================================================== */
@@ -16431,7 +16764,7 @@ app.get(
       return res.json({
         success: true,
 
-        sales,
+        sales: responseSales,
 
         ...(loadCounts ? { loadCounts: { notLoaded: loadCounts[0], loaded: loadCounts[1], cancelled: loadCounts[2] } } : {}),
 
@@ -17610,8 +17943,13 @@ app.post(
       await applyProductMasterTaxRates({ items: normalizedItems, distributorId, firmId, session: null });
       const quotationSetup = await loadFirmGeneralSetup({ distributorId, firmId });
       const canonicalQuotation = validateFinancialEnvelope(req.body, normalizedItems, { vatMode: quotationSetup?.vatOn });
+      const quotationNetAmount = Math.round(roundMoney(canonicalQuotation.NetAmount) + Number.EPSILON);
+      const quotationRoundingAmount = roundMoney(quotationNetAmount - canonicalQuotation.NetAmount);
       normalizedItems.splice(0, normalizedItems.length, ...canonicalQuotation.items);
-      Object.assign(req.body, canonicalQuotation);
+      Object.assign(req.body, canonicalQuotation, {
+        NetAmount: quotationNetAmount,
+        RoundingAmount: quotationRoundingAmount,
+      });
       const lastQuotation = await QuotationHeader.findOne({ distributorId, firmId, BillSeries: String(BillSeries || "").trim() }).sort({ BillNo: -1 }).lean();
       const assignedQuotationNo = await nextDocumentNumber({ distributorId, firmId, documentType: "QUOTATION", series: String(BillSeries || "").trim(), documentDate: BillDate, minimumValue: Number(lastQuotation?.BillNo || 0) });
 
@@ -17728,6 +18066,10 @@ app.post(
             req.body.OriginalNetAmount ??
             req.body.NetAmount ??
             0
+          ),
+
+          RoundingAmount: Number(
+            req.body.RoundingAmount || 0
           ),
 
           NetAmount: Number(
@@ -21241,7 +21583,7 @@ app.get(
     })).filter(Boolean);
     const salesBills = billConditions.length
       ? await SalesHeader.find({ distributorId, firmId, $or: billConditions })
-        .select("BillSeries BillNo SalesmanCode SalesmanName").lean()
+        .select("BillSeries BillNo SalesmanCode SalesmanName NetAmount BillAmount").lean()
       : [];
     const salesById = new Map(salesBills.map((bill) => [String(bill._id), bill]));
     const salesByNumber = new Map(salesBills.map((bill) => [`${String(bill.BillSeries || "").trim()}|${String(bill.BillNo || "").trim()}`, bill]));
@@ -21268,7 +21610,8 @@ app.get(
           SalesmanName: sale.SalesmanName || b.SalesmanName || b.salesman || sale.SalesmanCode || b.SalesmanCode,
           SalesmanCode: sale.SalesmanCode || b.SalesmanCode || "",
           AreaName: b.AreaName || b.area,
-          Amount: b.Amount || b.billAmount || b.NetAmount || b.netAmount || 0,
+          Amount: sale.NetAmount ?? sale.netAmount ?? sale.BillAmount ?? sale.billAmount ??
+            b.NetAmount ?? b.netAmount ?? b.Amount ?? b.billAmount ?? 0,
           };
         }),
       },
@@ -22702,7 +23045,10 @@ app.get("/api/print-load", ensureConnection, securityRouter.authorizeRequest("SA
         billNo: String(b.BillNo ?? b.billNo ?? "").trim(),
       })).filter((b) => b.billNo);
       const [receipts, settlement] = await Promise.all([
-        receiptConditions.length ? Receipt.find({ distributorId, firmId, $or: receiptConditions }).lean() : [],
+        receiptConditions.length ? Receipt.find({ distributorId, firmId, status: { $ne: "REVERSED" }, $or: [
+          ...receiptConditions,
+          ...receiptConditions.map(({ billSeries, billNo }) => ({ receiptBills: { $elemMatch: { trnSeries: billSeries, trnNo: billNo } } })),
+        ] }).lean() : [],
         SettleLoad.findOne({ distributorId, firmId, loadSeries: String(loadSeries).trim(), loadNo: String(loadNo).trim(), isActive: true }).lean(),
       ]);
       rows = buildPrintLoadPartyRows(loadBills, salesBills, receipts, settlement?.bills || []);
@@ -22724,7 +23070,7 @@ app.get("/api/print-load", ensureConnection, securityRouter.authorizeRequest("SA
         vehicleNo: load.VehicleNo || "",
         totalBills: load.TotalBills || loadBills.length,
         totalParty: new Set(loadBills.map((b) => b.PartyCode || b.partyCode)).size,
-        totalAmount: Number(load.TotalAmount || 0),
+        totalAmount: calculatePrintLoadTotal(loadBills, salesBills),
         totalWeight,
         areaName: loadBills[0]?.AreaName || "",
         userName: load.CreatedBy || "ADMIN",
@@ -22951,7 +23297,7 @@ app.get("/api/pdc-docket/bank-accounts", ensureConnection, authorizeReadFor(
       firmId: req.auth.firmId,
       isActive: { $ne: false },
       accountGroup: /^\s*bank\s+accounts?\s*$/i,
-    }).select("accountCode accountName accountGroup").sort({ accountName: 1 }).lean();
+    }).select("accountCode accountName accountGroup defaultPaymentMode").sort({ accountName: 1 }).lean();
     res.set("Cache-Control", "no-store");
     return res.json({ success: true, banks });
   } catch (error) {
@@ -22969,7 +23315,7 @@ app.get("/api/receipt/lookups", ensureConnection, authorizeReadFor(
     const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId, isActive: { $ne: false } };
     const [banks, otherAccounts, salesmen] = await Promise.all([
       CustomerBank.find(scope).select("bankCode bankName micrCode clearingType customerCode customerName").lean(),
-      OtherAccount.find({ ...scope, accountGroup: /^bank accounts?$/i }).select("accountCode accountName accountGroup").lean(),
+      OtherAccount.find({ ...scope, accountGroup: /^bank accounts?$/i }).select("accountCode accountName accountGroup defaultPaymentMode").lean(),
       Salesman.find(scope).select("salesmanCode salesmanName").lean(),
     ]);
     res.set("Cache-Control", "no-store");
@@ -23100,11 +23446,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         settlementDate = requestedSettlement?.settlementDate ?? "",
         narration = requestedSettlement?.narration ?? "",
         items = [],
-        summary: submittedSummary,
       } = req.body;
-      const summary = mode === "save" && submittedSummary && typeof submittedSummary === "object"
-        ? submittedSummary
-        : {};
 
       const cleanLoadSeries = String(
         requestedSettlement?.loadSeries ?? loadSeries
@@ -23273,6 +23615,26 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           throw Object.assign(new Error("Invalid receipt amount."), { statusCode: 400 });
         }
       }
+      const settlementBankKeys = [...new Set(items.map((item) => String(item.bankCash || item.bankName || "").trim()).filter(Boolean))];
+      const settlementAccounts = settlementBankKeys.length
+        ? await OtherAccount.find({
+            distributorId,
+            firmId,
+            isActive: { $ne: false },
+            accountGroup: /^\s*bank\s+accounts?\s*$/i,
+            $or: [
+              { accountCode: { $in: settlementBankKeys } },
+              { accountName: { $in: settlementBankKeys } },
+            ],
+          }).select("accountCode accountName defaultPaymentMode").lean()
+        : [];
+      const settlementDefaultModeByKey = new Map();
+      for (const account of settlementAccounts) {
+        const mode = normalizePaymentMode(account.defaultPaymentMode);
+        if (!mode) continue;
+        if (account.accountCode) settlementDefaultModeByKey.set(String(account.accountCode).trim().toLowerCase(), mode);
+        if (account.accountName) settlementDefaultModeByKey.set(String(account.accountName).trim().toLowerCase(), mode);
+      }
       const normalizedItems = items.map(
         (item, index) => {
           const key = `${String(item.billSeries || "").trim()}|${String(item.billNo || "").trim()}`;
@@ -23309,11 +23671,16 @@ const saveLoadSettlement = (mode) => async (req, res) => {
             ""
           ).trim();
           const bankCash = String(item.bankCash || item.bankName || "").trim();
+          const explicitReceiptMode = normalizePaymentMode(item.receiptMode || item.paymentMode);
+          const accountDefaultMode = bankCash
+            ? (settlementDefaultModeByKey.get(bankCash.toLowerCase()) || "")
+            : "";
           const receiptMode = bankCash
             ? /^cash$/i.test(bankCash)
               ? "Cash"
-              : String(item.receiptMode || item.paymentMode || "Cheque").trim()
-            : String(item.receiptMode || item.paymentMode || "").trim();
+              : explicitReceiptMode || accountDefaultMode || "Cheque"
+            : explicitReceiptMode;
+          const chequeInstrument = isChequePaymentMode(receiptMode);
 
           const billAmount = isCancelled
             ? 0
@@ -23411,13 +23778,13 @@ const saveLoadSettlement = (mode) => async (req, res) => {
                 item.drawerBankId || ""
               ).trim(),
             chequeNo:
-              item.chequeNo || "",
+              chequeInstrument ? (item.chequeNo || "") : "",
 
             chequeDate:
-              item.chequeDate || "",
+              chequeInstrument ? (item.chequeDate || "") : "",
 
             micr:
-              item.micr || "",
+              chequeInstrument ? (item.micr || "") : "",
 
             upiId:
               item.upiId || "",
@@ -23489,6 +23856,89 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         item.salesman = item.salesmanName || item.salesman || item.salesmanCode || "";
       }
 
+      const referencedInvoiceIds = new Set();
+      for (const item of normalizedItems) {
+        const snapshot = loadSnapshotByBill.get(`${item.billSeries}|${item.billNo}`);
+        const invoiceId = String(snapshot?.SalesBillId || snapshot?.salesBillId || "").trim();
+        if (/^[0-9a-f]{24}$/i.test(invoiceId)) referencedInvoiceIds.add(invoiceId);
+      }
+      const resolvedLoadedInvoices = referencedInvoiceIds.size
+        ? await readLoadedSalesInvoices({
+            sales: SalesHeader,
+            scope,
+            load,
+            ids: [...referencedInvoiceIds],
+            session,
+          })
+        : new Map();
+      for (const item of normalizedItems) {
+        const key = `${item.billSeries}|${item.billNo}`;
+        const snapshot = loadSnapshotByBill.get(key);
+        const previous = previousSnapshotByBill.get(key);
+        if (!snapshot) continue;
+
+        const previousStatus = String(previous?.status || "").trim().toLowerCase();
+        const previousHasFinalAction = Boolean(previous) && (
+          previous.cancel === "Y" ||
+          previous.pending === "Y" ||
+          previous.adjust === "Y" ||
+          Number(previous.receiptAmount || 0) > 0 ||
+          ["cancelled", "received", "partial", "adjusted", "receipt"].includes(previousStatus)
+        );
+        const previousAmountValue = previous?.originalBillAmount ?? previous?.billAmount;
+        const preserveSavedAmount = previousHasFinalAction &&
+          previousAmountValue !== undefined &&
+          previousAmountValue !== null &&
+          Number.isFinite(Number(previousAmountValue));
+
+        let originalBillAmount;
+        if (preserveSavedAmount) {
+          originalBillAmount = Number(previousAmountValue);
+          item.SalesBillId = previous.SalesBillId ||
+            snapshot.SalesBillId ||
+            snapshot.salesBillId ||
+            item.SalesBillId;
+        } else {
+          const snapshotId = String(snapshot.SalesBillId || snapshot.salesBillId || "").trim();
+          const invoice = resolvedLoadedInvoices.get(snapshotId) ??
+            await resolveLoadedSalesInvoice({ sales: SalesHeader, scope, load, snapshot, session });
+          originalBillAmount = Number(
+            invoice.NetAmount ??
+            invoice.netAmount ??
+            invoice.BillAmount ??
+            invoice.billAmount ??
+            snapshot.NetAmount ??
+            snapshot.netAmount ??
+            item.originalBillAmount ??
+            item.billAmount ??
+            0
+          );
+          item.SalesBillId = String(invoice._id);
+        }
+
+        if (!Number.isFinite(originalBillAmount)) {
+          throw Object.assign(new Error(`The saved amount for bill ${item.billSeries}-${item.billNo} is invalid.`), { statusCode: 409 });
+        }
+        item.originalBillAmount = originalBillAmount;
+        item.billAmount = item.cancel === "Y" ? 0 : originalBillAmount;
+        item.pendingAmount = item.cancel === "Y"
+          ? 0
+          : item.pending === "Y"
+            ? originalBillAmount
+            : Math.max(originalBillAmount - Number(item.receiptAmount || 0), 0);
+        if (item.cancel !== "Y") {
+          item.status = item.pending === "Y"
+            ? "Pending"
+            : item.pendingAmount <= 0 && item.receiptAmount > 0
+              ? "Received"
+              : item.receiptAmount > 0
+                ? "Partial"
+                : item.adjust === "Y"
+                  ? "Adjusted"
+                  : item.status === "Undelivered" ? "Undelivered" : "Sign";
+        }
+      }
+
       saveStage = "posted-receipt-check";
       const postedReceipts = await getLoadPostedReceipts(scope, Array.isArray(load.Bills) ? load.Bills : [], session);
       for (const item of normalizedItems) {
@@ -23520,21 +23970,6 @@ const saveLoadSettlement = (mode) => async (req, res) => {
       const newRemovals = normalizedItems.filter((item) =>
         item.cancel === "Y" && previousSnapshotByBill.get(`${item.billSeries}|${item.billNo}`)?.cancel !== "Y"
       );
-      const referencedInvoiceIds = new Set();
-      for (const item of normalizedItems) {
-        const snapshot = loadSnapshotByBill.get(`${item.billSeries}|${item.billNo}`);
-        const invoiceId = String(snapshot?.SalesBillId || snapshot?.salesBillId || "").trim();
-        if (/^[0-9a-f]{24}$/i.test(invoiceId)) referencedInvoiceIds.add(invoiceId);
-      }
-      const resolvedLoadedInvoices = referencedInvoiceIds.size
-        ? await readLoadedSalesInvoices({
-            sales: SalesHeader,
-            scope,
-            load,
-            ids: [...referencedInvoiceIds],
-            session,
-          })
-        : new Map();
       if (newRemovals.some((item) => item.invoiceAction === "CANCEL_INVOICE")) {
         const { userId, role } = req.auth;
         const canCancel = await securityRouter.authorize(distributorId, firmId, userId, role, "SALES", "SALES_BILLING", "delete");
@@ -23648,29 +24083,13 @@ const saveLoadSettlement = (mode) => async (req, res) => {
               totalBills:
                 normalizedItems.length,
 
-              totalAmount:
-                Number(
-                  summary.totalAmount ??
-                  totalAmount
-                ),
+              totalAmount,
 
-              totalReceiptAmount:
-                Number(
-                  summary.totalReceiptAmount ??
-                  totalReceiptAmount
-                ),
+              totalReceiptAmount,
 
-              totalPendingAmount:
-                Number(
-                  summary.totalPendingAmount ??
-                  totalPendingAmount
-                ),
+              totalPendingAmount,
 
-              totalCancelBills:
-                Number(
-                  summary.totalCancelBills ??
-                  totalCancelBills
-                ),
+              totalCancelBills,
 
               status: "SETTLED",
               isActive: true,
@@ -23714,8 +24133,13 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           (item.receiptSeries || "RC") === rangeSeries);
       let receiptRange;
       let nextReservedReceipt;
-      const hasReceiptPaymentDetails = item =>
-        Boolean(item.bankCash && (/^cash$/i.test(item.bankCash) || String(item.chequeNo || "").trim()));
+      const hasReceiptPaymentDetails = item => {
+        if (!item.bankCash) return false;
+        if (/^cash$/i.test(item.bankCash)) return true;
+        const mode = normalizePaymentMode(item.receiptMode || item.paymentMode);
+        if (mode === "Cheque") return Boolean(String(item.chequeNo || "").trim());
+        return Boolean(mode);
+      };
       // Submitted bill references are unique. Preload after cancellation work,
       // before this loop writes one receipt per distinct reference.
       const canonicalReferences = newReceiptItems.every(item =>
@@ -23767,7 +24191,10 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           continue;
         }
         if (!hasReceiptPaymentDetails(item)) {
-          throw Object.assign(new Error("Select cash or a bank account and enter a cheque number for bank receipts."), { statusCode: 400 });
+          const mode = normalizePaymentMode(item.receiptMode || item.paymentMode);
+          throw Object.assign(new Error(mode === "Cheque" || (!/^cash$/i.test(item.bankCash || "") && !mode)
+            ? "Select cash or a bank account and enter a cheque number for cheque receipts."
+            : "Select a supported payment mode and its required transaction details."), { statusCode: 400 });
         }
         const snapshot = loadSnapshotByBill.get(reference);
         if (!snapshot) throw Object.assign(new Error("The invoice is absent from the current load."), { statusCode: 409 });
@@ -23798,9 +24225,11 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         }
         const salesman = salesmanName || String(item.salesman || salesmanCode).trim();
         const receiptBankCash = String(item.bankCash || item.bankName || "").trim();
+        const explicitReceiptMode = normalizePaymentMode(item.receiptMode || item.paymentMode);
+        const accountDefaultMode = settlementDefaultModeByKey.get(receiptBankCash.toLowerCase()) || "";
         const receiptMode = /^cash$/i.test(receiptBankCash)
           ? "Cash"
-          : String(item.receiptMode || item.paymentMode || "Cheque").trim();
+          : explicitReceiptMode || accountDefaultMode || "Cheque";
         if (salesmanCode !== item.salesmanCode ||
             salesmanName !== item.salesmanName ||
             salesman !== item.salesman) {
@@ -23884,9 +24313,9 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           loadSeries: cleanLoadSeries,
           loadNo: cleanLoadNo,
           receiptAmount: Number(item.receiptAmount || 0),
-          chequeNo: item.chequeNo || "",
-          chequeDate: item.chequeDate || "",
-          micr: item.micr || "",
+          chequeNo: isChequePaymentMode(receiptMode) ? (item.chequeNo || "") : "",
+          chequeDate: isChequePaymentMode(receiptMode) ? (item.chequeDate || "") : "",
+          micr: isChequePaymentMode(receiptMode) ? (item.micr || "") : "",
           receiptSource: "SETTLE_LOAD",
           addUser: req.body.userName || "ADMIN",
           receiptBills: [{
@@ -31000,6 +31429,9 @@ app.put(
       openingBal: Number(req.body.openingBal || 0),
       tcsPercent: Number(req.body.tcsPercent || 0),
     };
+    if (Object.prototype.hasOwnProperty.call(req.body || {}, "defaultPaymentMode")) {
+      updateData.defaultPaymentMode = normalizeOtherAccountPaymentMode(req.body.defaultPaymentMode);
+    }
 
     delete updateData._id;
     delete updateData.distributorId;
@@ -31022,10 +31454,10 @@ app.put(
     });
   } catch (error) {
     if (error.code === 11000) return res.status(409).json({ success: false, message: "Other account code already exists for this firm" });
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
-      message: "Other Account update failed",
-      error: error.message
+      message: error.statusCode ? error.message : "Other Account update failed",
+      ...(error.statusCode ? {} : { error: error.message }),
     });
   }
 });
@@ -31960,6 +32392,23 @@ app.put(
           }
         );
 
+        const quotationOriginalNetAmount = Number(
+          req.body.OriginalNetAmount ??
+          req.body.NetAmount ??
+          0
+        );
+        if (!Number.isFinite(quotationOriginalNetAmount)) {
+          return res.status(400).json({
+            success: false,
+            message: "Quotation total must be a valid number.",
+          });
+        }
+        const normalizedQuotationOriginal = roundMoney(quotationOriginalNetAmount);
+        const quotationNetAmount = Math.round(normalizedQuotationOriginal + Number.EPSILON);
+        const quotationRoundingAmount = roundMoney(
+          quotationNetAmount - normalizedQuotationOriginal
+        );
+
       const updateData = {
         firmName:
           String(
@@ -32093,17 +32542,13 @@ app.put(
           ),
 
         OriginalNetAmount:
-          Number(
-            req.body
-              .OriginalNetAmount ??
-            req.body.NetAmount ??
-            0
-          ),
+          normalizedQuotationOriginal,
+
+        RoundingAmount:
+          quotationRoundingAmount,
 
         NetAmount:
-          Number(
-            req.body.NetAmount || 0
-          ),
+          quotationNetAmount,
 
         TotalQty:
           Number(
@@ -32264,6 +32709,7 @@ app.delete(
   "/api/purchase/:id",
   ensureConnection,
   securityRouter.authorizeRequest("VOUCHERS", "PURCHASE", "delete"),
+  authorizeLinkedPurchaseOrderMutation,
   async (req, res) => {
   const session = await mongoose.startSession();
 
@@ -32327,6 +32773,12 @@ app.delete(
       documentNo: `${purchase.vouSer || ""}${purchase.vouNo}`,
       direction: -1, userId: req.auth.userId, session,
     });
+    if (purchase.poId) {
+      await releasePurchaseOrderAllocation({ req, session, purchaseId: purchase._id });
+    }
+    if (purchase.grnId) {
+      await releaseGrnPurchaseAllocation({ req, session, purchaseId: purchase._id });
+    }
     await writeAuditEvent(req, { entityType: "PURCHASE", entityId: String(id), action: "CANCEL", reason: req.body.reason || "Deleted by user", before: purchase.toObject(), after: cancelledPurchase.toObject() }, session);
 
     return { purchase };

@@ -32,6 +32,7 @@ const config = {
   // Server configuration for local development
   server: {
     port: 5173,
+    strictPort: true,
     open: true,
     watch: { ignored: ['**/.local-security-mongo/**'] }
   },

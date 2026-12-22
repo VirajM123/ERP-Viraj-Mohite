@@ -27,6 +27,7 @@ import { entryDaysDateRange } from "./utils/entryDaysDateRange";
 import { escapeHtml } from "./utils/escapeHtml";
 import { submitSettleLoad } from "./utils/settleLoadSave";
 import { submitSalesSave } from "./utils/salesSave";
+import { submitPurchaseOrderConversion } from "./utils/purchaseOrderSave";
 import { resolveInvoiceItemHsn } from "./utils/invoiceHsn";
 import {
   createSettleAdjustHeader,
@@ -82,7 +83,7 @@ const resolveSalesInvoicePrintOriginalNetAmount = ({
   const roundedAmount = Number.isFinite(calculatedAmount)
     ? Math.round((calculatedAmount + Number.EPSILON) * 100) / 100
     : 0;
-  return Number(creditNoteAmount) > 0 ? roundedAmount : Math.round(roundedAmount);
+  return hasSavedAmount || Number(creditNoteAmount) > 0 ? roundedAmount : Math.round(roundedAmount);
 };
 
 const resolveSalesInvoicePrintNetAmount = ({
@@ -103,8 +104,8 @@ const resolveSalesInvoicePrintNetAmount = ({
     ? Math.round((calculatedAmount + Number.EPSILON) * 100) / 100
     : 0;
   const creditNote = Number(creditNoteAmount);
+  if (hasSavedAmount) return amount;
   if (Number.isFinite(creditNote) && creditNote > 0) {
-    if (hasSavedAmount) return amount;
     return Math.round((Math.max(0, amount - creditNote) + Number.EPSILON) * 100) / 100;
   }
   return Math.round(amount);
@@ -521,6 +522,10 @@ const purchaseUsesUnitBasis = (unit, basicUnit) => {
   const basic = String(basicUnit || "").trim().toUpperCase();
   return Boolean(basic && (selected === basic || ["BOX", "BAG", "CASE", "INBOX", "INNER"].includes(selected)));
 };
+const purchaseUsesPoUnitBasis = (unit, basicUnit) =>
+  purchaseUsesUnitBasis(unit, basicUnit) ||
+  (String(basicUnit || "").trim().toUpperCase() === "BAG" &&
+    ["PCS", "KG"].includes(String(unit || "").trim().toUpperCase()));
 
 const purchaseFormUnitBasis = (item, basicUnit) => ({
   basicUnit,
@@ -533,7 +538,7 @@ const purchaseFormUnitBasis = (item, basicUnit) => ({
 
 const purchaseBillingQuantity = (item) => {
   const quantity = Number(item.quantity ?? item.qty ?? 0) || 0;
-  if (!purchaseUsesUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit)) return quantity;
+  if (!(item.poLineId ? purchaseUsesPoUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit) : purchaseUsesUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit))) return quantity;
   try {
     return quantity * purchaseUnitFactor(item.unitId ?? item.unit, item.purchaseBasicUnit, item);
   } catch {
@@ -646,12 +651,12 @@ const Dashboard = ({ onLogout }) => {
     }
   }, []);
 
-  const getConfiguredCompanySeries = (companyValue, voucherType) => {
+  const getConfiguredCompanySeries = (companyValue, voucherType, rows = companyWiseSeriesRows) => {
     const normalizedCompany = String(companyValue || "").trim().toUpperCase();
-    const companyRow = companyWiseSeriesRows.find(
+    const companyRow = rows.find(
       (row) => String(row.companyCode || "").trim().toUpperCase() === normalizedCompany
     );
-    const fallbackRow = companyWiseSeriesRows.find(
+    const fallbackRow = rows.find(
       (row) => String(row.companyCode || "").trim().toUpperCase() === "ALL"
     );
     const specificSeriesValue = String(companyRow?.[voucherType] || "")
@@ -903,6 +908,11 @@ const quotationPermission = usePermission("SALES", "QUOTATION");
 const createLoadPermission = usePermission("SALES", "CREATE_LOAD");
 const settleLoadPermission = usePermission("SALES", "SETTLE_LOAD");
 const purchasePermission = usePermission("VOUCHERS", "PURCHASE");
+const purchaseOrderViewPermission = usePermission("VOUCHERS", "PURCHASE_ORDER_VIEW");
+const purchaseOrderPrintPermission = usePermission("VOUCHERS", "PURCHASE_ORDER_PRINT");
+const purchaseOrderExportPermission = usePermission("VOUCHERS", "PURCHASE_ORDER_EXPORT");
+const canPrintPurchaseOrder = purchaseOrderViewPermission.view && purchaseOrderPrintPermission.print;
+const canExportPurchaseOrder = purchaseOrderViewPermission.view && purchaseOrderExportPermission.export;
 const creditNotePermission = usePermission("VOUCHERS", "CREDIT_NOTE");
 const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
@@ -1647,10 +1657,10 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
   const requestFeaturePreview = (item, view) => {
     const open = () => openFeaturePreview(item, view);
     const isInvoiceForm = openFormFor === "Billing" || openFormFor === "Quotation";
-    const saving = invoiceSaving || invoiceSaveInFlightRef.current;
+    const saving = invoiceSaving || invoiceSaveInFlightRef.current || dashboardSaveBusy;
     if (!isInvoiceForm) {
-      if (featurePreviewKey && dashboardFormDirty) {
-        requestDashboardFormExit(open);
+      if ((openFormFor || featurePreviewKey) && (dashboardFormDirty || saving)) {
+        requestDashboardFormExit(open, saving);
         return;
       }
       open();
@@ -8790,6 +8800,10 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     ourBankAccount: "",
     bankName: "",
     salesman: "",
+    receiptMode: "",
+    paymentMode: "",
+    upiId: "",
+    transactionNo: "",
 
     // Amounts
     billAmount: 0,
@@ -9960,6 +9974,9 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
 
   const [purchaseFormData, setPurchaseFormData] = useState({
+    poId: "",
+    poRevision: "",
+    grnId: "",
     supplier: '',
     company: '',
     storageLocation: '',
@@ -9994,6 +10011,8 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     igstAmt: 0,
     netAmt: 0
   });
+  const [purchaseSourceReferences, setPurchaseSourceReferences] = useState({ po: "", grn: "" });
+  const purchaseEntryHasUserEditsRef = useRef(false);
   const [purchaseItems, setPurchaseItems] = useState([]);
   const [purchaseActiveRow, setPurchaseActiveRow] = useState(-1);
 
@@ -12082,7 +12101,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       alert("Please select Cash or a bank account.");
       return;
     }
-    if (receiptFormData.ourBankAccount !== "cash" && !String(receiptFormData.chequeNo || "").trim()) {
+    if (String(receiptFormData.receiptMode || "") === "Cheque" && !String(receiptFormData.chequeNo || "").trim()) {
       alert("Cheque number is required for a bank receipt.");
       return;
     }
@@ -12209,7 +12228,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
           receiptMode:
             receiptFormData.ourBankAccount === "cash"
               ? "Cash"
-              : "Cheque",
+              : (receiptFormData.receiptMode || "Cheque"),
 
           bankCode:
             receiptFormData.ourBankAccount === "cash"
@@ -12220,12 +12239,14 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
           bankName: bankCash,
 
           chequeNo:
-            receiptFormData.ourBankAccount === "cash"
+            receiptFormData.ourBankAccount === "cash" ||
+            (receiptFormData.receiptMode || "") !== "Cheque"
               ? ""
               : receiptFormData.chequeNo || "",
 
           chequeDate:
-            receiptFormData.ourBankAccount === "cash"
+            receiptFormData.ourBankAccount === "cash" ||
+            (receiptFormData.receiptMode || "") !== "Cheque"
               ? ""
               : receiptFormData.chequeDate || "",
           drawerBank:
@@ -14214,6 +14235,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     firmId: localStorage.getItem("firmId"),
     firmName: localStorage.getItem("firmName") || loggedFirmName || "",
   });
+  const { distributorId, firmId } = getFirmSession();
   // Add this function near other validation functions (around line 2000-2100)
 
   // Validate customer/party before allowing billing
@@ -14722,6 +14744,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     accountCode: '',
     accountName: '',
     accountGroup: 'INCOMES DIRECT',
+    defaultPaymentMode: '',
 
     bankAccountNo: '',
     ifscCode: '',
@@ -28955,7 +28978,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
 
   // Replace the entire calcPurchaseSummary function
   const calcPurchaseSummary = useCallback(
-    (items = purchaseItems) => {
+    (items = purchaseItems, formData = purchaseFormData) => {
       let totalMrp = 0;
       let totalGrossAmount = 0;
       let totalTaxable = 0;
@@ -28964,7 +28987,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       let totalIgst = 0;
       let totalAmount = 0;
 
-      const supplierAccount = findPurchaseSupplier(otherAccounts, purchaseFormData.supplier);
+      const supplierAccount = findPurchaseSupplier(otherAccounts, formData.supplier);
 
       const invType = String(
         supplierAccount?.invType || "TAXABLE"
@@ -28975,8 +28998,8 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       ).toUpperCase();
 
       const isIgstPurchase =
-        purchaseFormData.isIgst === "Y" ||
-        purchaseFormData.isIgst === "Yes" ||
+        formData.isIgst === "Y" ||
+        formData.isIgst === "Yes" ||
         invType === "CST" ||
         invType === "IGST";
 
@@ -29188,22 +29211,22 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       );
 
       const diBc1 =
-        Number(purchaseFormData.diBc1 || 0);
+        Number(formData.diBc1 || 0);
 
       const diBc2 =
-        Number(purchaseFormData.diBc2 || 0);
+        Number(formData.diBc2 || 0);
 
       const diBc3 =
-        Number(purchaseFormData.diBc3 || 0);
+        Number(formData.diBc3 || 0);
 
       const rounding =
         Number(
-          purchaseFormData.rounding || 0
+          formData.rounding || 0
         );
 
       const tcbPercent =
         Number(
-          purchaseFormData.tcbPercent || 0
+          formData.tcbPercent || 0
         );
 
       const tcbAmount =
@@ -29229,13 +29252,13 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       let authoritativePreview;
       const activeItems = items.filter((item) => item.productCode || item.productId || item.code);
       if (invType === "TAXABLE" && ["SRATE", "PRATE", "PURCHASE_RATE"].includes(taxOn) &&
-        activeItems.some((item) => purchaseUsesUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit)) &&
+        activeItems.some((item) => formData.poId ? purchaseUsesPoUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit) : purchaseUsesUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit)) &&
         activeItems.every((item) => !item.grossAmountManuallyEdited && Number(item.purRate || 0) > 0)) {
         try {
-          authoritativePreview = calculatePurchaseFinancials({ ...purchaseFormData, isIgst: isIgstPurchase ? "Y" : "N" },
+          authoritativePreview = calculatePurchaseFinancials({ ...formData, isIgst: isIgstPurchase ? "Y" : "N" },
             activeItems.map((item) => ({
               ...item,
-              purchaseUnitBasis: purchaseUsesUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit)
+              purchaseUnitBasis: (formData.poId ? purchaseUsesPoUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit) : purchaseUsesUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit))
                 ? purchaseFormUnitBasis(item, item.purchaseBasicUnit) : undefined,
             })), { purchaseUnitConversion: true });
         } catch {
@@ -29377,6 +29400,312 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       console.error("Next purchase voucher no error:", error);
     }
   };
+  const openPurchaseOrderConversion = (draft, purchaseOrder, conversionLookups, seriesRows, grnContext = null) => {
+    const poId = String(draft?.poId || "").trim();
+    const poRevision = Number(draft?.poRevision);
+    if (!poId || !Number.isInteger(poRevision) || poRevision < 1 ||
+        !Array.isArray(draft.lines) || draft.lines.length === 0) {
+      throw new Error("The Purchase Order conversion draft is missing its current revision or eligible lines.");
+    }
+
+    const supplier = findPurchaseSupplier(conversionLookups.suppliers, draft.supplierCode);
+    if (!supplier || String(supplier.accountGroup || "").trim().toUpperCase() !== "SUNDRY CREDITORS") {
+      throw new Error("The Purchase Order supplier is not available in the existing Purchase Entry.");
+    }
+    const companyCode = String(draft.companyCode || "").trim();
+    const company = conversionLookups.companies.find((candidate) =>
+      String(candidate.companyCode || candidate.code || candidate.id || candidate._id || "").trim() === companyCode
+    );
+    if (!company) throw new Error("The Purchase Order company is not available in the existing Purchase Entry.");
+    const godownCode = String(draft.godownCode || "").trim();
+    const godown = conversionLookups.godowns.find((candidate) =>
+      String(candidate.code || candidate.godownCode || "").trim() === godownCode
+    );
+    if (!godown) throw new Error("The Purchase Order godown is not available in the existing Purchase Entry.");
+
+    const items = draft.lines.map((line, index) => {
+      const productCode = String(line.productCode || "").trim();
+      const product = conversionLookups.products.find((candidate) =>
+        getProductCode(candidate) === productCode &&
+        (!candidate.companyCode || String(candidate.companyCode).trim() === companyCode)
+      );
+      if (!product) throw new Error(`Product ${productCode || "(unknown)"} is not available in the existing Purchase Entry.`);
+
+      const basicUnit = String(product.basicUnit || product.BasicUnit || line.unit || "PCS").trim();
+      const poUnit = String(line.unit || basicUnit).trim();
+      const poUnitSupported = purchaseUsesPoUnitBasis(poUnit, basicUnit);
+      const purchaseUnit = poUnitSupported
+        ? poUnit
+        : String(product.defaultUnit || product.DefaultUnit || basicUnit).trim();
+      if (!poUnitSupported && !purchaseUsesUnitBasis(purchaseUnit, basicUnit)) {
+        throw new Error(`Purchase unit conversion for ${productCode} is not supported by the existing Purchase Entry.`);
+      }
+
+      const unitDetails = {
+        boxPack: Number(line.boxPack ?? line.pack),
+        inboxPack: Number(line.inboxPack ?? 1),
+        weight: Number(line.weight ?? 0),
+      };
+      const poUnitFactor = purchaseUnitFactor(poUnit, basicUnit, unitDetails);
+      const purchaseUnitFactorValue = purchaseUnitFactor(purchaseUnit, basicUnit, unitDetails);
+      const convertedRate = convertTransactionRate(
+        Number(line.purchaseRate || 0),
+        poUnit,
+        purchaseUnit,
+        basicUnit,
+        unitDetails,
+        "SELECTED"
+      );
+      const grnAllocation = grnContext?.allocations?.find((allocation) =>
+        String(allocation.poLineId) === String(line.poLineId)
+      );
+      const grnPaidRemaining = grnAllocation
+        ? Number(grnAllocation.paidBasicQuantity || 0) - Number(grnAllocation.invoicedPaidBasicQuantity || 0)
+        : 0;
+      const grnFreeRemaining = grnAllocation
+        ? Number(grnAllocation.freeBasicQuantity || 0) - Number(grnAllocation.invoicedFreeBasicQuantity || 0)
+        : 0;
+      const quantity = grnAllocation
+        ? Math.min(grnPaidRemaining, Number(line.remainingPaidBasicQuantity ?? grnPaidRemaining)) / purchaseUnitFactorValue
+        : Number(line.remainingPaidBasicQuantity ?? Number(line.remainingQuantity) * poUnitFactor) / purchaseUnitFactorValue;
+      const free = grnAllocation
+        ? Math.min(grnFreeRemaining, Number(line.remainingFreeBasicQuantity ?? grnFreeRemaining)) / purchaseUnitFactorValue
+        : Number(line.remainingFreeBasicQuantity ?? line.remainingFreeQuantity ?? 0) / purchaseUnitFactorValue;
+      if (!line.poLineId || !Number.isFinite(quantity) || !Number.isFinite(free) || quantity + free <= 0) {
+        throw new Error(`Purchase Order line ${index + 1} has no valid remaining quantity or line reference.`);
+      }
+
+      const mrp = Number(line.mrp || product.mrp || product.MRP || 0);
+      const productName = String(line.productName || getProductName(product)).trim();
+      return {
+        id: `po-${line.poLineId}`,
+        sr: index + 1,
+        product: `${productCode} - ${productName}`,
+        productId: String(line.productId || productCode),
+        productCode,
+        batchId: String(line.batchId || ""),
+        batchNo: String(line.batchNo || "."),
+        poBatchReference: String(line.batchNo || "").trim(),
+        mfgDate: String(line.mfgDate || ""),
+        expDate: String(line.expiryDate || line.expDate || ""),
+        unitId: purchaseUnit,
+        quantity: String(quantity),
+        free: String(free),
+        stockQty: "",
+        mrp: String(mrp),
+        purRate: convertedRate.rate > 0 ? String(convertedRate.rate) : "",
+        salesRate: String(product.salesRate ?? product.SRate ?? product.sRate ?? ""),
+        grossAmount: "0.00",
+        grossAmountManuallyEdited: false,
+        disc1: String(line.discountPercent || 0),
+        disc2: "",
+        disc3: "",
+        taxable: "0.00",
+        tax: String(product.gst ?? product.GST ?? line.gstRate ?? 0),
+        cgst: "0.00",
+        sgst: "0.00",
+        igst: "0.00",
+        afterDisc1: "0.00",
+        afterDisc2: "0.00",
+        afterDisc3: "0.00",
+        amount: "0.00",
+        boxPack: unitDetails.boxPack,
+        inboxPack: unitDetails.inboxPack,
+        weight: unitDetails.weight,
+        purchaseBasicUnit: basicUnit,
+        purchaseUnitBasis: {
+          basicUnit,
+          rateBasis: convertedRate.rateBasis,
+          basicRate: convertedRate.basicRate,
+        },
+        poLineId: String(line.poLineId),
+      };
+    });
+
+    const purchaseSeries = getConfiguredCompanySeries(companyCode, "purchase", seriesRows);
+    const supplierTaxType = String(supplier.invType || "").trim().toUpperCase();
+    const purchaseForm = {
+      supplier: purchaseSupplierValue(supplier),
+      company: companyCode,
+      storageLocation: godown.name || godown.godownName || godownCode,
+      invoiceDate: businessDateIST(),
+      vouSer: purchaseSeries.value || "",
+      vouNo: "",
+      vno: purchaseOrder?.poNumber
+        ? `${purchaseOrder.poSeries || "PO"}/${purchaseOrder.poNumber}`
+        : "",
+      isIgst: ["CST", "IGST"].includes(supplierTaxType) ? "Y" : "N",
+      invoiceNumber: "",
+      narration: "",
+      discountPercent: "",
+      grossAmount: 0,
+      mrpTotal: 0,
+      tcbPercent: 0,
+      diBc1: 0,
+      afterDiBc1: 0,
+      groBsAmt: 0,
+      tcbAmount: 0,
+      diBc2: 0,
+      afterDiBc2: 0,
+      qbtAmt: 0,
+      rounding: 0,
+      diBc3: 0,
+      afterDiBc3: 0,
+      ceBsAmt: 0,
+      cgstAmt: 0,
+      sgstAmt: 0,
+      igstAmt: 0,
+      netAmt: 0,
+      poId,
+      poRevision,
+      ...(grnContext ? { grnId: grnContext.grnId } : {}),
+    };
+    const purchaseOrderReference = purchaseOrder?.poNumber !== undefined && purchaseOrder?.poNumber !== null
+      ? `${purchaseOrder.poSeries || "PO"}/${purchaseOrder.poNumber}`
+      : "";
+
+    const openPurchaseEntry = () => {
+      purchaseEntryHasUserEditsRef.current = false;
+      setIsFormReadOnly(false);
+      setEditingPurchaseId(null);
+      setPurchaseFormData(purchaseForm);
+      setPurchaseSourceReferences({
+        po: purchaseOrderReference,
+        grn: grnContext?.grnReference || "",
+      });
+      setPurchaseItems(items);
+      setPurchaseActiveRow(0);
+      setShowPurchaseList(false);
+      setShowSalesList(false);
+      setShowCreditNoteList(false);
+      setShowDebitNoteList(false);
+      setShowCreateLoadList(false);
+      setShowPrintPreview(false);
+      setShowPurchaseProductList(false);
+      setShowBatchSelectionModal(false);
+      setShowBatchModal(false);
+      setFeaturePreviewKey(null);
+      setFeaturePreviewView("entry");
+      setActiveMenu("vouchers");
+      setActiveSubMenu("Purchase");
+      setOpenFormFor("Purchase");
+      setShowDashboard(false);
+      calcPurchaseSummary(items, purchaseForm);
+      void loadNextPurchaseVouNo(purchaseSeries.value || "");
+    };
+
+    const isEmptyPurchaseLookup = openFormFor === "Purchase" &&
+      !editingPurchaseId &&
+      !purchaseEntryHasUserEditsRef.current;
+    if ((!openFormFor || isEmptyPurchaseLookup) && !dashboardSaveBusy) {
+      resetDashboardFormDirty();
+      openPurchaseEntry();
+    } else {
+      requestDashboardFormExit(openPurchaseEntry, dashboardSaveBusy);
+    }
+  };
+  const preparePurchaseOrderConversion = async (draft, record, isCurrent = () => true) => {
+    const lookupQuery = new URLSearchParams({
+      companyCode: String(draft.companyCode || "").trim(),
+      supplierCode: String(draft.supplierCode || "").trim(),
+      godownCode: String(draft.godownCode || "").trim(),
+    });
+    const [response, seriesRows] = await Promise.all([
+      secureFetch(`${API_URL}/purchase-orders/lookups?${lookupQuery}`),
+      loadCompanyWiseSeries(),
+    ]);
+    const lookups = await response.json().catch(() => ({}));
+    if (!response.ok || !lookups.success) {
+      throw new Error(lookups.message || "Unable to load Purchase Order masters.");
+    }
+    const products = await loadPurchaseOrderConversionProducts(draft);
+    const conversionLookups = {
+      companies: (lookups.companies || []).map((company) => ({ ...company, code: company.companyCode, name: company.companyName })),
+      godowns: (lookups.godowns || []).map((godown) => ({ ...godown, code: godown.godownCode, name: godown.godownName })),
+      suppliers: lookups.suppliers || [],
+      products: products.map((product) => ({ ...product, code: product.productCode, name: product.productName })),
+    };
+    if (!isCurrent()) return;
+    openPurchaseOrderConversion(draft, record, conversionLookups, seriesRows);
+    setCompanies(conversionLookups.companies);
+    setGodowns(conversionLookups.godowns);
+    setProducts((current) => {
+      const merged = new Map(current.map((product) => [getProductCode(product), product]));
+      conversionLookups.products.filter((product) =>
+        draft.lines.some((line) => String(line.productCode) === getProductCode(product))
+      ).forEach((product) => merged.set(getProductCode(product), product));
+      return [...merged.values()];
+    });
+    setOtherAccounts((current) => {
+      const merged = new Map(current.map((account) => [String(account._id || account.id), account]));
+      conversionLookups.suppliers.forEach((supplier) => {
+        const key = String(supplier._id || supplier.id);
+        if (!merged.has(key)) merged.set(key, supplier);
+      });
+      return [...merged.values()];
+    });
+  };
+  const loadPurchaseOrderConversionProducts = async (draft) => {
+    const companyCode = String(draft.companyCode || "").trim();
+    const supplierCode = String(draft.supplierCode || "").trim();
+    const godownCode = String(draft.godownCode || "").trim();
+    const productCodes = [...new Set(
+      (draft.lines || []).map((line) => String(line.productCode || "").trim()).filter(Boolean)
+    )];
+
+    return Promise.all(productCodes.map(async (productCode) => {
+      const query = new URLSearchParams({ companyCode, supplierCode, godownCode, q: productCode });
+      const response = await secureFetch(`${API_URL}/purchase-orders/product-lookup?${query}`);
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok || !result.success) {
+        throw new Error(result.message || "Unable to load authorized Purchase Order products.");
+      }
+      const product = (result.products || []).find((candidate) =>
+        getProductCode(candidate) === productCode &&
+        String(candidate.companyCode || "").trim() === companyCode
+      );
+      if (!product) throw new Error(`Product ${productCode} is not available in the existing Purchase Entry.`);
+      return product;
+    }));
+  };
+  const prepareGrnToPurchase = async (grnId, isCurrent = () => true) => {
+    const [draftResponse, seriesRows] = await Promise.all([
+      secureFetch(`${API_URL}/grns/${encodeURIComponent(grnId)}/purchase-draft`),
+      loadCompanyWiseSeries(),
+    ]);
+    if (!isCurrent()) return;
+    const draftResult = await draftResponse.json().catch(() => ({}));
+    if (!draftResponse.ok || !draftResult.success) throw new Error(draftResult.message || "Unable to prepare GRN Purchase.");
+    const grnRecord = draftResult.record;
+    const poRecord = draftResult.purchaseOrder;
+    if (String(grnRecord?.status) !== "Approved") throw new Error("Only approved GRNs can be converted to Purchase.");
+    const allocations = (draftResult.allocations || []).filter((allocation) =>
+      Number(allocation.paidBasicQuantity || 0) > Number(allocation.invoicedPaidBasicQuantity || 0) ||
+      Number(allocation.freeBasicQuantity || 0) > Number(allocation.invoicedFreeBasicQuantity || 0)
+    );
+    if (!allocations.length) throw new Error("This GRN has no uninvoiced quantities.");
+    const grnDraft = draftResult.draft;
+    const lookupQuery = new URLSearchParams({
+      companyCode: String(grnDraft.companyCode || "").trim(),
+      supplierCode: String(grnDraft.supplierCode || "").trim(),
+      godownCode: String(grnDraft.godownCode || "").trim(),
+    });
+    const lookupResponse = await secureFetch(`${API_URL}/purchase-orders/lookups?${lookupQuery}`);
+    const lookups = await lookupResponse.json().catch(() => ({}));
+    if (!lookupResponse.ok || !lookups.success) throw new Error(lookups.message || "Unable to load GRN Purchase masters.");
+    const products = await loadPurchaseOrderConversionProducts(grnDraft);
+    if (!isCurrent()) return;
+    openPurchaseOrderConversion(grnDraft, poRecord, {
+      companies: (lookups.companies || []).map((company) => ({ ...company, code: company.companyCode, name: company.companyName })),
+      godowns: (lookups.godowns || []).map((godown) => ({ ...godown, code: godown.godownCode, name: godown.godownName })),
+      suppliers: lookups.suppliers || [],
+      products: products.map((product) => ({ ...product, code: product.productCode, name: product.productName })),
+    }, seriesRows, {
+      grnId: String(grnId),
+      grnReference: `${grnRecord.series || "GRN"}/${grnRecord.grnNo || ""}`,
+      allocations,
+    });
+  };
   useEffect(() => {
     if (activeSubMenu === "Purchase") {
       loadNextPurchaseVouNo(purchaseFormData.vouSer || "");
@@ -29385,6 +29714,44 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
 
 
   const pendingPurchaseDefaultSupplier = useRef(null);
+  const purchasePoReferenceInput = useRef("");
+  const purchasePoLookupSequence = useRef(0);
+  const purchasePoLookupBusy = useRef(false);
+  const [purchasePoLookupLoading, setPurchasePoLookupLoading] = useState(false);
+
+  const lookupPurchaseOrderByReference = async (reference) => {
+    const cleanReference = String(reference || "").trim();
+    if (!cleanReference || purchasePoLookupBusy.current) return;
+    const requestSequence = ++purchasePoLookupSequence.current;
+    purchasePoReferenceInput.current = cleanReference;
+    purchasePoLookupBusy.current = true;
+    setPurchasePoLookupLoading(true);
+    try {
+      const response = await secureFetch(
+        `${API_URL}/purchase-orders/by-reference/${encodeURIComponent(cleanReference)}/conversion-draft`
+      );
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok || !result?.success) {
+        throw new Error(result?.message || "Purchase Order not found.");
+      }
+      if (requestSequence !== purchasePoLookupSequence.current ||
+          purchasePoReferenceInput.current !== cleanReference) return;
+      const draft = result.draft;
+      if (!draft?.poId || !Array.isArray(draft.lines) || !draft.lines.length) {
+        throw new Error("The Purchase Order conversion draft is incomplete.");
+      }
+      await preparePurchaseOrderConversion(draft, result.record,
+        () => requestSequence === purchasePoLookupSequence.current &&
+          purchasePoReferenceInput.current === cleanReference);
+    } catch (lookupError) {
+      if (requestSequence === purchasePoLookupSequence.current) {
+        alert(lookupError.message || "Unable to load the Purchase Order.");
+      }
+    } finally {
+      purchasePoLookupBusy.current = false;
+      setPurchasePoLookupLoading(false);
+    }
+  };
 
   useEffect(() => {
     const pending = pendingPurchaseDefaultSupplier.current;
@@ -29485,6 +29852,10 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       return;
     }
 
+    if (name === "vno") {
+      purchasePoReferenceInput.current = cleanValue;
+      purchasePoLookupSequence.current += 1;
+    }
     setPurchaseFormData(prev => ({
       ...prev,
       [name]: cleanValue,
@@ -29493,6 +29864,11 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
     if (["tcbPercent", "diBc1", "diBc2", "diBc3", "rounding"].includes(name)) {
       setTimeout(() => calcPurchaseSummary(), 0);
     }
+  };
+  const handlePurchasePoReferenceKeyDown = (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    void lookupPurchaseOrderByReference(event.currentTarget.value);
   };
   const handlePurchaseKeyDown = (e, index, field) => {
     if (e.key === 'Enter') {
@@ -29862,6 +30238,128 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
     setShowBatchModal(true);
   };
 
+  const openPurchaseOrderBatchModal = async (index) => {
+    const row = purchaseItems[index] || {};
+    const productCode = String(row.productCode || row.productId || "").trim();
+    const proposedBatch = String(row.poBatchReference || "").trim();
+    const product = products.find((candidate) =>
+      String(getProductCode(candidate) || "").trim() === productCode
+    ) || null;
+    const selectedGodown = godowns.find(
+      (candidate) =>
+        candidate.name === purchaseFormData.storageLocation ||
+        candidate.godownName === purchaseFormData.storageLocation ||
+        candidate.code === purchaseFormData.storageLocation ||
+        candidate.godownCode === purchaseFormData.storageLocation
+    );
+    const gdCode =
+      selectedGodown?.code ||
+      selectedGodown?.godownCode ||
+      purchaseFormData.storageLocation ||
+      "G1";
+
+    setCurrentBatchRow(index);
+    setSelectedProductForBatch(product);
+
+    try {
+      let loadedBatches = [];
+      if (row.poLineId) {
+        const query = new URLSearchParams({
+          supplierCode: String(findPurchaseSupplier(otherAccounts, purchaseFormData.supplier)?.accountCode || "").trim(),
+          companyCode: String(purchaseFormData.company || "").trim(),
+          godownCode: String(gdCode).trim(),
+          q: productCode,
+        });
+        const response = await secureFetch(`${API_URL}/purchase-orders/product-lookup?${query}`);
+        const result = await response.json();
+        if (!response.ok || !result.success) {
+          throw new Error(result.message || "Unable to verify Purchase Order batch options.");
+        }
+        const productResult = (result.products || []).find((candidate) =>
+          String(candidate.productCode || "").trim() === productCode
+        );
+        if (!productResult) throw new Error(`Product ${productCode} is not available for the selected Purchase Order company.`);
+        loadedBatches = (productResult.batchOptions || []).map((batch) => ({
+          ...batch,
+          _id: batch.batchId || batch._id,
+          Batch: batch.batchNo || ".",
+          MRP: batch.mrp,
+          MfgDt: batch.mfgDate || "",
+          ExpDt: batch.expiryDate || "",
+          Qty: batch.stockQty || 0,
+          PRate: batch.purchaseRate,
+          SRate: batch.salesRate,
+          BoxPack: batch.boxPack,
+          InBoxPack: batch.inboxPack,
+          GDCode: gdCode,
+          ProdCode: productCode,
+        }));
+      } else {
+        const { distributorId, firmId } = getFirmSession();
+        const response = await fetch(
+          `${API_URL}/stock/batches?distributorId=${encodeURIComponent(distributorId)}&firmId=${encodeURIComponent(firmId)}&gdCode=${encodeURIComponent(gdCode)}&prodCode=${encodeURIComponent(productCode)}&includeLocked=Y`
+        );
+        const result = await response.json();
+        loadedBatches =
+          response.ok &&
+          result.success &&
+          Array.isArray(result.batches)
+            ? result.batches
+            : [];
+      }
+      const expectedMrp = Number(row.mrp || 0);
+      const matchingMrpBatches = loadedBatches.filter((batch) =>
+        Math.abs(Number(batch.MRP ?? batch.mrp ?? 0) - expectedMrp) <= 0.000001 &&
+        (!row.batchId || String(batch._id || batch.id || "") === String(row.batchId))
+      );
+
+      setExistingBatches(matchingMrpBatches);
+      setProductBatchesForSelection(matchingMrpBatches);
+      setBatchMode(matchingMrpBatches.length > 0 ? "existing" : "new");
+      setBatchForm({
+        batchNo: proposedBatch || row.batchNo || ".",
+        mfgDate: "",
+        expDate: "",
+        mrp: row.mrp || product?.mrp || product?.MRP || "",
+        purchaseRate: row.purRate || product?.purchaseRate || product?.Rate_Per_Unit || "",
+        salesRate: row.salesRate || product?.salesRate || product?.SRate || "",
+        stockQty: "0",
+        boxPack: row.boxPack || "1",
+        ratePerUnit: "1",
+        previousPurchaseRate: "",
+        quantity: row.quantity || "1",
+        isLocked: "N",
+      });
+      setShowBatchModal(true);
+    } catch (error) {
+      console.error("Purchase Order batch load error:", error);
+      setExistingBatches([]);
+      setProductBatchesForSelection([]);
+      setBatchMode("new");
+      await appAlert({
+        type: "information",
+        title: "Unable to verify batch",
+        message: error.message || "Purchase Order product and batch validation could not be completed.",
+      });
+      if (row.poLineId) return;
+      setBatchForm({
+        batchNo: proposedBatch || row.batchNo || ".",
+        mfgDate: "",
+        expDate: "",
+        mrp: row.mrp || "",
+        purchaseRate: row.purRate || "",
+        salesRate: row.salesRate || "",
+        stockQty: "0",
+        boxPack: row.boxPack || "1",
+        ratePerUnit: "1",
+        previousPurchaseRate: "",
+        quantity: row.quantity || "1",
+        isLocked: "N",
+      });
+      setShowBatchModal(true);
+    }
+  };
+
   const saveBatchDetails = () => {
     if (
       currentBatchRow === null ||
@@ -29876,6 +30374,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
 
     updatedItems[currentBatchRow] = {
       ...updatedItems[currentBatchRow],
+      ...(updatedItems[currentBatchRow].poLineId ? { batchId: "" } : {}),
 
       selectedBatch: {
         ...batchForm,
@@ -30037,6 +30536,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
               salesRate,
             },
 
+            ...(currentItem.poLineId ? { batchId: String(batch._id || batch.id || "") } : {}),
             batchNo,
 
             expDate:
@@ -30286,6 +30786,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
     updatedItems[currentBatchRow] = {
       ...currentItem,
       selectedBatch: batch,
+      ...(currentItem.poLineId ? { batchId: String(batch._id || batch.id || "") } : {}),
       batchNo: batch.Batch || ".",
       expDate: batch.ExpDt || "",
       mfgDate: batch.MfgDt || "",
@@ -30319,6 +30820,18 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
 
     return productValue !== "" && (qty > 0 || free > 0) && (rate > 0 || mrp > 0);
   };
+
+  const purchaseIsProcurementLinked = Boolean(
+    String(purchaseFormData.poId || "").trim() ||
+    String(purchaseFormData.grnId || "").trim()
+  );
+  const purchaseHasUnconfirmedBatch = purchaseIsProcurementLinked &&
+    purchaseItems.some((item) => !item.selectedBatch);
+  const purchaseModeLabel = isFormReadOnly
+    ? purchaseFormData.grnId ? "View GRN-linked Purchase" : purchaseFormData.poId ? "View PO-linked Purchase" : "View Purchase"
+    : editingPurchaseId
+      ? purchaseFormData.grnId ? "Edit GRN-linked Purchase" : purchaseFormData.poId ? "Edit PO-linked Purchase" : "Edit Purchase"
+      : purchaseFormData.grnId ? "New GRN-linked Purchase" : purchaseFormData.poId ? "New PO-linked Purchase" : "New Purchase";
 
   const savePurchase = async () => {
     try {
@@ -30365,6 +30878,10 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
           c.companyCode === purchaseFormData.company
       );
 
+      const linkedPurchase = Boolean(
+        String(purchaseFormData.poId || "").trim() ||
+        String(purchaseFormData.grnId || "").trim()
+      );
       const validItems = purchaseItems
         .filter((item) => {
           const productValue = String(
@@ -30376,16 +30893,19 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
           ).trim();
 
           const qty = parseFloat(item.quantity) || 0;
+          const freeQty = parseFloat(item.free) || 0;
           const rate = parseFloat(item.purRate) || parseFloat(item.purchaseRate) || 0;
           const mrp = parseFloat(item.mrp) || 0;
 
-          return productValue !== "" && (qty > 0 || rate > 0 || mrp > 0);
+          return productValue !== "" && (linkedPurchase
+            ? qty > 0 || freeQty > 0
+            : qty > 0 || rate > 0 || mrp > 0);
         })
         .map(({ purchaseBasicUnit, ...item }, index) => ({
           ...item,
           sr: index + 1,
           purchaseUnitBasis: undefined,
-          ...(purchaseBasicUnit && purchaseUsesUnitBasis(item.unitId ?? item.unit, purchaseBasicUnit) ? {
+          ...(purchaseBasicUnit && (purchaseFormData.poId ? purchaseUsesPoUnitBasis(item.unitId ?? item.unit, purchaseBasicUnit) : purchaseUsesUnitBasis(item.unitId ?? item.unit, purchaseBasicUnit)) ? {
             purchaseUnitBasis: purchaseFormUnitBasis(item, purchaseBasicUnit),
           } : {}),
           quantity: Number(item.quantity || item.qty || 0),
@@ -30407,9 +30927,48 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
           amount: Number(item.amount || 0),
         }));
 
+      if (linkedPurchase && !editingPurchaseId && validItems.some((item) => !item.selectedBatch)) {
+        alert("Confirm the actual inventory batch for every linked product in Batch Details before saving.");
+        return;
+      }
+
       if (validItems.length === 0) {
         alert("Please add at least one product");
         return;
+      }
+
+      const poId = String(purchaseFormData.poId || "").trim();
+      const grnId = String(purchaseFormData.grnId || "").trim();
+      let poLineAllocations;
+      if (poId) {
+        const allocationTotals = new Map();
+        try {
+          for (const item of validItems) {
+            const poLineId = String(item.poLineId || "").trim();
+            if (!poLineId) {
+              throw new Error("Every product in a Purchase Order conversion must remain linked to a Purchase Order line.");
+            }
+            const basicUnit = String(item.purchaseUnitBasis?.basicUnit || "").trim();
+            const factor = basicUnit
+              ? purchaseUnitFactor(item.unitId || item.unit, basicUnit, item)
+              : 1;
+            const paidBasicQuantity = Number(item.quantity || 0) * factor;
+            const freeBasicQuantity = Number(item.free || 0) * factor;
+            if (!Number.isFinite(paidBasicQuantity) || !Number.isFinite(freeBasicQuantity) || paidBasicQuantity + freeBasicQuantity <= 0) {
+              throw new Error("Every converted Purchase Order line requires a positive quantity.");
+            }
+            const previous = allocationTotals.get(poLineId) || { paidBasicQuantity: 0, freeBasicQuantity: 0 };
+            allocationTotals.set(poLineId, { paidBasicQuantity: previous.paidBasicQuantity + paidBasicQuantity, freeBasicQuantity: previous.freeBasicQuantity + freeBasicQuantity });
+          }
+        } catch (allocationError) {
+          alert(allocationError.message || "Purchase Order quantities could not be calculated.");
+          return;
+        }
+        poLineAllocations = [...allocationTotals].map(([poLineId, amounts]) => ({ poLineId, ...amounts }));
+        if (!Number.isInteger(Number(purchaseFormData.poRevision)) || Number(purchaseFormData.poRevision) < 1) {
+          alert("The Purchase Order revision is no longer valid. Reopen the conversion draft.");
+          return;
+        }
       }
 
       const selectedSupplier = findPurchaseSupplier(otherAccounts, purchaseFormData.supplier);
@@ -30454,6 +31013,15 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
 
         items: validItems,
         amount: Number(purchaseFormData.netAmt || 0),
+        ...(poId ? {
+          poId,
+          poRevision: Number(purchaseFormData.poRevision),
+          poLineAllocations,
+        } : {}),
+        ...(grnId ? {
+          grnId,
+          grnLineAllocations: poLineAllocations,
+        } : {}),
       };
 
       const isEditMode = Boolean(editingPurchaseId);
@@ -30462,21 +31030,35 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         ? `${API_URL}/purchase/${editingPurchaseId}`
         : `${API_URL}/purchase`;
 
-      const res = await secureFetch(url, {
-        method: isEditMode ? "PUT" : "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(purchaseData),
-      });
+      let result;
+      if (!isEditMode && poId) {
+        result = await submitPurchaseOrderConversion({
+          fetch: secureFetch,
+          apiUrl: API_URL,
+          storage: window.sessionStorage,
+          scope: [distributorId, firmId, poId],
+          body: purchaseData,
+        });
+      } else {
+        const res = await secureFetch(url, {
+          method: isEditMode ? "PUT" : "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(purchaseData),
+        });
+        result = await res.json();
+        if (!res.ok || !result.success) {
+          alert(result.message || (isEditMode ? "Purchase update failed" : "Purchase save failed"));
+          return;
+        }
+      }
 
-      const result = await res.json();
-
-      if (!res.ok || !result.success) {
+      if (!result.success) {
         alert(result.message || (isEditMode ? "Purchase update failed" : "Purchase save failed"));
         return;
       }
 
       window.dispatchEvent(new Event("erp:stock-committed"));
-      showSuccessNotice(isEditMode ? "Purchase updated successfully!" : "Purchase saved successfully!");
+      showSuccessNotice(result.message || (isEditMode ? "Purchase updated successfully!" : "Purchase saved successfully!"));
       resetDashboardFormDirty();
       /*
   * A new Purchase is sorted at the top,
@@ -30504,6 +31086,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
 
       setPurchaseItems([]);
        setEditingPurchaseId(null);
+      purchaseEntryHasUserEditsRef.current = false;
 
       setPurchaseFormData((prev) => ({
         ...prev,
@@ -30524,7 +31107,11 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         sgstAmt: 0,
         igstAmt: 0,
         netAmt: 0,
+        poId: "",
+        poRevision: "",
+        grnId: "",
       }));
+      setPurchaseSourceReferences({ po: "", grn: "" });
 
       handlePlusClick("Purchase");
       setPurchaseFormData((previous) => ({ ...previous, vouNo: result.nextVouNo || "" }));
@@ -45160,6 +45747,7 @@ if (item === "Import Data") {
         accountName: '',
         openingDate: businessDateIST(),
         accountGroup: 'INCOMES DIRECT',
+        defaultPaymentMode: '',
         bankAccountNo: '',
         ifscCode: '',
         branchName: '',
@@ -45289,8 +45877,14 @@ else if (item === 'Import Data From Desktop') {
 }
 
     else if (item === 'Purchase') {
+      setEditingPurchaseId(null);
+      purchaseEntryHasUserEditsRef.current = false;
+      setPurchaseSourceReferences({ po: "", grn: "" });
       setPurchaseItems([]);
       setPurchaseFormData({
+        poId: "",
+        poRevision: "",
+        grnId: "",
         supplier: '',
         company: '',
         storageLocation: '',
@@ -45696,8 +46290,18 @@ else if (item === 'Import Data From Desktop') {
         gstAmount +
         addLessAmount;
 
+      const roundedOriginalNetAmount =
+        Math.round(
+          (originalNetAmount + Number.EPSILON) * 100
+        ) / 100;
+
       const netAmount =
-        Math.round(originalNetAmount * 100) / 100;
+        Math.round(roundedOriginalNetAmount + Number.EPSILON);
+
+      const roundingAmount =
+        Math.round(
+          (netAmount - roundedOriginalNetAmount + Number.EPSILON) * 100
+        ) / 100;
 
       const payload = {
         distributorId,
@@ -45815,10 +46419,10 @@ else if (item === 'Import Data From Desktop') {
         ),
 
         OriginalNetAmount:
-          Math.round(originalNetAmount * 100) /
-          100,
+          roundedOriginalNetAmount,
 
         NetAmount: netAmount,
+        RoundingAmount: roundingAmount,
 
         TotalQty: validItems.reduce(
           (sum, item) =>
@@ -47800,6 +48404,7 @@ else if (item === 'Import Data From Desktop') {
       accountCode: account.accountCode || "",
       accountName: account.accountName || "",
       accountGroup: account.accountGroup || "INCOMES DIRECT",
+      defaultPaymentMode: account.defaultPaymentMode || "",
       bankAccountNo: account.bankAccountNo || "",
       ifscCode: account.ifscCode || "",
       branchName: account.branchName || account.branch || "",
@@ -49804,6 +50409,7 @@ else if (item === 'Import Data From Desktop') {
         accountName: "",
         openingDate: businessDateIST(),
         accountGroup: "INCOMES DIRECT",
+        defaultPaymentMode: "",
         bankAccountNo: "",
         ifscCode: "",
         branchName: "",
@@ -61627,12 +62233,20 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
          throw new Error(result.message || "Unable to load the complete purchase voucher.");
        }
        item = result.purchase;
+       purchaseEntryHasUserEditsRef.current = false;
+       setPurchaseSourceReferences({
+         po: result.sourceReferences?.poReference || (item.poId ? String(item.vno || "") : ""),
+         grn: result.sourceReferences?.grnReference || "",
+       });
      } catch (error) {
        console.error("Purchase edit load error:", error);
        alert(error.message || "Unable to load purchase for editing.");
        return;
      }
      setPurchaseFormData({
+        poId: String(item.poId || ''),
+        poRevision: item.poRevision ?? '',
+        grnId: String(item.grnId || ''),
         supplier: item.supplierId || item.supplierCode || item.historicalSnapshot?.supplier?.code || item.supplierName || item.partyName || item.supplier || '',
         company: item.companyId || item.companyCode || item.historicalSnapshot?.company?.code || item.company || item.companyName || '',
         storageLocation: item.godownName || item.storageLocation || item.branchName || '',
@@ -62704,6 +63318,9 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
             ".sales-billing-page, .purchase-billing-page, .compact-master-page, .debit-note-credit-style, .premium-create-load-page, .settle-premium-page, .native-feature-preview"
           );
           if (!form || form.closest(".sales-service-form, .stock-in-entry-page, .service-master-page")) return;
+          if (form.matches(".purchase-billing-page") && !event.target.matches('input[name="vno"]')) {
+            purchaseEntryHasUserEditsRef.current = true;
+          }
           markDashboardFormDirty();
         }}
         onClickCapture={(event) => {
@@ -62718,6 +63335,9 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
               !form.closest(".sales-service-form, .stock-in-entry-page, .service-master-page") &&
               /\b(add row|add product|remove|delete|clear all|add service)\b/i.test(descriptor)
             ) {
+              if (form.matches(".purchase-billing-page")) {
+                purchaseEntryHasUserEditsRef.current = true;
+              }
               markDashboardFormDirty();
             }
           }
@@ -63073,7 +63693,17 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
 
           <div className="content-body">
             {featurePreviewKey && !showDashboard && (
-              <FeaturePreview feature={featurePreviewKey} view={featurePreviewView} />
+              <FeaturePreview
+                feature={featurePreviewKey}
+                distributorId={distributorId}
+                firmId={firmId}
+                view={featurePreviewView}
+                canPrintPurchaseOrder={canPrintPurchaseOrder}
+                canExportPurchaseOrder={canExportPurchaseOrder}
+                onConvertGrnToPurchase={prepareGrnToPurchase}
+                onPurchaseOrderSaved={resetDashboardFormDirty}
+                onPreviewChangeClean={resetDashboardFormDirty}
+              />
             )}
             {activeSubMenu === "E-Invoice" && openFormFor === "E-Invoice" && (
               <EInvoiceReport onClose={() => {
@@ -65735,6 +66365,10 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
 
                                           ourBankAccount: "",
                                           bankName: "",
+                                          receiptMode: "",
+                                          paymentMode: "",
+                                          upiId: "",
+                                          transactionNo: "",
                                           chequeNo: "",
                                           chequeDate: "",
 
@@ -66258,12 +66892,20 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                         value={receiptFormData.ourBankAccount || ""}
                         onChange={(e) => {
                           const value = e.target.value;
+                          const selectedAccount = value === "cash" ? null : bankCashAccounts.find((acc) =>
+                            String(acc.accountName || acc.accountCode || "").trim() === value
+                          );
+                          const defaultMode = selectedAccount?.defaultPaymentMode || "";
+                          const existingMode = String(receiptFormData.receiptMode || receiptFormData.paymentMode || "").trim();
+                          const nextMode = value === "cash" ? "Cash" : ((!/^cash$/i.test(existingMode) && existingMode) ? existingMode : (defaultMode || "Cheque"));
 
                           setReceiptFormData({
                             ...receiptFormData,
                             ourBankAccount: value,
                             bankName: value === "cash" ? "" : value,
-                            ...(value === "cash" ? { chequeNo: "", chequeDate: "", drawerBank: "", drawerBankCode: "", micr: "" } : {}),
+                            receiptMode: nextMode,
+                            paymentMode: "",
+                            ...(nextMode === "Cash" || nextMode !== "Cheque" ? { chequeNo: "", chequeDate: "", drawerBank: "", drawerBankCode: "", micr: "" } : {}),
                           });
                         }}
                       >
@@ -66278,6 +66920,34 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       </select>
                     </div>
 
+                    {String(receiptFormData.ourBankAccount || "").toLowerCase() !== "cash" && receiptFormData.ourBankAccount && (
+                      <div className="labeled-input">
+                        <label>PAYMENT MODE</label>
+                        <select
+                          className="erp-input"
+                          value={receiptFormData.receiptMode || ""}
+                          onChange={(e) => {
+                            const mode = e.target.value;
+                            setReceiptFormData((previous) => ({
+                              ...previous,
+                              receiptMode: mode,
+                              paymentMode: "",
+                              ...(mode === "Cheque" ? {} : { chequeNo: "", chequeDate: "", drawerBank: "", drawerBankCode: "", micr: "" }),
+                            }));
+                          }}
+                        >
+                          <option value="">Select Payment Mode</option>
+                          <option value="Cheque">Cheque</option>
+                          <option value="UPI">UPI</option>
+                          <option value="NEFT">NEFT</option>
+                          <option value="RTGS">RTGS</option>
+                          <option value="IMPS">IMPS</option>
+                          <option value="Bank Transfer">Bank Transfer</option>
+                          <option value="Debit/Credit Card">Debit/Credit Card</option>
+                        </select>
+                      </div>
+                    )}
+
                     <div className="labeled-input">
                       <label>RECEIPT AMOUNT</label>
                       <input
@@ -66291,6 +66961,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       />
                     </div>
 
+                    {String(receiptFormData.receiptMode || "") === "Cheque" && (
+                    <>
                     <div className="labeled-input">
                       <label>CHEQUE NO</label>
                       <input
@@ -66361,6 +67033,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                         }
                       />
                     </div>
+                    </>
+                    )}
                   </div>
                   </div>
                   <div className="settle-receipt-footer">
@@ -75734,6 +76408,27 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       </select>
                     </div>
 
+                    {/^BANK ACCOUNTS?$/i.test(String(otherAccountForm.accountGroup || "").trim()) && (
+                      <div className="compact-field">
+                        <label>Default Payment Mode</label>
+                        <select
+                          name="defaultPaymentMode"
+                          value={otherAccountForm.defaultPaymentMode || ""}
+                          onChange={handleOtherAccountInput}
+                        >
+                          <option value="">Not Specified</option>
+                          <option value="Cash">Cash</option>
+                          <option value="Cheque">Cheque</option>
+                          <option value="UPI">UPI</option>
+                          <option value="NEFT">NEFT</option>
+                          <option value="RTGS">RTGS</option>
+                          <option value="IMPS">IMPS</option>
+                          <option value="Bank Transfer">Bank Transfer</option>
+                          <option value="Debit/Credit Card">Debit/Credit Card</option>
+                        </select>
+                      </div>
+                    )}
+
                     <div className="compact-field">
                       <label>Country</label>
                       <input
@@ -75877,7 +76572,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                         onClick={() => {
                           setEditOtherAccountId(null);
                           setOtherAccountForm({
-                            accountCode: '', accountName: '', openingDate: businessDateIST(), accountGroup: 'INCOMES DIRECT',
+                            accountCode: '', accountName: '', openingDate: businessDateIST(), accountGroup: 'INCOMES DIRECT', defaultPaymentMode: '',
                             bankAccountNo: '', ifscCode: '', branchName: '',
                             address: '', town: '', state: '', country: 'India', pinCode: '',
                             phoneNo: '', mobileNo: '', emailId: '', tinNo: '',
@@ -79119,6 +79814,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                         data-field="free"
                                         data-index={index}
                                         value={item.free}
+                                        readOnly={isFormReadOnly}
                                         onChange={(event) =>
                                           updateInvoiceItem(
                                             index,
@@ -79971,16 +80667,16 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
               activeSubMenu === "Load Transfer" &&
               renderLoadTransfer()}
             {activeSubMenu === 'Purchase' && openFormFor === 'Purchase' && (
-              <div className="purchase-billing-page purchase-invoice-compact">
+              <div className={`purchase-billing-page purchase-invoice-compact${purchaseIsProcurementLinked ? " purchase-procurement-linked" : ""}`}>
                 <div className="purchase-billing-card">
                   <header className="purchase-billing-header">
                     <div className="purchase-billing-title-wrap">
                       <h2>Purchase Invoice (Billing)</h2>
-                      <span className="purchase-billing-badge">New Purchase</span>
+                      <span className="purchase-billing-badge">{purchaseModeLabel}</span>
                     </div>
 
                     <div className="purchase-billing-header-actions">
-                      <button
+                      {!isFormReadOnly && <button
                         type="button"
                         className="purchase-header-btn purchase-header-save-invoice"
                         onClick={() => runDashboardSave(savePurchase)}
@@ -79988,7 +80684,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       >
                         <Save size={14} />
                         {dashboardSaveBusy ? "Saving..." : editingPurchaseId ? "Update" : "Save"}
-                      </button>
+                      </button>}
 
                       <button
                         type="button"
@@ -80000,6 +80696,14 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       </button>
                     </div>
                   </header>
+
+                  {purchaseIsProcurementLinked && (
+                    <div className="purchase-link-banner" role="note">
+                      <strong>{purchaseFormData.grnId ? `GRN ${purchaseSourceReferences.grn || purchaseFormData.grnId}` : `PO ${purchaseSourceReferences.po || purchaseFormData.vno || purchaseFormData.poId}`}</strong>
+                      {purchaseFormData.grnId && purchaseFormData.poId && <span>Purchase Order {purchaseSourceReferences.po || purchaseFormData.vno || purchaseFormData.poId}</span>}
+                      <span>{purchaseHasUnconfirmedBatch ? "Confirm each actual inventory batch." : "Inventory batches confirmed."} Linked product identity and source fields remain fixed; receipt quantities may be adjusted within the available allocation.</span>
+                    </div>
+                  )}
 
                   {/* Purchase Header Fields */}
                   <section className="purchase-billing-section purchase-header-section">
@@ -80026,7 +80730,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       {/* 2. Godown */}
                       <div className="labeled-input">
                         <label>Godown *</label>
-                        <select name="storageLocation" className="erp-select" value={purchaseFormData.storageLocation} onChange={handlePurchaseInputChange} required>
+                        <select name="storageLocation" className="erp-select" value={purchaseFormData.storageLocation} onChange={handlePurchaseInputChange} required disabled={purchaseIsProcurementLinked || isFormReadOnly}>
                           <option value="">Select Godown</option>
                           {godowns.map(g => <option key={g.id || g._id} value={g.name}>{g.name}</option>)}
                         </select>
@@ -80053,6 +80757,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                           value={purchaseFormData.company}
                           onChange={handlePurchaseInputChange}
                           required
+                          disabled={purchaseIsProcurementLinked || isFormReadOnly}
                         >
                           <option value="">Select Company</option>
                           <option value="MIX">MIX</option>
@@ -80071,7 +80776,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       {/* 6. Supplier */}
                       <div className="labeled-input">
                         <label>Supplier *</label>
-                        <SearchablePartySelect name="supplier" className="erp-select" value={purchaseSupplierValue(findPurchaseSupplier(otherAccounts, purchaseFormData.supplier))} onChange={handlePurchaseInputChange} required>
+                        <SearchablePartySelect name="supplier" className="erp-select" value={purchaseSupplierValue(findPurchaseSupplier(otherAccounts, purchaseFormData.supplier))} onChange={handlePurchaseInputChange} required disabled={purchaseIsProcurementLinked || isFormReadOnly}>
                           <option value="">Select Supplier</option>
                           {otherAccounts
                             .filter(acc => acc.accountGroup === 'SUNDRY CREDITORS' && acc.isActive !== false)
@@ -80096,7 +80801,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       {/* 10. PO Number (VNO) */}
                       <div className="labeled-input">
                         <label>PO Number</label>
-                        <input type="text" name="vno" className="erp-input" placeholder="Enter PO Number" value={purchaseFormData.vno} onChange={handlePurchaseInputChange} />
+                        <input type="text" name="vno" className="erp-input" placeholder="Enter PO/000125" value={purchaseFormData.vno} onChange={handlePurchaseInputChange} onKeyDown={handlePurchasePoReferenceKeyDown} readOnly={purchaseIsProcurementLinked || isFormReadOnly} />
+                        {purchasePoLookupLoading && <span role="status" className="native-preview-notice">Loading Purchase Order…</span>}
                       </div>
 
                       {/* 11. Narration */}
@@ -80127,6 +80833,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                           type="button"
                           className="billing-toolbar-button"
                           onClick={handleAddPurchaseProduct}
+                          disabled={purchaseIsProcurementLinked || isFormReadOnly}
                         >
                           <Plus size={14} />
                           Add Product
@@ -80186,6 +80893,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                     placeholder="Search product"
                                     autoComplete="off"
                                     value={item.product}
+                                    readOnly={purchaseIsProcurementLinked || isFormReadOnly}
                                     onChange={(event) => {
                                       const value = event.target.value;
 
@@ -80222,6 +80930,10 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                       );
                                     }}
                                     onFocus={(event) => {
+                                      if (purchaseIsProcurementLinked || isFormReadOnly) {
+                                        setShowPurchaseProductList(false);
+                                        return;
+                                      }
                                       setPurchaseActiveRow(index);
                                       setCurrentPurchaseProductIndex(index);
 
@@ -80251,6 +80963,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                       }
                                     }}
                                     onKeyDown={(event) => {
+                                      if (purchaseIsProcurementLinked || isFormReadOnly) return;
                                       const filteredProducts =
                                         getFilteredPurchaseProducts();
 
@@ -80339,6 +81052,18 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                       );
                                     }}
                                   />
+                                  {purchaseIsProcurementLinked && !item.selectedBatch && (
+                                    <small className="purchase-batch-confirmation">
+                                      {item.poBatchReference ? `PO batch reference: ${item.poBatchReference}. ` : "No inventory batch is confirmed. "}
+                                      <button
+                                        type="button"
+                                        onClick={() => openPurchaseOrderBatchModal(index)}
+                                        disabled={isFormReadOnly}
+                                      >
+                                        Confirm batch
+                                      </button>
+                                    </small>
+                                  )}
                                 </td>
                                 {/* =====================================================
         PURCHASE PRODUCT SEARCH DROPDOWN
@@ -80346,6 +81071,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
       ===================================================== */}
 
                                 {showPurchaseProductList &&
+                                  !purchaseIsProcurementLinked &&
+                                  !isFormReadOnly &&
                                   String(
                                     purchaseProductListFilter || ""
                                   ).trim() !== "" &&
@@ -80496,6 +81223,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                     data-purchase-index={index}
                                     className="erp-select"
                                     value={item.unitId}
+                                    disabled={purchaseIsProcurementLinked || isFormReadOnly}
                                     onChange={(e) => updatePurchaseItem(index, 'unitId', e.target.value)}
                                     onKeyDown={(e) => handlePurchaseKeyDown(e, index, 'unitId')}
                                     style={{ width: '100%' }}
@@ -80518,6 +81246,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                     data-purchase-index={index}
                                     placeholder="Qty"
                                     value={item.quantity}
+                                    readOnly={isFormReadOnly}
                                     onChange={(e) => updatePurchaseItem(index, 'quantity', e.target.value)}
                                     onKeyDown={(e) => handlePurchaseKeyDown(e, index, 'quantity')}
                                     style={{ width: '100%' }}
@@ -80798,6 +81527,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                     className="billing-row-delete-button grid-row-delete-button"
                                     aria-label={`Remove purchase product row ${index + 1}`}
                                     title="Remove Product"
+                                    disabled={purchaseIsProcurementLinked || isFormReadOnly}
                                     onClick={(event) => {
                                       event.preventDefault();
                                       event.stopPropagation();
@@ -80814,7 +81544,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       </div>
                     </div>
                     <div className="purchase-grid-footer">
-                      <button type="button" className="billing-toolbar-button" onClick={addPurchaseItem}>
+                      <button type="button" className="billing-toolbar-button" onClick={addPurchaseItem} disabled={purchaseIsProcurementLinked || isFormReadOnly}>
                         <Plus size={14} /> Add Row
                       </button>
                       <span className="purchase-grid-hint">Purchase item entry</span>
@@ -84520,7 +85250,14 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   borderBottom: '1px solid #e5e7eb'
                 }}
               >
-                <h2 style={{ margin: 0, fontSize: '18px', fontWeight: '600' }}>Batch Details</h2>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: '18px', fontWeight: '600' }}>Batch Details</h2>
+                  {purchaseItems[currentBatchRow]?.poBatchReference && (
+                    <div style={{ marginTop: '4px', fontSize: '12px', color: '#2563eb' }}>
+                      PO proposed batch reference: {purchaseItems[currentBatchRow].poBatchReference}
+                    </div>
+                  )}
+                </div>
                 <button
                   onClick={() => setShowBatchModal(false)}
                   style={{
@@ -84851,8 +85588,9 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       <label style={{ fontSize: '12px', fontWeight: '500', marginBottom: '4px', display: 'block' }}>MRP *</label>
                       <input
                         type="number"
-                        placeholder="Enter MRP"
+                        placeholder={purchaseItems[currentBatchRow]?.poLineId ? "Purchase Order MRP" : "Enter MRP"}
                         value={batchForm.mrp}
+                        readOnly={Boolean(purchaseItems[currentBatchRow]?.poLineId)}
                         onChange={(e) => {
                           const mrpValue = e.target.value;
 

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
 import { validateFinancialEnvelope } from "../financialValidation.js";
+import { authorizeLinkedPurchaseOrderConversion, authorizeLinkedPurchaseOrderMutation } from "../purchaseOrders.js";
 import { purchaseSupplierFilter } from "../purchaseSupplier.js";
 import { runRetryableTransaction } from "../transactionCommit.js";
 import { assertSalesDateAllowed } from "../generalSetupDatePolicy.js";
@@ -27,6 +28,7 @@ async function rejectedPurchase(method, missingMaster, databaseFailure = false) 
     process: { env: { NODE_ENV: "production" } },
     mongoose: { startSession: async () => session },
     ensureConnection() {}, securityRouter: { authorizeRequest() {} },
+    authorizeLinkedPurchaseOrderConversion, authorizeLinkedPurchaseOrderMutation,
     applyProductMasterTaxRates: async () => {}, validateFinancialEnvelope, purchaseSupplierFilter,
     loadFirmGeneralSetup: async () => ({}), assertSalesDateAllowed, runRetryableTransaction,
     checkInvoicePeriods: async (_req, transaction) => { assert.equal(transaction, session); },
@@ -42,7 +44,7 @@ async function rejectedPurchase(method, missingMaster, databaseFailure = false) 
   const middlewareEnd = source.indexOf("\n});", middlewareStart) + 4;
   vm.runInContext(source.slice(middlewareStart, middlewareEnd), context);
   const req = {
-    params: { id: "test-purchase" }, setTimeout() {},
+    params: { id: "test-purchase" }, get() { return undefined; }, setTimeout() {},
     body: { distributorId: "D1", firmId: "F1", vouNo: 1, supplierName: "Supplier", gdCode: "G1",
       items: [{ quantity: 1, purRate: 10, mrp: 12 }] },
   };

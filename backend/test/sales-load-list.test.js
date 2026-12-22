@@ -29,11 +29,33 @@ test("sales list filters every page and reports status counts for the filtered f
   const { salesLoadStatusCondition } = await import("../../shared/salesLoadStatus.js");
   const base = { distributorId: "D", firmId: "F", isActive: true, BillStatus: "ACTIVE" };
   const bills = [
-    ...Array.from({ length: 23 }, (_, i) => ({ ...base, BillNo: i + 1, PartyName: i === 0 ? "Alpha" : "Other", IsLoaded: false, LoadNo: null })),
+    ...Array.from({ length: 23 }, (_, i) => ({
+      ...base,
+      ...(i === 0 ? { _id: "sale-1", BillSeries: "S", NetAmount: 1250, receiptAllocated: 0 } : {}),
+      BillNo: i + 1,
+      PartyName: i === 0 ? "Alpha" : "Other",
+      IsLoaded: false,
+      LoadNo: null,
+    })),
     ...Array.from({ length: 4 }, (_, i) => ({ ...base, BillNo: i + 30, IsLoaded: true, LoadNo: 4 })),
     { ...base, BillNo: 50, isActive: false, IsBillCancelled: true, BillStatus: "CANCELLED" },
     { ...base, BillNo: 51, firmId: "OTHER", IsLoaded: false },
   ];
+  let receiptQuery;
+  const Receipt = {
+    find(filter) {
+      receiptQuery = filter;
+      return {
+        select() { return this; },
+        async lean() {
+          return [{
+            status: "POSTED",
+            receiptBills: [{ salesInvoiceId: "sale-1", nowAdjust: 500, discAmt: 0 }],
+          }];
+        },
+      };
+    },
+  };
   function checkNumericLoadNo(filter) {
     for (const [key, value] of Object.entries(filter)) {
       if (key === "LoadNo" && typeof value === "string") throw new Error("LoadNo must be numeric");
@@ -49,11 +71,23 @@ test("sales list filters every page and reports status counts for the filtered f
       return { select() { return this; }, sort() { return this; }, skip(n) { skip = n; return this; }, limit(n) { limit = n; return this; }, async lean() { return bills.filter((bill) => matches(bill, filter)).slice(skip, skip + limit); } };
     },
   };
-  vm.runInNewContext(source.slice(start, end), { app: { get: (...args) => { handler = args.at(-1); } }, ensureConnection: () => {}, securityRouter: { authorizeRequest: () => () => {} }, SalesHeader, salesLoadStatusCondition, console });
-  async function request(loadStatus, page = 1, search = "") {
+  vm.runInNewContext(source.slice(start, end), { app: { get: (...args) => { handler = args.at(-1); } }, ensureConnection: () => {}, securityRouter: { authorizeRequest: () => () => {} }, SalesHeader, Receipt, salesLoadStatusCondition, console });
+  async function request(loadStatus, page = 1, search = "", includeReceiptBalances = false) {
     let result;
     const res = { status() { return this; }, json(data) { result = data; return data; } };
-    await handler({ query: { distributorId: "D", firmId: "F", page: String(page), limit: "10", includeLoadCounts: "1", loadStatus, search }, auth: { role: "ADMIN" } }, res);
+    await handler({
+      query: {
+        distributorId: "D",
+        firmId: "F",
+        page: String(page),
+        limit: "10",
+        includeLoadCounts: "1",
+        loadStatus,
+        search,
+        ...(includeReceiptBalances ? { includeReceiptBalances: "1" } : {}),
+      },
+      auth: { role: "ADMIN", distributorId: "D", firmId: "F" },
+    }, res);
     return result;
   }
   const pending = await request("not_loaded", 3);
@@ -72,4 +106,9 @@ test("sales list filters every page and reports status counts for the filtered f
   assert.equal(textSearch.sales[0].PartyName, "Alpha");
   const numberSearch = await request("", 1, "4");
   assert.ok(numberSearch.sales.some((bill) => bill.BillNo === 4));
+  const receiptAware = await request("", 1, "", true);
+  assert.equal(receiptAware.sales[0].NetAmount, 1250);
+  assert.equal(receiptAware.sales[0].receiptPaidAmount, 500);
+  assert.equal(receiptAware.sales[0].pendingAmount, 750);
+  assert.equal(receiptQuery.status.$ne, "REVERSED");
 });

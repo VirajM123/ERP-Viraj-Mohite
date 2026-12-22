@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildPrintLoadPartyRows, buildPrintLoadProductRows, calculateLoadWeight } from "../printLoadData.js";
+import { buildPrintLoadPartyRows, buildPrintLoadProductRows, calculateLoadWeight, calculatePrintLoadTotal } from "../printLoadData.js";
 
 test("product load shows a 20-piece pack as 20 units, 20 quantity and one case", () => {
   const rows = buildPrintLoadProductRows([{ items: [{ productCode: "P", productName: "Salt", qty: 20, units: "PCS", boxPack: 20, mrp: 34, netAmount: 100 }] }]);
@@ -95,10 +95,50 @@ test("party load uses bill, area, salesman and receipt values without double-cou
   assert.deepEqual([rows[0].amount, rows[0].cash, rows[0].cheque, rows[0].upi, rows[0].pending], [500, 125, 75, 50, 250]);
 });
 
-test("party load preserves zero bill values and falls back to settlement or unpaid balance", () => {
+test("party load uses persisted zero or rounded bill values and falls back to settlement or unpaid balance", () => {
   const bills = [{ Series: "S", BillNo: 1, Amount: 100 }, { Series: "S", BillNo: 2, Amount: 0 }];
   const rows = buildPrintLoadPartyRows(bills, [{ BillSeries: "S", BillNo: 2, NetAmount: 90 }], [], [{ billSeries: "S", billNo: "1", receiptAmount: 30, receiptMode: "UPI" }]);
-  assert.deepEqual([rows[0].upi, rows[0].pending, rows[1].amount, rows[1].pending], [30, 70, 0, 0]);
+  assert.deepEqual([rows[0].upi, rows[0].pending, rows[1].amount, rows[1].pending], [30, 70, 90, 90]);
+});
+
+test("party load uses persisted rounded Sales NetAmount instead of fractional load snapshots", () => {
+  const rows = buildPrintLoadPartyRows(
+    [{ BillSeries: "S", BillNo: 1, Amount: 1250.49 }],
+    [{ BillSeries: "S", BillNo: 1, NetAmount: 1250, BillAmount: 1250.49 }],
+    [
+      { billSeries: "S", billNo: "1", receiptAmount: 500, receiptBills: [{ trnSeries: "S", trnNo: "1", nowAdjust: 500 }] },
+      { billSeries: "S", billNo: "1", receiptAmount: 100, status: "REVERSED" },
+    ],
+  );
+  assert.deepEqual([rows[0].amount, rows[0].pending], [1250, 750]);
+});
+
+test("party load applies only each invoice allocation from a shared receipt", () => {
+  const bills = [1, 2].map((BillNo) => ({ BillSeries: "S", BillNo, Amount: 1250.49 }));
+  const sales = [1, 2].map((BillNo) => ({ BillSeries: "S", BillNo, NetAmount: 1250 }));
+  const receipt = {
+    billSeries: "S", billNo: "1", receiptAmount: 800, bankCashGroup: "CASH",
+    receiptBills: [
+      { trnSeries: "S", trnNo: "1", nowAdjust: 500 },
+      { trnSeries: "S", trnNo: "2", nowAdjust: 300 },
+    ],
+  };
+  const rows = buildPrintLoadPartyRows(bills, sales, [receipt]);
+  assert.deepEqual(rows.map(({ amount, cash, pending }) => [amount, cash, pending]), [[1250, 500, 750], [1250, 300, 950]]);
+});
+
+test("print load header total uses persisted Sales amounts and preserves zero amounts", () => {
+  const total = calculatePrintLoadTotal(
+    [
+      { SalesBillId: "persisted-1", BillSeries: "S", BillNo: 1, Amount: 1000.49 },
+      { BillSeries: "S", BillNo: 2, Amount: 1000.25 },
+    ],
+    [
+      { _id: "persisted-1", BillSeries: "S", BillNo: 1, NetAmount: 1000 },
+      { BillSeries: "S", BillNo: 2, NetAmount: 0, BillAmount: 1000.25 },
+    ],
+  );
+  assert.equal(total, 1000);
 });
 
 test("historical load weight uses the saved basis and pack after the master changes", () => {
