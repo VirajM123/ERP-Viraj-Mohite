@@ -3052,28 +3052,38 @@ salesHeaderSchema.index(
 const SalesHeader = mongoose.model("T_Sal_Header", salesHeaderSchema);
 
 const resolveRoundOffAccount = async ({ distributorId, firmId, session }) => {
-  const accounts = await ChartAccount.find({
+  const accounts = await OtherAccount.find({
     distributorId,
     firmId,
-    isActive: { $ne: false },
+    accountGroup: /^\s*expenses\s+indirect\s*$/i,
     $or: [
-      { postingRole: "ROUND_OFF" },
       { accountCode: { $in: ["ROUND_OFF", "ROUNDING", "ROUNDOFF"] } },
       { accountName: { $regex: /^round\s*(off|ing)$/i } },
     ],
-  }).session(session).lean();
-  const accountCodes = [...new Set(accounts.map((account) => String(account.accountCode || "").trim()).filter(Boolean))];
-  if (!accountCodes.length) {
+  }).session(session).select("accountCode isActive").lean();
+  const activeAccounts = accounts.filter((account) => account.isActive !== false);
+  if (!activeAccounts.length && accounts.length) {
     throw Object.assign(new Error(
-      "Round Off accounting is not configured. Map an existing Round Off ledger account before saving a rounded transaction."
+      "The Round Off account is inactive. Activate the existing Round Off account in Account Master before saving a rounded transaction."
     ), { statusCode: 422 });
   }
-  if (accountCodes.length > 1) {
+  if (!activeAccounts.length) {
     throw Object.assign(new Error(
-      "More than one Round Off ledger is configured. Keep exactly one active Round Off account for this firm."
+      "No active Round Off account was found in the Expenses Indirect group in Account Master for this firm."
     ), { statusCode: 422 });
   }
-  return accountCodes[0];
+  if (activeAccounts.length > 1) {
+    throw Object.assign(new Error(
+      "More than one active Round Off ledger exists. Keep exactly one active Round Off account in the Expenses Indirect group for this firm."
+    ), { statusCode: 422 });
+  }
+  const accountCode = String(activeAccounts[0].accountCode || "").trim();
+  if (!accountCode) {
+    throw Object.assign(new Error(
+      "The active Round Off account has no account code. Correct it in Account Master before saving a rounded transaction."
+    ), { statusCode: 422 });
+  }
+  return accountCode;
 };
 
 const salesSaveOperationSchema = new mongoose.Schema(

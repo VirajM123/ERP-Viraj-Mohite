@@ -16,10 +16,7 @@ test("sales bill and credit note ledger", { timeout: 120000 }, async (t) => {
     await put("Mas_Product", { productCode: "X", productName: "Product", companyCode: "C", basicUnit: "PCS", boxPack: 1, gst: 18 });
     await put("Mas_Stock", { GDCode: "G1", ProdCode: "X", Batch: "B1", MRP: 200, Qty: 500, SRate: 157.33, PRate: 80, IsLocked: "N", BoxPack: 1, InBoxPack: 1 });
     await d.collection("Inv_StockMovement").insertOne({ ...a, sourceType: "OPENING_STOCK", sourceId: "X", godown: "G1", productCode: "X", batch: "B1", mrp: 200, quantityIn: 500, quantityOut: 0, movementDate: "2026-04-01" });
-    await d.collection("Acc_ChartOfAccounts").insertOne({
-      ...a, accountCode: "ROUND_OFF", accountName: "Round Off", accountType: "EXPENSE",
-      normalSide: "DEBIT", cashBankType: "NONE", taxControlType: "NONE", postingRole: "ROUND_OFF", isActive: true,
-    });
+    await put("Mas_OtherAccount", { accountCode: "ROUND_OFF", accountName: "Round Off", accountGroup: "Expenses Indirect" });
     await d.collection("Acc_PeriodControl").insertOne(periodControl(a));
   } });
   const { db } = api; const journals = db.collection("Acc_Journal");
