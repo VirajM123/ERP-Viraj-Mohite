@@ -1,5 +1,8 @@
 import { isBoxLikeSalesUnit, salesLineQuantities } from "../shared/salesBillingRules.js";
 import { purchaseUnitFactor } from "../shared/purchaseUnits.js";
+import { nearestWholeRupee, roundMoney, wholeRupeeRounding } from "../shared/moneyRounding.js";
+
+export { roundMoney, wholeRupeeRounding };
 
 const number = (value, label, negative = false) => {
   const result = Number(value ?? 0);
@@ -11,7 +14,31 @@ const percent = (value, label) => {
   if (result > 100) throw new Error(`${label} cannot exceed 100`);
   return result;
 };
-export const roundMoney = (value) => Math.round((Number(value) + Number.EPSILON) * 100) / 100;
+/** Sales bill totals in whole rupees; the taxes and lines are not changed. A bill
+ * already received in full at its exact amount keeps that amount. */
+export const wholeRupeeSale = (sale, creditNoteAmount = 0, received = 0) => {
+  const creditNote = roundMoney(creditNoteAmount || 0);
+  const exact = roundMoney(Math.max(0, sale.OriginalNetAmount - creditNote));
+  const net = creditNote > 0
+    ? nearestWholeRupee(exact)
+    : roundMoney(exact + wholeRupeeRounding(exact));
+  if (Number(received) > net && Number(received) <= exact) return sale;
+  const rounding = roundMoney(net - exact);
+  return {
+    ...sale,
+    OriginalNetAmount: roundMoney(net + creditNote),
+    NetAmount: net,
+    RoundingAmount: rounding,
+    Rounding: rounding,
+  };
+};
+
+/** Credit note total in whole rupees. Rounding up never exceeds the bill balance. */
+export const wholeRupeeCreditNote = (amount, billBalance) => {
+  const net = roundMoney(amount + wholeRupeeRounding(amount));
+  const balance = roundMoney(billBalance ?? 0);
+  return balance > 0 && net > balance && amount < balance + 1 ? balance : net;
+};
 
 const taxableBase = ({ gross, tpr, scheme, star, cash }, mode) => {
   switch (String(mode || "GROSS_AMOUNT").toUpperCase()) {
@@ -76,11 +103,11 @@ export const calculateSalesFinancials = (body, rows, { vatMode = "GROSS_AMOUNT",
   const display = number(body.DisplayAmount || 0, "Display amount"), coupon = number(body.CouponAmount || 0, "Coupon amount");
   const addLess = number(body.AddLessAmount || 0, "Add/Less amount", true), creditNote = number(body.CreditNoteAmount || 0, "Credit note amount");
   const originalNet = roundMoney(items.reduce((sum, item) => sum + item.commercialNet, 0) + totals.cgst + totals.sgst + totals.igst - display - coupon + addLess);
-  if (creditNote > originalNet) throw new Error("Credit note amount cannot exceed invoice value");
-  return { items, GrossAmount: totals.gross, TPRAmount: totals.tpr, SchemeAmount: totals.scheme, StarDiscountAmount: totals.star, CashDiscountAmount: totals.cash, TaxableValue: totals.taxable, CGSTAmount: totals.cgst, SGSTAmount: totals.sgst, IGSTAmount: totals.igst, OriginalNetAmount: originalNet, NetAmount: roundMoney(originalNet - creditNote), TotalQty: totals.qty, TotalFreeQty: totals.free, TotalItems: items.length };
+  if (creditNote > Math.max(originalNet, Math.round(originalNet))) throw new Error("Credit note amount cannot exceed invoice value");
+  return { items, GrossAmount: totals.gross, TPRAmount: totals.tpr, SchemeAmount: totals.scheme, StarDiscountAmount: totals.star, CashDiscountAmount: totals.cash, TaxableValue: totals.taxable, CGSTAmount: totals.cgst, SGSTAmount: totals.sgst, IGSTAmount: totals.igst, OriginalNetAmount: originalNet, NetAmount: roundMoney(Math.max(0, originalNet - creditNote)), TotalQty: totals.qty, TotalFreeQty: totals.free, TotalItems: items.length };
 };
 
-export const calculatePurchaseFinancials = (body, rows, { purchaseUnitConversion = false } = {}) => {
+export const calculatePurchaseFinancials = (body, rows, { purchaseUnitConversion = false, paidAmount = 0 } = {}) => {
   if (!Array.isArray(rows) || !rows.length) throw new Error("At least one product is required");
   const igstMode = ["Y", "YES", "TRUE", "1"].includes(String(body.isIgst || "").toUpperCase());
   const totals = { mrp: 0, gross: 0, taxable: 0, cgst: 0, sgst: 0, igst: 0, amount: 0 };
@@ -150,7 +177,13 @@ export const calculatePurchaseFinancials = (body, rows, { purchaseUnitConversion
   });
   const di1 = number(body.diBc1 || 0, "DI/BC 1"), di2 = number(body.diBc2 || 0, "DI/BC 2"), di3 = number(body.diBc3 || 0, "DI/BC 3");
   const tcbAmount = roundMoney(totals.amount * percent(body.tcbPercent || 0, "TCB percent") / 100), qbtAmt = roundMoney(totals.amount - di1 - di2 + tcbAmount);
-  return { items, mrpTotal: totals.mrp, grossAmount: totals.gross, taxableAmount: totals.taxable, cgstAmt: totals.cgst, sgstAmt: totals.sgst, igstAmt: totals.igst, tcbAmount, qbtAmt, netAmt: roundMoney(Math.max(0, qbtAmt - di3 + number(body.rounding || 0, "Rounding", true))) };
+  const result = { items, mrpTotal: totals.mrp, grossAmount: totals.gross, taxableAmount: totals.taxable, cgstAmt: totals.cgst, sgstAmt: totals.sgst, igstAmt: totals.igst, tcbAmount, qbtAmt, netAmt: roundMoney(Math.max(0, qbtAmt - di3 + number(body.rounding || 0, "Rounding", true))) };
+  // The Purchase form asks for a whole-rupee total. Other callers and imports keep
+  // the rounding they send, and a bill already paid at its exact amount keeps it.
+  if (body.autoRounding !== true || body._desktopImport === true) return result;
+  const exact = roundMoney(qbtAmt - di3), rounding = wholeRupeeRounding(exact, body.rounding);
+  const netAmt = roundMoney(Math.max(0, exact + rounding));
+  return Number(paidAmount) > netAmt && Number(paidAmount) <= result.netAmt ? result : { ...result, rounding, netAmt };
 };
 
 export const validateFinancialEnvelope = (body, items, options = {}) => options.type === "purchase" ? calculatePurchaseFinancials(body, items, options) : calculateSalesFinancials(body, items, options);

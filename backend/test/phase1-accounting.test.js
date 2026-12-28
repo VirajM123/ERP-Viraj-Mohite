@@ -108,6 +108,8 @@ for (const [label, invalid] of [
   memory(t); await assert.rejects(postBalancedJournal({ ...tenant, lines: invalid }));
 });
 async function report(t, name, fixture, query = {}) {
+  // No cash or bank account in Account Master: every recorded code stands for itself.
+  t.mock.method(mongoose.connection, 'collection', () => ({ find: () => ({ toArray: async () => [] }) }));
   t.mock.method(Journal, 'find', filter => ({ sort() { return this; }, lean: async () => fixture.filter(e => !filter.documentDate?.$gte || e.documentDate >= filter.documentDate.$gte) }));
   t.mock.method(ChartAccount, 'find', () => ({ lean: async () => fixture.flatMap(entry => entry.lines.map(line => ({
     accountCode: line.accountCode, accountName: line.accountCode,

@@ -2248,3 +2248,2169 @@
     flex-wrap: wrap;
   }
 }
+.physical-count-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px;
+}
+.physical-count-line {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) minmax(180px, 1fr);
+  gap: 8px;
+  align-items: end;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  padding: 8px;
+  background: #fff;
+}
+.physical-count-line label {
+  display: grid;
+  gap: 4px;
+  color: #475569;
+  font-size: 12px;
+}
+@media (max-width: 900px) {
+  .physical-count-grid,
+  .physical-count-line {
+    grid-template-columns: 1fr;
+  }
+}
+.stock-reorder-page .purchase-header-grid {
+  grid-template-columns: minmax(170px, 220px) minmax(170px, 220px) minmax(220px, 1fr) auto;
+  gap: 8px 10px;
+  margin: 6px 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  align-items: end;
+}
+.stock-reorder-page .stock-reorder-apply {
+  width: auto;
+  min-width: 108px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 12px;
+  white-space: nowrap;
+}
+.stock-reorder-page .stock-reorder-filters .labeled-input { min-width: 0; }
+.stock-reorder-page .purchase-header-grid .erp-input,
+.stock-reorder-page .purchase-header-grid .erp-select,
+.stock-reconciliation-entry-page .purchase-header-grid .erp-input,
+.stock-reconciliation-entry-page .purchase-header-grid .erp-select {
+  height: 32px;
+  min-height: 32px;
+  font-size: 12px;
+}
+.stock-reconciliation-entry-page {
+  gap: 7px;
+  padding: 6px 10px 10px;
+}
+.stock-reconciliation-entry-page .purchase-header-grid {
+  grid-template-columns: repeat(4, minmax(140px, 1fr));
+  gap: 7px 10px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.stock-reconciliation-entry-page .labeled-input {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.stock-reconciliation-entry-page .labeled-input > span,
+.stock-reconciliation-entry-page .labeled-input > label {
+  min-height: 14px;
+  color: #334155;
+  font-size: 12px;
+  line-height: 14px;
+  font-weight: 600;
+}
+.stock-reconciliation-entry-page .native-entry-footer {
+  min-height: 42px;
+  padding: 6px 10px;
+  border: 1px solid #dde6f2;
+  border-radius: 6px;
+  background: #fff;
+}
+.stock-reconciliation-grid-scroll {
+  height: calc(100vh - 285px);
+  max-height: calc(100vh - 285px);
+  min-height: 190px;
+  overflow: auto;
+  border: 1px solid #d6e2f3;
+  border-radius: 6px;
+  background: #fff;
+}
+.stock-reconciliation-grid {
+  width: 100%;
+  min-width: 1120px;
+  border-collapse: collapse;
+  table-layout: fixed;
+  color: #334155;
+  font-size: 12px;
+}
+.stock-reconciliation-grid th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 32px;
+  padding: 5px 8px;
+  border-right: 1px solid #dce9fb;
+  border-bottom: 1px solid #dce9fb;
+  background: #0759eb;
+  color: #fff;
+  font-size: 11px;
+  text-align: left;
+}
+.stock-reconciliation-grid td {
+  height: 38px;
+  padding: 4px 7px;
+  border-right: 1px solid #edf1f6;
+  border-bottom: 1px solid #edf1f6;
+  vertical-align: middle;
+}
+.stock-reconciliation-grid .sr-col { width: 48px; text-align: center; }
+.stock-reconciliation-grid th:nth-child(2),
+.stock-reconciliation-grid td:nth-child(2) { width: 110px; }
+.stock-reconciliation-grid th:nth-child(3),
+.stock-reconciliation-grid td:nth-child(3) { width: 240px; }
+.stock-reconciliation-grid th:nth-child(4),
+.stock-reconciliation-grid td:nth-child(4) { width: 100px; }
+.stock-reconciliation-grid th:nth-child(5),
+.stock-reconciliation-grid td:nth-child(5) { width: 82px; }
+.stock-reconciliation-grid th:nth-child(6),
+.stock-reconciliation-grid td:nth-child(6) { width: 80px; }
+.stock-reconciliation-grid th:nth-child(7),
+.stock-reconciliation-grid td:nth-child(7),
+.stock-reconciliation-grid th:nth-child(8),
+.stock-reconciliation-grid td:nth-child(8),
+.stock-reconciliation-grid th:nth-child(9),
+.stock-reconciliation-grid td:nth-child(9) { width: 100px; }
+.stock-reconciliation-grid th:nth-child(10),
+.stock-reconciliation-grid td:nth-child(10) { width: 130px; }
+.stock-reconciliation-grid th:nth-child(11),
+.stock-reconciliation-grid td:nth-child(11) { width: 180px; }
+.stock-reconciliation-grid .numeric-col { text-align: right; font-variant-numeric: tabular-nums; }
+.stock-reconciliation-grid .product-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stock-reconciliation-grid td.excess { color: #15803d; font-weight: 700; }
+.stock-reconciliation-grid td.shortage { color: #b91c1c; font-weight: 700; }
+.reconciliation-physical-input,
+.reconciliation-reason-input {
+  width: 100%;
+  height: 30px;
+  min-width: 0;
+  border: 1px solid #cbd7e7;
+  border-radius: 5px;
+  background: #fff;
+  color: #172554;
+  padding: 0 7px;
+  box-sizing: border-box;
+  font-size: 12px;
+}
+.reconciliation-physical-input { text-align: right; }
+.reconciliation-physical-input:focus,
+.reconciliation-reason-input:focus {
+  outline: 2px solid rgba(36,84,154,.12);
+  border-color: #24549a;
+}
+.stock-reconciliation-entry-page .native-summary {
+  min-height: 44px;
+}
+.stock-reconciliation-list-page .native-grid-card,
+.stock-reorder-page .native-grid-card {
+  min-height: 260px;
+}
+.stock-reconciliation-entry-page .native-grid-card {
+  min-height: 220px;
+}
+@media (max-width: 1050px) {
+  .stock-reorder-page .purchase-header-grid,
+  .stock-reconciliation-entry-page .purchase-header-grid {
+    grid-template-columns: repeat(2, minmax(180px, 1fr));
+  }
+}
+@media (max-width: 620px) {
+  .stock-reorder-page .purchase-header-grid,
+  .stock-reconciliation-entry-page .purchase-header-grid {
+    grid-template-columns: 1fr;
+  }
+  .stock-reconciliation-grid-scroll {
+    max-height: calc(100vh - 420px);
+  }
+  .stock-reconciliation-entry-page {
+    height: calc(100vh - 96px);
+    min-height: 480px;
+  }
+  .stock-reconciliation-grid-pagination {
+    justify-content: flex-start;
+    flex-wrap: wrap;
+  }
+}
+
+.stock-reconciliation-section-heading {
+  min-height: 30px;
+  display: flex;
+  align-items: center;
+  margin: 0;
+  padding: 0 10px;
+  border: 1px solid #cfe1ff;
+  border-radius: 5px 5px 0 0;
+  background: #edf5ff;
+  color: #18304f;
+}
+.stock-reconciliation-section-heading h3 {
+  margin: 0;
+  font-size: 13px;
+  line-height: 30px;
+  font-weight: 700;
+}
+.stock-reconciliation-summary-section,
+.stock-reconciliation-entry-section {
+  border: 1px solid #dbe6f5;
+  border-radius: 6px;
+  background: #fff;
+  overflow: hidden;
+}
+.stock-reconciliation-summary-section .native-summary,
+.stock-reconciliation-entry-section .stock-reconciliation-grid-scroll {
+  border: 0;
+  border-radius: 0;
+}
+.stock-reconciliation-empty {
+  height: 96px !important;
+  color: #64748b;
+  text-align: center !important;
+  font-size: 12px;
+}
+.stock-import-preview {
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 7px 10px;
+  border: 1px solid #d7e3f3;
+  border-radius: 6px;
+  background: #f8fbff;
+  color: #526580;
+  font-size: 11px;
+}
+.stock-import-preview strong {
+  color: #18304f;
+}
+
+/* Strict Stock Management reconciliation layout: reuse GRN/Purchase transaction classes. */
+.stock-reconciliation-entry-page {
+  min-height: 0;
+  padding: 8px 10px 10px;
+  background: #f8fafc;
+}
+.stock-reconciliation-entry-page > .purchase-billing-card {
+  width: 100%;
+  min-height: 0;
+  border: 1px solid #dbe6f5;
+  border-radius: 4px;
+  background: #fff;
+  box-shadow: none;
+  overflow: hidden;
+}
+.stock-reconciliation-entry-page .purchase-billing-header {
+  min-height: 44px;
+  height: 44px;
+  padding: 5px 10px;
+  border-bottom: 1px solid #dfe7f2;
+}
+.stock-reconciliation-entry-page .purchase-billing-header-actions .native-btn {
+  height: 32px;
+  min-height: 32px;
+  border-radius: 4px;
+  font-size: 12px;
+  box-shadow: none;
+}
+.stock-reconciliation-entry-page .native-tabs {
+  height: 34px;
+  flex: 0 0 34px;
+  border-bottom: 1px solid #dfe7f1;
+  background: #fff;
+}
+.stock-reconciliation-header-section {
+  margin: 0;
+  padding: 0 10px 7px;
+  border: 0;
+  border-bottom: 1px solid #edf1f6;
+  border-radius: 0;
+  box-shadow: none;
+}
+.stock-reconciliation-header-section .purchase-section-heading {
+  min-height: 28px;
+  height: 28px;
+  margin: 0 -10px 6px;
+  background: #eaf2ff;
+  border: 1px solid #dbe7f8;
+  border-radius: 4px;
+}
+.stock-reconciliation-header-section .purchase-section-title h3 {
+  font-size: 13px;
+  line-height: 28px;
+}
+.stock-reconciliation-header-grid {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 6px 8px;
+  margin: 0;
+  padding: 0;
+}
+.stock-reconciliation-header-grid .labeled-input {
+  min-width: 0;
+  gap: 2px;
+}
+.stock-reconciliation-header-grid .labeled-input > span,
+.stock-reconciliation-header-grid .labeled-input > label {
+  min-height: 14px;
+  height: 14px;
+  color: #334155;
+  font-size: 12px;
+  line-height: 14px;
+  font-weight: 600;
+}
+.stock-reconciliation-header-grid .erp-input,
+.stock-reconciliation-header-grid .erp-select {
+  height: 32px;
+  min-height: 32px;
+  max-height: 32px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+.stock-reconciliation-header-grid .grn-narration-field,
+.stock-reconciliation-header-grid .labeled-input.grn-narration-field {
+  grid-column: span 2;
+}
+.stock-reconciliation-entry-section {
+  margin: 0;
+  border: 0;
+  border-bottom: 1px solid #edf1f6;
+  border-radius: 0;
+  overflow: hidden;
+}
+.stock-reconciliation-entry-section > .stock-reconciliation-section-heading {
+  min-height: 28px;
+  height: 28px;
+  margin: 0 10px 6px;
+  padding: 0 8px;
+  border: 1px solid #dbe7f8;
+  border-radius: 4px;
+  background: #eaf2ff;
+}
+.stock-reconciliation-entry-section > .stock-reconciliation-section-heading h3 {
+  margin: 0;
+  color: #18304f;
+  font-size: 13px;
+  line-height: 26px;
+}
+.stock-reconciliation-product-toolbar {
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  background: #fff;
+}
+.stock-reconciliation-product-toolbar .billing-toolbar-button {
+  height: 28px;
+  min-height: 28px;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  background: #fff;
+  color: #314464;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.stock-reconciliation-product-toolbar .billing-toolbar-button:not(:disabled):first-child {
+  border-color: #24549a;
+  background: #24549a;
+  color: #fff;
+}
+.stock-reconciliation-grid-scroll {
+  min-height: 190px;
+  max-height: 290px;
+  margin: 0 10px 8px;
+  border: 1px solid #d5e1f1;
+  border-radius: 4px;
+  box-shadow: none;
+}
+.stock-reconciliation-entry-page .purchase-section-title {
+  display: flex;
+  align-items: center;
+}
+.stock-reconciliation-entry-page .purchase-section-dot {
+  flex: 0 0 14px;
+}
+.stock-reconciliation-entry-page .stock-reconciliation-grid th {
+  height: 28px;
+  background: #2059df;
+  border-color: #3970e4;
+  font-size: 10px;
+  line-height: 11px;
+  padding: 3px 5px;
+}
+.stock-reconciliation-grid th {
+  height: 30px;
+  background: #0759eb;
+  border-color: #377bec;
+  font-size: 11px;
+  line-height: 30px;
+  padding: 0 8px;
+}
+.stock-reconciliation-grid td {
+  height: 38px;
+  padding: 4px 7px;
+  font-size: 12px;
+}
+.stock-reconciliation-grid-empty,
+.stock-reconciliation-empty {
+  height: 96px !important;
+  color: #64748b;
+  text-align: center !important;
+  font-size: 12px;
+  font-style: italic;
+}
+.stock-reconciliation-summary-section {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  overflow: hidden;
+}
+.stock-reconciliation-summary-section .purchase-section-heading {
+  min-height: 28px;
+  height: 28px;
+  margin: 0;
+  background: #eaf2ff;
+  border: 1px solid #dbe7f8;
+  border-radius: 4px;
+}
+.stock-reconciliation-summary-section .purchase-section-title h3 {
+  font-size: 13px;
+  line-height: 28px;
+}
+.stock-reconciliation-summary-section .native-summary {
+  min-height: 48px;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+.stock-reconciliation-summary-section .native-summary-item {
+  padding: 6px 8px;
+}
+
+.stock-reconciliation-entry-page {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 132px);
+  min-height: 520px;
+}
+
+.stock-reconciliation-entry-page > .purchase-billing-card {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.stock-reconciliation-entry-page .purchase-billing-header,
+.stock-reconciliation-entry-page .native-tabs,
+.stock-reconciliation-entry-page .stock-reconciliation-header-section {
+  flex: 0 0 auto;
+}
+
+.stock-reconciliation-selection-summary {
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 4px 8px;
+  color: #475569;
+  font-size: 12px;
+}
+
+.stock-reconciliation-selection-summary strong {
+  color: #18304f;
+}
+
+.stock-reconciliation-selection-summary .native-btn {
+  height: 28px;
+  min-height: 28px;
+  margin-left: auto;
+  padding: 0 9px;
+  font-size: 11px;
+}
+
+.stock-reconciliation-entry-section {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.stock-reconciliation-entry-section > .stock-reconciliation-section-heading,
+.stock-reconciliation-entry-section > .stock-reconciliation-product-toolbar,
+.stock-reconciliation-entry-section > .stock-reconciliation-grid-pagination {
+  flex: 0 0 auto;
+}
+
+.stock-reconciliation-entry-section .stock-reconciliation-grid-scroll {
+  flex: 1 1 auto;
+  min-height: 180px;
+  max-height: none;
+  overflow: auto;
+}
+
+.stock-reconciliation-grid-pagination {
+  min-height: 38px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  margin: 0 10px 7px;
+  color: #526580;
+  font-size: 11px;
+}
+
+.stock-reconciliation-grid-pagination label,
+.stock-reconciliation-grid-pagination > div {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.stock-reconciliation-grid-pagination select {
+  height: 28px;
+  border: 1px solid #cbd7e7;
+  border-radius: 4px;
+  background: #fff;
+  color: #18304f;
+  padding: 0 6px;
+}
+
+.stock-reconciliation-grid-pagination .native-btn {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+.stock-reorder-page > .purchase-billing-card {
+  min-height: 0;
+  border: 1px solid #dbe6f5;
+  border-radius: 4px;
+  background: #fff;
+  box-shadow: none;
+  overflow: hidden;
+}
+
+.stock-reorder-page .purchase-billing-header {
+  min-height: 44px;
+  height: 44px;
+  padding: 5px 10px;
+  border-bottom: 1px solid #dfe7f2;
+}
+
+.stock-reorder-page .purchase-billing-header-actions .native-btn {
+  height: 32px;
+  min-height: 32px;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 32px;
+  box-shadow: none;
+}
+
+.stock-reorder-page .purchase-billing-section {
+  margin: 0;
+  border: 0;
+  border-bottom: 1px solid #edf1f6;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.stock-reorder-page .purchase-section-heading {
+  min-height: 28px;
+  height: 28px;
+  margin: 0;
+  padding: 0 10px;
+  border: 0;
+  border-bottom: 1px solid #dbe8f8;
+  border-radius: 0;
+  background: #edf5ff;
+}
+
+.stock-reorder-page .purchase-section-title h3 {
+  font-size: 13px;
+  line-height: 28px;
+}
+
+.stock-reorder-filters {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px 8px;
+  margin: 0;
+  padding: 7px 10px;
+}
+
+.stock-reorder-filters .labeled-input {
+  min-width: 0;
+  gap: 2px;
+}
+
+.stock-reorder-filters .erp-select,
+.stock-reorder-filters .erp-input {
+  height: 32px;
+  min-height: 32px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+.stock-reorder-filters .stock-reorder-apply {
+  align-self: end;
+  height: 32px;
+  min-height: 32px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+.stock-reconciliation-entry-page .native-grid th {
+  box-sizing: border-box !important;
+  height: 28px !important;
+  padding: 0 8px !important;
+  background: #0759eb !important;
+  color: #fff !important;
+  border-color: #377bec;
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 700;
+}
+
+.stock-reconciliation-entry-page .native-grid td {
+  box-sizing: border-box !important;
+  height: 38px !important;
+  padding: 3px 8px !important;
+  font-size: 12px;
+}
+
+.stock-reconciliation-entry-page .native-grid tbody tr {
+  height: 38px !important;
+}
+
+/* Exact ERP shell for Stock Management list and planning screens. */
+.stock-reorder-page > .purchase-billing-card,
+.stock-reconciliation-list-page {
+  font-family: Inter, sans-serif;
+  border: 1px solid #dbe6f5;
+  border-radius: 4px;
+  background: #fff;
+  box-shadow: none;
+  overflow: hidden;
+}
+
+.stock-reorder-page .ts-sales-page-header,
+.stock-reconciliation-list-page .ts-sales-page-header {
+  min-height: 44px;
+  height: 44px;
+  align-items: center;
+  padding: 5px 10px;
+  border-bottom: 1px solid #dfe7f2;
+  background: #fff;
+  box-sizing: border-box;
+}
+
+.stock-reorder-page .ts-sales-page-header h1,
+.stock-reconciliation-list-page .ts-sales-page-header h1 {
+  margin: 0;
+  color: #172554;
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 700;
+}
+
+.stock-reorder-page .ts-sales-page-header p,
+.stock-reconciliation-list-page .ts-sales-page-header p {
+  display: none;
+}
+
+.stock-reorder-page .ts-sales-page-actions button,
+.stock-reconciliation-list-page .ts-sales-page-actions button {
+  height: 32px;
+  min-height: 32px;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 32px;
+  box-shadow: none;
+}
+
+@media (max-width: 1050px) {
+  .stock-reconciliation-header-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .stock-reconciliation-header-grid .grn-narration-field,
+  .stock-reconciliation-header-grid .labeled-input.grn-narration-field {
+    grid-column: span 3;
+  }
+}
+@media (max-width: 620px) {
+  .stock-reconciliation-header-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .stock-reconciliation-header-grid .grn-narration-field,
+  .stock-reconciliation-header-grid .labeled-input.grn-narration-field {
+    grid-column: span 2;
+  }
+}
+
+/* Keep all Stock Management sections and grids on the compact PO/GRN rhythm. */
+.stock-reconciliation-entry-page .stock-reconciliation-header-section,
+.stock-reconciliation-entry-page .stock-reconciliation-entry-section,
+.stock-reconciliation-entry-page .stock-reconciliation-summary-section {
+  padding: 6px 12px 8px !important;
+}
+
+.stock-reconciliation-entry-page .purchase-section-heading,
+.stock-reconciliation-entry-page .stock-reconciliation-section-heading,
+.stock-reorder-page .purchase-section-heading {
+  box-sizing: border-box;
+  min-height: 24px !important;
+  height: 24px !important;
+  margin: 0 0 5px !important;
+  padding: 2px 8px !important;
+  border: 0 !important;
+  border-radius: 5px !important;
+  background: #dce8fb !important;
+}
+
+.stock-reconciliation-entry-page .purchase-section-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.stock-reconciliation-entry-page .purchase-section-title h3,
+.stock-reconciliation-entry-page .stock-reconciliation-section-heading h3,
+.stock-reorder-page .purchase-section-title h3 {
+  margin: 0;
+  color: #071b52;
+  font-size: 12px !important;
+  line-height: 16px !important;
+  font-weight: 700;
+}
+
+.stock-reconciliation-entry-page .purchase-section-dot,
+.stock-reorder-page .purchase-section-dot {
+  box-sizing: border-box;
+  display: inline-block !important;
+  flex: 0 0 16px !important;
+  width: 16px !important;
+  min-width: 16px !important;
+  height: 16px !important;
+  min-height: 16px !important;
+  margin: 0 5px 0 0 !important;
+  border-radius: 50% !important;
+  background: #3b82f6 !important;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.1) !important;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-product-toolbar {
+  min-height: 33px;
+  height: auto;
+  gap: 6px;
+  margin: 0 0 5px;
+  padding: 0;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-product-toolbar .billing-toolbar-button {
+  box-sizing: border-box;
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 12px !important;
+  border: 1px solid #cbd5e1 !important;
+  border-radius: 4px !important;
+  background: #fff !important;
+  color: #24549a !important;
+  font: 700 12px Inter, "Segoe UI", sans-serif !important;
+}
+
+.stock-reconciliation-grid-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-left: auto;
+}
+
+.stock-reconciliation-grid-search,
+.stock-reconciliation-grid-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  box-sizing: border-box;
+  border: 1px solid #cbd7e7;
+  border-radius: 4px;
+  background: #fff;
+  color: #526580;
+  font-size: 11px;
+}
+
+.stock-reconciliation-grid-search {
+  width: min(240px, 26vw);
+  padding: 0 7px;
+}
+
+.stock-reconciliation-grid-search input {
+  width: 100%;
+  min-width: 0;
+  height: 26px;
+  border: 0;
+  outline: 0;
+  color: #18304f;
+}
+
+.stock-reconciliation-grid-sort {
+  padding: 0 6px;
+}
+
+.stock-reconciliation-grid-sort select {
+  max-width: 138px;
+  height: 26px;
+  border: 0;
+  background: transparent;
+  color: #18304f;
+}
+
+.stock-reconciliation-grid-sort-direction {
+  min-height: 28px;
+  border: 1px solid #cbd7e7;
+  border-radius: 4px;
+  background: #fff;
+  color: #24549a;
+  padding: 0 8px;
+  font-size: 11px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+@media (max-width: 760px) {
+  .stock-reconciliation-entry-page .stock-reconciliation-product-toolbar {
+    flex-wrap: wrap;
+  }
+
+  .stock-reconciliation-grid-controls {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    margin-left: 0;
+  }
+
+  .stock-reconciliation-grid-search {
+    flex: 1 1 180px;
+    width: auto;
+  }
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid-scroll {
+  min-height: 190px;
+  max-height: none;
+  flex: 1 1 auto;
+  margin: 0;
+  border: 1px solid #dce5f2;
+  border-radius: 7px;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid th {
+  box-sizing: border-box;
+  height: 28px !important;
+  padding: 3px 6px;
+  border-color: #3075ee;
+  background: #0759eb;
+  color: #fff;
+  font-size: 10px;
+  line-height: 12px;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid td {
+  height: 36px;
+}
+
+.stock-reorder-page > .purchase-billing-card {
+  border: 1px solid #dce5f2;
+  border-radius: 4px;
+  box-shadow: none;
+}
+
+.stock-reorder-page .stock-reorder-filters .labeled-input > span {
+  font-size: 12px;
+  line-height: 14px;
+}
+
+/* Final Stock Management ERP presentation overrides, scoped to these modules. */
+.stock-reconciliation-entry-page > .purchase-billing-card,
+.stock-adjustment-entry-page > .sales-billing-card {
+  min-height: 0;
+  border: 1px solid #dce5f2;
+  border-radius: 4px;
+  background: #fff;
+  box-shadow: 0 1px 3px #12264a14;
+  overflow: hidden;
+}
+
+.stock-reconciliation-entry-page .purchase-billing-header,
+.stock-adjustment-entry-page .sales-billing-page-header {
+  min-height: 44px;
+  height: 44px;
+  padding: 5px 10px;
+  border-bottom: 1px solid #dfe7f2;
+  background: #fff;
+  box-sizing: border-box;
+}
+
+.stock-reconciliation-entry-page .purchase-billing-header-actions .native-btn,
+.stock-adjustment-entry-page .sales-billing-header-actions button {
+  height: 32px;
+  min-height: 32px;
+  max-height: 32px;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 32px;
+  box-shadow: none;
+}
+
+.stock-reconciliation-entry-page .purchase-billing-header h2,
+.stock-adjustment-entry-page .sales-billing-title {
+  margin: 0;
+  color: #172554;
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 700;
+}
+
+.stock-reconciliation-entry-page .purchase-billing-badge,
+.stock-adjustment-entry-page .sales-billing-status-badge {
+  height: 22px;
+  min-height: 22px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 4px;
+  background: #edf5ff;
+  color: #24549a;
+  font-size: 11px;
+  line-height: 22px;
+  font-weight: 700;
+}
+
+.stock-reconciliation-entry-page .native-tabs {
+  height: 34px;
+  min-height: 34px;
+  align-items: flex-end;
+  border-bottom: 1px solid #dfe7f1;
+  background: #fff;
+  padding: 0 7px;
+}
+
+.stock-reconciliation-entry-page .native-tabs button {
+  height: 31px;
+  min-height: 31px;
+  padding: 0 10px;
+  font-size: 12px;
+  line-height: 31px;
+}
+
+.stock-reconciliation-header-section,
+.stock-adjustment-entry-page .billing-form-section {
+  margin: 0;
+  border: 0;
+  border-bottom: 1px solid #edf1f6;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.stock-reconciliation-header-section .purchase-section-heading,
+.stock-reconciliation-entry-section > .stock-reconciliation-section-heading,
+.stock-reconciliation-summary-section .purchase-section-heading,
+.stock-adjustment-entry-page .billing-section-heading,
+.stock-adjustment-entry-page .billing-product-heading {
+  box-sizing: border-box;
+  min-height: 24px;
+  height: 24px;
+  margin: 0 0 5px;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: #dce8fb;
+}
+
+.stock-reconciliation-header-section .purchase-section-title h3,
+.stock-reconciliation-entry-section > .stock-reconciliation-section-heading h3,
+.stock-reconciliation-summary-section .purchase-section-title h3,
+.stock-adjustment-entry-page .billing-section-title h3,
+.stock-adjustment-entry-page .purchase-section-title h3,
+.stock-adjustment-entry-page .stock-summary-heading {
+  margin: 0;
+  color: #071b52;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 700;
+}
+
+.stock-reconciliation-entry-page .purchase-section-dot,
+.stock-reorder-page .purchase-section-dot {
+  box-sizing: border-box;
+  display: inline-block;
+  flex: 0 0 16px;
+  width: 16px;
+  min-width: 16px;
+  height: 16px;
+  min-height: 16px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: #3b82f6;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.1);
+}
+
+.stock-reconciliation-header-grid,
+.stock-adjustment-entry-page .billing-header-fields {
+  gap: 5px 10px;
+  margin: 0;
+  padding: 0;
+}
+
+.stock-reconciliation-header-grid .labeled-input,
+.stock-adjustment-entry-page .billing-field {
+  min-width: 0;
+  gap: 2px;
+}
+
+.stock-reconciliation-header-grid .labeled-input > span,
+.stock-adjustment-entry-page .billing-field label {
+  min-height: 14px;
+  height: 14px;
+  margin: 0;
+  color: #334155;
+  font-size: 12px;
+  line-height: 14px;
+  font-weight: 600;
+}
+
+.stock-reconciliation-header-grid .erp-input,
+.stock-reconciliation-header-grid .erp-select,
+.stock-adjustment-entry-page .billing-control,
+.stock-adjustment-entry-page .billing-table-control {
+  height: 32px;
+  min-height: 32px;
+  max-height: 32px;
+  border: 1px solid #b9c6d8;
+  border-radius: 4px;
+  background: #fff;
+  color: #172554;
+  font-size: 12px;
+  box-sizing: border-box;
+}
+
+.stock-reconciliation-entry-section,
+.stock-adjustment-entry-page .billing-product-section {
+  margin: 0;
+  border: 0;
+  border-bottom: 1px solid #edf1f6;
+  border-radius: 0;
+  overflow: hidden;
+}
+
+.stock-reconciliation-product-toolbar,
+.stock-adjustment-entry-page .stock-in-toolbar {
+  min-height: 33px;
+  height: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 5px;
+  padding: 0;
+  background: #fff;
+}
+
+.stock-reconciliation-grid-scroll,
+.stock-adjustment-entry-page .billing-product-table-scroll {
+  min-height: 190px;
+  max-height: 215px;
+  margin: 0 0 8px;
+  border: 1px solid #dce5f2;
+  border-radius: 7px;
+  overflow: auto;
+}
+
+.stock-reconciliation-grid th,
+.stock-adjustment-entry-page .billing-product-table th {
+  height: 28px;
+  min-height: 28px;
+  padding: 3px 6px;
+  border: 1px solid #3075ee;
+  background: #0759eb;
+  color: #fff;
+  font-size: 10px;
+  line-height: 12px;
+  font-weight: 700;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.stock-reconciliation-grid td,
+.stock-adjustment-entry-page .billing-product-table td {
+  height: 36px;
+  padding: 3px 5px;
+  border: 1px solid #edf1f6;
+  color: #334155;
+  font-size: 12px;
+  vertical-align: middle;
+}
+
+#root .stock-reconciliation-entry-page .stock-reconciliation-grid tbody tr {
+  height: 39px !important;
+}
+
+#root .stock-reconciliation-entry-page .stock-reconciliation-grid tbody td {
+  box-sizing: border-box !important;
+  height: 38px !important;
+  padding: 3px 5px !important;
+}
+
+#root .stock-reconciliation-entry-page .stock-reconciliation-grid :is(input, select) {
+  box-sizing: border-box !important;
+  height: 29px !important;
+  min-height: 29px !important;
+  max-height: 29px !important;
+  padding: 2px 6px !important;
+  border-radius: 4px !important;
+  font: 12px Inter, "Segoe UI", sans-serif !important;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-product-toolbar .billing-toolbar-button {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  background: #fff;
+  color: #24549a;
+  font: 700 12px Inter, "Segoe UI", sans-serif;
+}
+
+.stock-reconciliation-summary-section,
+.stock-adjustment-entry-page .stock-value-footer {
+  margin: 0;
+  border: 0;
+  border-top: 1px solid #edf1f6;
+  border-radius: 0;
+  background: #fff;
+}
+
+.stock-reconciliation-summary-section .native-summary {
+  min-height: 48px;
+  border: 0;
+  border-radius: 0;
+  display: flex;
+  gap: 0;
+}
+
+.stock-reconciliation-summary-section .native-summary-item {
+  min-height: 40px;
+  border: 0;
+  border-right: 1px solid #dbe3ef;
+  border-radius: 0;
+  background: #fff;
+  text-align: left;
+}
+
+.stock-reconciliation-summary-section .native-summary-item:last-child {
+  border-right: 0;
+}
+
+.stock-reorder-page .native-grid-scroll {
+  max-height: none;
+  max-width: 100%;
+  overflow: auto;
+}
+
+.stock-reorder-page .native-grid {
+  min-width: 1220px;
+  table-layout: fixed;
+}
+
+.stock-reorder-page .native-grid th:nth-child(1) { width: 120px; }
+.stock-reorder-page .native-grid th:nth-child(2) { width: 220px; }
+.stock-reorder-page .native-grid th:nth-child(3) { width: 75px; }
+.stock-reorder-page .native-grid th:nth-child(4) { width: 135px; }
+.stock-reorder-page .native-grid th:nth-child(5) { width: 135px; }
+.stock-reorder-page .native-grid th:nth-child(6) { width: 120px; text-align: right; }
+.stock-reorder-page .native-grid th:nth-child(7) { width: 120px; text-align: right; }
+.stock-reorder-page .native-grid th:nth-child(8) { width: 135px; text-align: right; }
+.stock-reorder-page .native-grid th:nth-child(9) { width: 160px; }
+
+.stock-reorder-page .native-grid th {
+  box-sizing: border-box !important;
+  height: 32px !important;
+  padding: 0 8px !important;
+  line-height: 14px;
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stock-reorder-page .native-grid td {
+  box-sizing: border-box !important;
+  height: 36px !important;
+  padding: 3px 8px !important;
+  line-height: 16px;
+}
+
+.stock-reorder-page .native-grid th:nth-child(6),
+.stock-reorder-page .native-grid th:nth-child(7),
+.stock-reorder-page .native-grid th:nth-child(8),
+.stock-reorder-page .native-grid td:nth-child(6),
+.stock-reorder-page .native-grid td:nth-child(7),
+.stock-reorder-page .native-grid td:nth-child(8) {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.stock-reorder-page .native-grid tbody tr:nth-child(even) td {
+  background: #f8fbff;
+}
+
+.stock-reorder-page .native-grid tbody tr:hover td {
+  background: #eff6ff;
+}
+
+.stock-reorder-page .stock-reorder-loading {
+  min-height: 120px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  border: 1px solid #dbe6f5;
+  background: #fff;
+  color: #526580;
+  font-size: 12px;
+}
+
+.stock-reorder-page {
+  font-family: Inter, sans-serif;
+  background: #f8fafc;
+}
+
+.stock-reorder-page .ts-sales-page-header,
+.stock-reconciliation-list-page .ts-sales-page-header {
+  min-height: 44px;
+  height: 44px;
+  align-items: center;
+  padding: 5px 10px;
+  border-bottom: 1px solid #dfe7f2;
+  background: #fff;
+  box-sizing: border-box;
+}
+
+.stock-reorder-page .ts-sales-page-header h1,
+.stock-reconciliation-list-page .ts-sales-page-header h1 {
+  margin: 0;
+  color: #172554;
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 700;
+}
+
+.stock-reorder-page .ts-sales-page-header p,
+.stock-reconciliation-list-page .ts-sales-page-header p {
+  display: none;
+}
+
+.stock-reorder-page .purchase-header-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px 8px;
+  margin: 8px 0;
+  padding: 7px 10px;
+  border: 1px solid #dbe6f5;
+  border-radius: 4px;
+  background: #fff;
+}
+
+.stock-reorder-page .purchase-header-grid .erp-input,
+.stock-reorder-page .purchase-header-grid .erp-select {
+  height: 32px;
+  min-height: 32px;
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+.stock-reconciliation-list-page .stock-reconciliation-list-search {
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px;
+  width: min(420px, 100%);
+  height: 32px !important;
+  min-height: 32px !important;
+  max-height: 32px !important;
+  margin: 8px 0 !important;
+  padding: 0 10px !important;
+  border: 1px solid #dbe6f5;
+  border-radius: 4px;
+  background: #fff;
+  color: #64748b;
+  box-sizing: border-box !important;
+}
+
+.stock-reconciliation-entry-page.is-maximized {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  width: 100vw;
+  height: 100vh;
+  min-height: 0;
+  margin: 0;
+  padding: 4px;
+  background: #fff;
+  box-sizing: border-box;
+}
+
+.stock-reconciliation-entry-page.is-maximized > .purchase-billing-card {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.stock-reconciliation-entry-page.is-maximized .purchase-billing-header {
+  min-height: 38px;
+  height: 38px;
+  padding: 3px 6px;
+}
+
+.stock-reconciliation-entry-page.is-maximized .stock-reconciliation-selection-summary {
+  min-height: 28px;
+  padding: 2px 6px;
+}
+
+.stock-reconciliation-entry-page.is-maximized .stock-reconciliation-product-toolbar {
+  min-height: 32px;
+  height: auto;
+  margin: 0 0 2px;
+  padding: 2px 6px;
+}
+
+.stock-reconciliation-entry-page.is-maximized .stock-reconciliation-entry-section {
+  border-bottom: 0;
+}
+
+.stock-reconciliation-entry-page.is-maximized .stock-reconciliation-grid-scroll {
+  min-height: 0;
+  margin: 0;
+  border-radius: 3px;
+}
+
+.stock-reconciliation-entry-page.is-maximized .stock-reconciliation-grid thead th {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  height: 24px !important;
+  min-height: 24px;
+  padding: 2px 5px;
+  line-height: 20px;
+}
+
+#root .stock-reconciliation-entry-page.is-maximized .stock-reconciliation-grid tbody tr,
+#root .stock-reconciliation-entry-page.is-maximized .stock-reconciliation-grid tbody td {
+  height: 24px !important;
+  min-height: 24px;
+  max-height: 24px;
+  padding-top: 0;
+  padding-bottom: 0;
+  line-height: 16px;
+  font-size: 11px;
+}
+
+.stock-reconciliation-entry-page.is-maximized .reconciliation-physical-input,
+.stock-reconciliation-entry-page.is-maximized .reconciliation-reason-input {
+  height: 20px;
+  min-height: 20px;
+  padding: 1px 5px;
+  font-size: 11px;
+}
+
+.stock-reconciliation-entry-page.is-maximized .stock-reconciliation-grid-pagination,
+.stock-reconciliation-entry-page.is-maximized .stock-reconciliation-summary-section {
+  min-height: 32px;
+  margin-bottom: 2px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+
+.stock-reconciliation-list-page .stock-reconciliation-list-search:focus-within {
+  border-color: #24549a;
+  box-shadow: 0 0 0 2px rgba(36, 84, 154, .12);
+}
+
+.stock-reconciliation-list-page .stock-reconciliation-list-search input {
+  flex: 1 1 auto;
+  width: auto !important;
+  min-width: 0 !important;
+  height: 28px !important;
+  min-height: 28px !important;
+  max-height: 28px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  outline: 0 !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  color: #172554;
+  font: 12px Inter, "Segoe UI", sans-serif !important;
+  line-height: 1 !important;
+}
+
+.stock-reorder-page .native-grid-card,
+.stock-reconciliation-list-page .native-grid-card {
+  border: 1px solid #dbe6f5;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.stock-reorder-page .native-grid th,
+.stock-reconciliation-list-page .native-grid th {
+  box-sizing: border-box !important;
+  height: 32px !important;
+  padding: 0 8px !important;
+  background: #0759eb !important;
+  color: #fff !important;
+  border-color: #377bec;
+  font-size: 10px;
+  line-height: 14px;
+  font-weight: 700;
+  text-align: left;
+}
+
+.stock-reorder-page .native-grid td,
+.stock-reconciliation-list-page .native-grid td {
+  box-sizing: border-box !important;
+  height: 36px !important;
+  padding: 3px 8px !important;
+  font-size: 12px;
+}
+
+.stock-reorder-page .native-grid tbody tr,
+.stock-reconciliation-list-page .native-grid tbody tr {
+  height: 36px !important;
+}
+
+.stock-reorder-page .native-grid-footer,
+.stock-reconciliation-list-page .native-grid-footer {
+  font-size: 12px !important;
+}
+
+.stock-reconciliation-list-page .native-grid-footer > .native-pagination-wrap > select {
+  box-sizing: border-box !important;
+  height: 32px !important;
+  min-height: 32px !important;
+  max-height: 32px !important;
+  padding: 0 8px !important;
+  font-size: 12px !important;
+}
+
+/* Keep the reconciliation workspace independent of legacy table sizing rules. */
+.stock-reconciliation-entry-page {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  width: 100%;
+  height: calc(100vh - 132px);
+  min-height: 440px;
+  max-height: calc(100vh - 132px);
+  padding: 4px 8px;
+  overflow: hidden;
+}
+
+.stock-reconciliation-entry-page > .purchase-billing-card {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.stock-reconciliation-entry-page .purchase-billing-header {
+  flex: 0 0 auto;
+  min-height: 40px;
+  height: 40px;
+  padding: 4px 8px;
+}
+
+.stock-reconciliation-entry-page .purchase-billing-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  min-width: 0;
+}
+
+.stock-reconciliation-entry-page .purchase-billing-header-actions .native-btn {
+  height: 30px;
+  min-height: 30px;
+  max-height: 30px;
+  padding: 0 9px;
+  line-height: 28px;
+  white-space: nowrap;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-header-section {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 4px 8px;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-header-grid {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 5px 8px;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-selection-summary {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  min-height: 36px;
+  padding: 2px 4px;
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-narration-summary {
+  display: inline-flex;
+  flex: 1 1 190px;
+  align-items: center;
+  gap: 5px;
+  min-width: 190px;
+  max-width: 360px;
+  color: #475569;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-narration-summary input {
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  height: 26px;
+  padding: 2px 6px;
+  border: 1px solid #b9c6d8;
+  border-radius: 4px;
+  background: #fff;
+  color: #172554;
+  font: 11px Inter, "Segoe UI", sans-serif;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-narration-summary input[readonly] {
+  background: #f8fafc;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-loaded-count,
+.stock-reconciliation-entry-page .stock-reconciliation-status-summary {
+  color: #18304f;
+  font-weight: 700;
+}
+
+#root .stock-reconciliation-entry-page .stock-reconciliation-product-toolbar {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 5px 6px;
+  box-sizing: border-box;
+  height: auto;
+  min-height: 34px;
+  margin: 0 0 3px;
+  padding: 3px 6px;
+  overflow: visible;
+}
+
+#root .stock-reconciliation-entry-page.is-maximized .stock-reconciliation-product-toolbar {
+  height: auto;
+  min-height: 32px;
+  margin: 0 0 2px;
+  padding: 2px 6px;
+}
+
+#root .stock-reconciliation-entry-page .stock-reconciliation-toolbar-actions,
+#root .stock-reconciliation-entry-page .stock-reconciliation-toolbar-file-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+#root .stock-reconciliation-entry-page .stock-reconciliation-toolbar-actions {
+  margin-right: auto;
+}
+
+#root .stock-reconciliation-entry-page .stock-reconciliation-product-toolbar .billing-toolbar-button {
+  box-sizing: border-box !important;
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  height: 28px !important;
+  min-height: 28px !important;
+  max-height: 28px !important;
+  margin: 0 !important;
+  padding: 0 9px !important;
+  font-size: 11px !important;
+  line-height: 1 !important;
+  white-space: nowrap;
+}
+
+#root .stock-reconciliation-entry-page .stock-reconciliation-grid-controls {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+}
+
+#root .stock-reconciliation-entry-page .stock-reconciliation-grid-search,
+#root .stock-reconciliation-entry-page .stock-reconciliation-grid-sort,
+#root .stock-reconciliation-entry-page .stock-reconciliation-status-filter {
+  box-sizing: border-box !important;
+  display: inline-flex !important;
+  flex: 0 0 auto;
+  align-items: center !important;
+  gap: 5px !important;
+  height: 28px !important;
+  min-height: 28px !important;
+  max-height: 28px !important;
+  min-width: 0;
+  margin: 0 !important;
+  padding: 0 7px !important;
+  border: 1px solid #cbd7e7 !important;
+  border-radius: 4px !important;
+  background: #fff !important;
+  color: #475569 !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  line-height: 1 !important;
+  letter-spacing: 0 !important;
+  white-space: nowrap !important;
+  overflow: hidden;
+}
+
+#root .stock-reconciliation-entry-page .stock-reconciliation-grid-search:focus-within,
+#root .stock-reconciliation-entry-page .stock-reconciliation-grid-sort:focus-within,
+#root .stock-reconciliation-entry-page .stock-reconciliation-status-filter:focus-within {
+  border-color: #24549a !important;
+  box-shadow: 0 0 0 2px rgba(36, 84, 154, 0.12);
+}
+
+#root .stock-reconciliation-entry-page .stock-reconciliation-grid-search {
+  flex: 0 1 185px;
+  width: 185px;
+  min-width: 145px;
+  max-width: 220px;
+}
+
+#root .stock-reconciliation-entry-page .stock-reconciliation-grid-search > svg {
+  display: block;
+  flex: 0 0 14px;
+  width: 14px;
+  height: 14px;
+  color: #64748b;
+}
+
+#root .stock-reconciliation-entry-page .stock-reconciliation-status-filter > span,
+#root .stock-reconciliation-entry-page .stock-reconciliation-grid-sort > span {
+  display: inline-block;
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 0;
+  color: #475569;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  line-height: 1 !important;
+  white-space: nowrap;
+}
+
+#root .stock-reconciliation-entry-page .stock-reconciliation-grid-search > input {
+  box-sizing: border-box !important;
+  flex: 1 1 auto !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  height: 24px !important;
+  min-height: 24px !important;
+  max-height: 24px !important;
+  margin: 0 !important;
+  padding: 0 2px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  outline: 0 !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  color: #172554 !important;
+  font: 400 11px/24px Inter, "Segoe UI", sans-serif !important;
+}
+
+#root .stock-reconciliation-entry-page .stock-reconciliation-grid-search > input::placeholder {
+  font-size: 11px !important;
+  color: #94a3b8 !important;
+}
+
+#root .stock-reconciliation-entry-page .stock-reconciliation-status-filter > select,
+#root .stock-reconciliation-entry-page .stock-reconciliation-grid-sort > select {
+  box-sizing: border-box !important;
+  flex: 0 0 auto !important;
+  width: auto !important;
+  min-width: 0 !important;
+  max-width: 160px !important;
+  height: 24px !important;
+  min-height: 24px !important;
+  max-height: 24px !important;
+  margin: 0 !important;
+  padding: 0 2px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  outline: 0 !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  color: #18304f !important;
+  font: 500 11px/24px Inter, "Segoe UI", sans-serif !important;
+  cursor: pointer;
+}
+
+#root .stock-reconciliation-entry-page .stock-reconciliation-grid-sort-direction {
+  box-sizing: border-box !important;
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  height: 28px !important;
+  min-height: 28px !important;
+  max-height: 28px !important;
+  margin: 0 !important;
+  padding: 0 8px !important;
+  border: 1px solid #cbd7e7 !important;
+  border-radius: 4px !important;
+  background: #fff !important;
+  color: #24549a !important;
+  font-size: 11px !important;
+  font-weight: 600 !important;
+  line-height: 1 !important;
+  white-space: nowrap !important;
+  cursor: pointer;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid-scroll {
+  position: relative;
+  display: block;
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+  min-height: 110px;
+  max-height: none;
+  margin: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid #d5e1f1;
+  border-radius: 4px;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid {
+  width: 100%;
+  min-width: 1424px;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-number { width: 36px; }
+.stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-code { width: 92px; }
+.stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-name { width: 190px; }
+.stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-batch { width: 95px; }
+.stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-mrp { width: 78px; }
+.stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-unit { width: 58px; }
+.stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-box { width: 68px; }
+.stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-erp { width: 106px; }
+.stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-physical { width: 116px; }
+.stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-difference { width: 108px; }
+.stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-cost { width: 100px; }
+.stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-value { width: 132px; }
+.stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-status { width: 110px; }
+.stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-reason { width: 135px; }
+
+@media (max-width: 1450px) {
+  .stock-reconciliation-entry-page .stock-reconciliation-grid {
+    min-width: 1299px;
+  }
+
+  .stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-code { width: 78px; }
+  .stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-name { width: 180px; }
+  .stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-batch { width: 88px; }
+  .stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-mrp { width: 68px; }
+  .stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-unit { width: 53px; }
+  .stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-box { width: 63px; }
+  .stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-erp { width: 97px; }
+  .stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-physical { width: 107px; }
+  .stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-difference { width: 97px; }
+  .stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-cost { width: 87px; }
+  .stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-value { width: 120px; }
+  .stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-status { width: 115px; }
+  .stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-col-reason { width: 110px; }
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid th {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  box-sizing: border-box;
+  height: 32px !important;
+  min-height: 32px;
+  padding: 2px 5px;
+  overflow: visible;
+  color: #fff;
+  font-size: 10px;
+  line-height: 12px;
+  text-align: left;
+  text-overflow: clip;
+  white-space: normal;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid th.numeric-col {
+  text-align: right;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid td {
+  box-sizing: border-box !important;
+  height: 32px !important;
+  min-height: 32px;
+  max-height: 32px;
+  padding: 2px 5px !important;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+#root .stock-reconciliation-entry-page.is-maximized .stock-reconciliation-grid tbody tr {
+  height: 28px !important;
+}
+
+#root .stock-reconciliation-entry-page.is-maximized .stock-reconciliation-grid tbody td {
+  height: 28px !important;
+  min-height: 28px !important;
+  max-height: 28px !important;
+  padding: 0 5px !important;
+  line-height: 14px !important;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid .numeric-col {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid .product-name,
+.stock-reconciliation-entry-page .reconciliation-readonly-reason {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid tbody tr:nth-child(even) td {
+  background: #f8fbff;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid tbody tr:hover td {
+  background: #eff6ff;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid .sr-col,
+.stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-product-code,
+.stock-reconciliation-entry-page .stock-reconciliation-grid .product-name {
+  position: sticky;
+  z-index: 2;
+  background: #fff;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid .sr-col {
+  left: 0;
+  text-align: center;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid .reconciliation-product-code {
+  left: 36px;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid .product-name {
+  left: 114px;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid thead .sr-col,
+.stock-reconciliation-entry-page .stock-reconciliation-grid thead .reconciliation-product-code,
+.stock-reconciliation-entry-page .stock-reconciliation-grid thead .product-name {
+  z-index: 7;
+  background: #0759eb;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid tbody tr:nth-child(even) .sr-col,
+.stock-reconciliation-entry-page .stock-reconciliation-grid tbody tr:nth-child(even) .reconciliation-product-code,
+.stock-reconciliation-entry-page .stock-reconciliation-grid tbody tr:nth-child(even) .product-name {
+  background: #f8fbff;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid tbody tr:hover .sr-col,
+.stock-reconciliation-entry-page .stock-reconciliation-grid tbody tr:hover .reconciliation-product-code,
+.stock-reconciliation-entry-page .stock-reconciliation-grid tbody tr:hover .product-name {
+  background: #eff6ff;
+}
+
+.stock-reconciliation-entry-page .reconciliation-physical-input,
+.stock-reconciliation-entry-page .reconciliation-reason-input {
+  box-sizing: border-box !important;
+  width: 100%;
+  min-width: 0;
+  height: 24px !important;
+  min-height: 24px !important;
+  max-height: 24px !important;
+  padding: 0 5px !important;
+  font-size: 11px !important;
+}
+
+.stock-reconciliation-entry-page .reconciliation-physical-input {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+#root .stock-reconciliation-entry-page.is-maximized .reconciliation-physical-input,
+#root .stock-reconciliation-entry-page.is-maximized .reconciliation-reason-input {
+  box-sizing: border-box !important;
+  height: 24px !important;
+  min-height: 24px !important;
+  max-height: 24px !important;
+  padding: 0 5px !important;
+}
+
+.stock-reconciliation-entry-page .reconciliation-readonly-value {
+  display: inline-block;
+  width: 100%;
+  color: #172554;
+  font-variant-numeric: tabular-nums;
+}
+
+.stock-reconciliation-entry-page .reconciliation-readonly-reason {
+  display: block;
+  max-width: 100%;
+}
+
+.stock-reconciliation-entry-page .reconciliation-count-status {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+
+.stock-reconciliation-entry-page .reconciliation-count-status.is-counted {
+  color: #166534;
+}
+
+.stock-reconciliation-entry-page .reconciliation-count-status.is-uncounted {
+  color: #64748b;
+}
+
+.stock-reconciliation-entry-page .reconciliation-count-status.is-investigation {
+  color: #9a3412;
+  font-weight: 700;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid td.excess {
+  color: #15803d;
+  font-weight: 700;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid td.shortage {
+  color: #b91c1c;
+  font-weight: 700;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-grid-pagination {
+  display: flex;
+  flex: 0 0 34px;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-height: 34px;
+  margin: 0;
+  padding: 2px 4px;
+  font-size: 11px;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-summary-section {
+  display: block;
+  flex: 0 0 auto;
+  min-width: 0;
+  margin: 0;
+  padding: 3px 8px 5px;
+  overflow: hidden;
+  border-top: 1px solid #edf1f6;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-summary-section .purchase-section-heading {
+  min-height: 22px;
+  height: 22px;
+  margin: 0 0 2px;
+  padding: 2px 7px;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-summary-section .native-summary {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-summary-section .native-summary-item {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+  min-height: 34px;
+  padding: 3px 7px;
+  border: 0;
+  border-right: 1px solid #dbe3ef;
+  border-radius: 0;
+  background: #fff;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-summary-section .native-summary-item span {
+  overflow: hidden;
+  color: #526580;
+  font-size: 10px;
+  line-height: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stock-reconciliation-entry-page .stock-reconciliation-summary-section .native-summary-item strong {
+  overflow: hidden;
+  color: #172554;
+  font-size: 12px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stock-reconciliation-entry-page.is-maximized {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  width: 100vw;
+  height: 100vh;
+  max-height: 100vh;
+  min-height: 0;
+  margin: 0;
+  padding: 4px;
+  overflow: hidden;
+}
+
+.stock-reconciliation-entry-page.is-maximized > .purchase-billing-card {
+  height: 100%;
+}
+
+.stock-reconciliation-entry-page.is-readonly .stock-reconciliation-grid td {
+  user-select: text;
+}
+
+@media (max-width: 1100px) {
+  #root .stock-reconciliation-entry-page .stock-reconciliation-product-toolbar {
+    justify-content: flex-start;
+  }
+
+  #root .stock-reconciliation-entry-page.is-maximized .stock-reconciliation-product-toolbar {
+    height: auto;
+    min-height: 0;
+  }
+
+  #root .stock-reconciliation-entry-page .stock-reconciliation-toolbar-actions {
+    order: 1;
+    margin-right: auto;
+  }
+
+  #root .stock-reconciliation-entry-page .stock-reconciliation-grid-controls {
+    order: 3;
+    flex: 1 1 100%;
+    justify-content: flex-start;
+  }
+
+  #root .stock-reconciliation-entry-page .stock-reconciliation-toolbar-file-actions {
+    order: 2;
+    margin-left: auto;
+    justify-content: flex-end;
+  }
+}
+
+@media (max-width: 760px) {
+  .stock-reconciliation-entry-page {
+    height: calc(100vh - 108px);
+    max-height: calc(100vh - 108px);
+    min-height: 380px;
+    padding: 3px;
+  }
+
+  .stock-reconciliation-entry-page .stock-reconciliation-header-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .stock-reconciliation-entry-page .stock-reconciliation-header-grid .grn-narration-field {
+    grid-column: span 2;
+  }
+
+  .stock-reconciliation-entry-page .stock-reconciliation-selection-summary {
+    gap: 3px 8px;
+  }
+
+  #root .stock-reconciliation-entry-page .stock-reconciliation-grid-controls {
+    justify-content: flex-start;
+  }
+
+  #root .stock-reconciliation-entry-page .stock-reconciliation-grid-search {
+    flex: 1 1 180px;
+    width: auto;
+    max-width: none;
+  }
+
+  #root .stock-reconciliation-entry-page .stock-reconciliation-toolbar-file-actions {
+    margin-left: 0;
+  }
+
+  .stock-reconciliation-entry-page .stock-reconciliation-summary-section .native-summary {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}

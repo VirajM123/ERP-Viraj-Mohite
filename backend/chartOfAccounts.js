@@ -5,7 +5,17 @@ export const ACCOUNT_TYPES = ["ASSET", "LIABILITY", "EQUITY", "INCOME", "EXPENSE
 export const NORMAL_SIDES = ["DEBIT", "CREDIT"];
 export const CASH_BANK_TYPES = ["NONE", "CASH", "BANK"];
 export const TAX_CONTROL_TYPES = ["NONE", "GST_INPUT", "GST_OUTPUT"];
-export const POSTING_ROLES = ["SERVICE_REVENUE", "OUTPUT_GST", "CASH", "BANK", "BANK_CHARGES", "PDC_CLEARING"];
+export const POSTING_ROLES = [
+  "SERVICE_REVENUE",
+  "OUTPUT_GST",
+  "CASH",
+  "BANK",
+  "BANK_CHARGES",
+  "PDC_CLEARING",
+  "INVENTORY",
+  "INVENTORY_GAIN",
+  "INVENTORY_LOSS",
+];
 
 const chartAccountSchema = new mongoose.Schema({
   distributorId: { type: String, required: true },
@@ -71,6 +81,15 @@ export function validateChartAccountMapping(value = {}) {
   }
   if (mapping.postingRole === "PDC_CLEARING" && (mapping.accountType !== "ASSET" || mapping.normalSide !== "DEBIT" || mapping.cashBankType !== "NONE" || mapping.taxControlType !== "NONE")) {
     invalid("The PDC clearing role requires a debit-balance asset that is not a bank or tax account.");
+  }
+  if (mapping.postingRole === "INVENTORY" && (mapping.accountType !== "ASSET" || mapping.normalSide !== "DEBIT" || mapping.cashBankType !== "NONE" || mapping.taxControlType !== "NONE")) {
+    invalid("The inventory role requires a debit-balance asset that is not a bank or tax account.");
+  }
+  if (mapping.postingRole === "INVENTORY_GAIN" && (mapping.accountType !== "INCOME" || mapping.normalSide !== "CREDIT" || mapping.cashBankType !== "NONE" || mapping.taxControlType !== "NONE")) {
+    invalid("The inventory gain role requires a credit-balance income account.");
+  }
+  if (mapping.postingRole === "INVENTORY_LOSS" && (mapping.accountType !== "EXPENSE" || mapping.normalSide !== "DEBIT" || mapping.cashBankType !== "NONE" || mapping.taxControlType !== "NONE")) {
+    invalid("The inventory loss role requires a debit-balance expense account.");
   }
   return mapping;
 }

@@ -1184,11 +1184,15 @@ test("real settlement endpoints release a selected load assignment without cance
   const directOutstanding = async () => (await request("/p0/reports/party-outstanding", { token }))
     .rows.find((row) => row.series === "DIRECT").debit;
   assert.equal(await directOutstanding(), 15000);
+  const receiptEdit = {
+    ...receiptBody, rno: receiptData.rno, receiptAmount: 8000,
+    receiptBills: [{ ...receiptBody.receiptBills[0], nowAdjust: 8000 }],
+  };
+  // An edit names the version it opened; without it nothing changes.
+  await request(`${receiptPath}/${receiptData._id}`, { method: "PUT", token, expectedStatus: 400, body: receiptEdit });
+  assert.equal((await sales.findOne({ _id: invoiceId })).receiptAllocated, 5000);
   await request(`${receiptPath}/${receiptData._id}`, {
-    method: "PUT", token, body: {
-      ...receiptBody, rno: receiptData.rno, receiptAmount: 8000,
-      receiptBills: [{ ...receiptBody.receiptBills[0], nowAdjust: 8000 }],
-    },
+    method: "PUT", token, body: { ...receiptEdit, expectedUpdatedAt: receiptData.updatedAt },
   });
   assert.equal((await sales.findOne({ _id: invoiceId })).receiptAllocated, 8000);
   assert.equal(await directOutstanding(), 12000);
@@ -1488,7 +1492,7 @@ test("real settlement endpoints release a selected load assignment without cance
   assert.equal(await stockQty(originalKey), 500);
 
   await db.collection("Mas_OtherAccount").insertOne({
-    ...scope, accountCode: "STSUP", accountName: "Stock supplier", isActive: true,
+    ...scope, accountCode: "STSUP", accountName: "Stock supplier", accountGroup: "SUNDRY CREDITORS", isActive: true,
   });
   const purchasePayload = (quantity) => ({
     ...scope, invoiceDate: salePayload(originalKey, 1).BillDate,
@@ -1629,7 +1633,17 @@ test("real settlement endpoints release a selected load assignment without cance
   assert.equal(await netNoteAmount("DEBIT_NOTE", debit._id, "STSUP"), 2400);
   await request(debitPath, { method: "DELETE", body: scope, token });
   assert.equal(await netNoteAmount("DEBIT_NOTE", debit._id, "STSUP"), 0);
-  await request(debitPath, { method: "DELETE", body: scope, token, expectedStatus: 400 });
+  // Cancelling again finds no active note (404, as for other vouchers) and changes nothing.
+  const debitTrail = () => Promise.all([
+    journals.countDocuments({ ...scope, sourceType: "DEBIT_NOTE", sourceId: debit._id }),
+    db.collection("Inv_StockMovement").countDocuments({ ...scope, sourceId: debit._id }),
+    db.collection("Sys_AuditEvent").countDocuments({ entityType: "DEBIT_NOTE", entityId: debit._id }),
+  ]);
+  const debitTrailBefore = await debitTrail();
+  assert.ok(debitTrailBefore.every((count) => count > 0), JSON.stringify(debitTrailBefore));
+  await Promise.all([1, 2].map(() => request(debitPath, { method: "DELETE", body: scope, token, expectedStatus: 404 })));
+  assert.deepEqual(await debitTrail(), debitTrailBefore);
+  assert.equal(await netNoteAmount("DEBIT_NOTE", debit._id, "STSUP"), 0);
   assert.equal(await stockQty(originalKey), 530);
   await purchaseDocuments.updateOne({ ...purchaseFilter, vouNo: 800 }, { $set: { vouNo: stockPurchase.vouNo } });
 
@@ -1638,7 +1652,7 @@ test("real settlement endpoints release a selected load assignment without cance
     .flatMap(({ lines }) => lines).filter(({ accountCode }) => accountCode === "STSUP")
     .reduce((sum, { debit, credit }) => sum + credit - debit, 0);
   assert.equal(await netSupplierCredit(), 2400);
-  const { data: purchasePayment } = await request("/transaction/payment", { method: "POST", token, body: {
+  const { data: purchasePayment } = await request("/transaction/payment", { method: "POST", token, operationId: "synthetic-stock-payment-0001", body: {
     ...scope, vDate: purchasePayload(30).invoiceDate, partyCode: "STSUP", partyName: "Stock supplier", bankCash: "Cash",
     amount: 100, allocations: [{ voucherNo: String(stockPurchase.vouNo), trnSeries: "STPUR", allocatedAmount: 100 }],
   } });
@@ -1658,12 +1672,15 @@ test("real settlement endpoints release a selected load assignment without cance
     ...scope, supplierName: "Synthetic Supplier", supplierCode: "S", vouSer: "PUR", vouNo: 1,
     invoiceDate: "2026-11-30", netAmt: 20000, paymentAllocated: 0, isActive: true,
   });
+  await db.collection("Mas_OtherAccount").insertOne({
+    ...scope, accountCode: "S", accountName: "Synthetic Supplier", accountGroup: "SUNDRY CREDITORS", isActive: true,
+  });
   const paymentPath = "/transaction/payment";
   const payment = {
     ...scope, vDate: "2026-11-30", partyName: "Synthetic Supplier", partyCode: "S",
     bankCash: "Cash", amount: 5000, allocations: [{ voucherNo: "1", trnSeries: "PUR", allocatedAmount: 5000 }],
   };
-  const { data: savedPayment } = await request(paymentPath, { method: "POST", body: payment, token });
+  const { data: savedPayment } = await request(paymentPath, { method: "POST", body: payment, token, operationId: "synthetic-direct-payment-001" });
   assert.equal(savedPayment.allocations[0].purchaseId, String(purchaseId));
   assert.equal((await purchases.findOne({ _id: purchaseId })).paymentAllocated, 5000);
   await purchases.updateOne({ _id: purchaseId }, { $set: { paymentAllocated: 4000 } });

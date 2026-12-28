@@ -9,7 +9,8 @@ import { createRequire } from "node:module";
 import multer from "multer";
 import { importConfig } from "./importConfig.js";
 import { buildDesktopTransactionRows } from "./desktopTransactionMapper.js";
-import { DESKTOP_IMPORT_ORDER, preflightDesktopImport, publicImportState, readDesktopWorkbook, readDesktopWorkbookStreaming, rollbackDesktopImport, runDesktopImport } from "./desktopImportBatch.js";
+import { DESKTOP_IMPORT_GRANT_MINUTES, issueDesktopImportGrant } from "./desktopImportGrant.js";
+import { DESKTOP_IMPORT_ORDER, desktopImportEndpoint, preflightDesktopImport, publicImportState, readDesktopWorkbook, readDesktopWorkbookStreaming, rollbackDesktopImport, runDesktopImport } from "./desktopImportBatch.js";
 import { csvCell, sanitizeSpreadsheetCell, sanitizeSpreadsheetRow } from "./spreadsheetSafety.js";
 
 const execFileAsync = promisify(execFile);
@@ -527,6 +528,14 @@ export const generateDesktopImportFiles = async (job, backupFiles) => {
 export default function createDesktopImportRouter({ authorizeRequest }) {
   const router = express.Router();
   const canImportDesktop = authorizeRequest("TOOLS", "DESKTOP_IMPORT", "add");
+
+  // Import Data posts its vouchers itself, so it asks for a grant for each file.
+  router.post("/desktop-import/grant", canImportDesktop, (req, res) => {
+    const endpoint = desktopImportEndpoint(String(req.body?.entryType || ""));
+    if (!endpoint) return res.status(400).json({ success: false, message: "Select a valid Entry Type." });
+    res.set("Cache-Control", "no-store");
+    return res.json({ success: true, grant: issueDesktopImportGrant(req.auth, endpoint), expiresInMinutes: DESKTOP_IMPORT_GRANT_MINUTES });
+  });
   const upload = multer({
     storage: multer.diskStorage({
       destination(req, file, callback) { callback(null, req.desktopImportDirectory); },
@@ -695,7 +704,7 @@ export default function createDesktopImportRouter({ authorizeRequest }) {
         failures: [], rollback: [], createdAt: new Date().toISOString(),
       };
       job.import = state;
-      runDesktopImport({ job, plan, state, companyCode, authorization: req.browserSession ? `Bearer ${req.browserSession.token}` : (req.get("authorization") || ""), baseUrl: internalApiUrl() });
+      runDesktopImport({ job, plan, state, companyCode, userId: req.auth.userId, authorization: req.browserSession ? `Bearer ${req.browserSession.token}` : (req.get("authorization") || ""), baseUrl: internalApiUrl() });
       return res.status(202).json({ success: true, message: "Desktop batch import started.", import: publicImportState(state) });
     } catch (error) { next(error); }
   });
@@ -721,7 +730,7 @@ export default function createDesktopImportRouter({ authorizeRequest }) {
     const retryTotal = job.import.failures.length;
     job.import.total = retryTotal; job.import.processed = 0; job.import.imported = 0; job.import.failed = 0; job.import.startedAt = null; job.import.finishedAt = null;
     job.import.files.forEach((file) => { file.total = job.import.failures.filter((failure) => failure.fileId === file.id).length; file.processed = 0; file.imported = 0; file.failed = 0; file.status = file.total ? "queued" : "skipped"; file.startedAt = null; file.updatedAt = null; file.finishedAt = null; });
-    runDesktopImport({ job, plan: job.importPlan, state: job.import, companyCode: job.importOptions.companyCode, authorization: req.browserSession ? `Bearer ${req.browserSession.token}` : (req.get("authorization") || ""), baseUrl: internalApiUrl(), retryOnly: true });
+    runDesktopImport({ job, plan: job.importPlan, state: job.import, companyCode: job.importOptions.companyCode, userId: req.auth.userId, authorization: req.browserSession ? `Bearer ${req.browserSession.token}` : (req.get("authorization") || ""), baseUrl: internalApiUrl(), retryOnly: true });
     return res.status(202).json({ success: true, message: "Retry started.", import: publicImportState(job.import) });
   });
 

@@ -1,10 +1,11 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useFormExitGuard } from "../../components/UnsavedChangesDialog";
 import { appConfirm } from "../../components/dialogService";
 import { API_URL } from "../../api/config";
 import { authenticatedFetch } from "../../api/client";
 import { businessDateIST } from "../../utils/businessDate";
+import CollectionReconciliation from "../../CollectionReconciliation";
 import { submitPurchaseOrderDraft } from "../../utils/purchaseOrderDraftSave";
 import {
   buildPurchaseOrderOutput,
@@ -14,10 +15,11 @@ import {
 } from "../../utils/purchaseOrderOutput";
 import { isPurchaseOrderExpired } from "../../../shared/purchaseOrderExpiry.js";
 import {
-  ChevronLeft, ChevronRight, Eye, FileText, Plus, Trash2, Printer, RefreshCw, Save, X, Pencil, Search,
+  ChevronLeft, ChevronRight, Eye, FileText, Plus, Trash2, Printer, RefreshCw, Save, X, Pencil, Search, CheckCircle2,
   SlidersHorizontal, ChevronDown,
 } from "lucide-react";
 import "./FeaturePreview.css";
+import * as XLSX from "xlsx";
 
 const previewRows = {
   mobile: [
@@ -117,6 +119,35 @@ function Status({ value }) {
         : "neutral";
   return <span className={`native-status ${tone}`} title={isPreviewValue ? "Illustrative status" : undefined}>{displayValue}</span>;
 }
+
+const stockQuantityFormatter = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 20 });
+const stockValueFormatter = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const formatStockQuantity = (value) => Number.isFinite(Number(value)) ? stockQuantityFormatter.format(Number(value)) : String(value ?? "");
+const formatStockValue = (value) => {
+  const amount=Number(value)||0;
+  return amount<0?`-₹${stockValueFormatter.format(Math.abs(amount))}`:`₹${stockValueFormatter.format(amount)}`;
+};
+const formatSignedStockValue = (value) => Number(value)>0?`+${formatStockValue(value)}`:formatStockValue(value);
+const reconciliationLineCost = (line) => {
+  const rawCost = Object.prototype.hasOwnProperty.call(line || {}, "inventoryCost")
+    ? line.inventoryCost
+    : line.purchaseRate;
+  if (rawCost === null || rawCost === undefined || rawCost === "") return null;
+  const cost = Number(rawCost);
+  return Number.isFinite(cost) && cost >= 0 ? cost : null;
+};
+const reconciliationLineDifferenceValue = (line, useStoredValue = true) => {
+  const difference = Number(line.difference);
+  if (line.countStatus !== "Counted" || !Number.isFinite(difference) ||
+      line.adjustmentType === "Requires Investigation") return null;
+  if (useStoredValue && line.differenceValue !== null && line.differenceValue !== undefined && line.differenceValue !== "") {
+    const storedValue = Number(line.differenceValue);
+    if (Number.isFinite(storedValue)) return storedValue;
+  }
+  if (difference === 0) return 0;
+  const cost = reconciliationLineCost(line);
+  return cost === null ? null : Number((difference * cost).toFixed(2));
+};
 
 function PageHeader({ eyebrow, title, actions, icon = null, badges = [] }) {
   return (
@@ -242,6 +273,10 @@ function NativeGrid({
   onView,
   onEdit,
   canEditRow,
+  onApprove,
+  onCancel,
+  canApproveRow,
+  canCancelRow,
   pageSize = false,
   getRowKey,
   viewLabel = "View details",
@@ -293,6 +328,8 @@ function NativeGrid({
                       <div className="native-row-actions ts-row-actions">
                         {onView && <button type="button" className="view" title={viewLabel} aria-label={viewLabel} onClick={() => onView(rowNumber)}><Eye size={15}/></button>}
                         {onEdit && canEditRow?.(rowNumber) !== false && <button type="button" className="edit" title={editLabel} aria-label={editLabel} onClick={() => onEdit(rowNumber)}><Pencil size={14}/></button>}
+                        {onApprove && canApproveRow?.(rowNumber) !== false && <button type="button" className="approve" title="Approve reconciliation" aria-label="Approve reconciliation" onClick={() => onApprove(rowNumber)}><CheckCircle2 size={14}/></button>}
+                        {onCancel && canCancelRow?.(rowNumber) !== false && <button type="button" className="delete" title="Cancel reconciliation" aria-label="Cancel reconciliation" onClick={() => onCancel(rowNumber)}><X size={14}/></button>}
                       </div>
                     </td>
                   )}
@@ -1656,197 +1693,906 @@ function GoodsReceiptNotePreview({ view, onConvertToPurchase }) {
   );
 }
 
-function ReorderPlanning({ view }) {
-  const [currentView,setCurrentView]=useState(view);
-  const [drawer,setDrawer]=useState(null);
-  const [selected,setSelected]=useState([]);
-  const filters=usePreviewFilters(previewFilterDefaults.reorder);
-  const products=[
-    {row:["P001","Parle-G Gold","PCS","180","96","240","60","120","7","240","12.75","₹3,060","Demo: High"],company:"Tata Consumer",godown:"Main Godown",supplier:"Apex Distributors",history:[["This Month","96","Illustrative"],["Last Month","101","Illustrative"],["Previous Month","89","Illustrative"]]},
-    {row:["P002","Lay's Classic","PCS","42","52","120","30","72","5","180","18.20","₹3,276","Demo: Critical"],company:"Nestle",godown:"Market Yard",supplier:"Apex Distributors",history:[["This Month","52","Illustrative"],["Last Month","48","Illustrative"],["Previous Month","57","Illustrative"]]},
-    {row:["P003","Tata Salt","PCS","320","75","200","40","0","10","120","24.50","₹2,940","Demo: Normal"],company:"HUL",godown:"Main Godown",supplier:"Om Agencies",history:[["This Month","75","Illustrative"],["Last Month","68","Illustrative"],["Previous Month","81","Illustrative"]]},
-  ];
-  const filteredProducts=products.filter((product)=>(
-    (filters.applied.company==="All"||product.company===filters.applied.company)
-    && (filters.applied.godown==="All"||product.godown===filters.applied.godown)
-    && (filters.applied.supplier==="All"||product.supplier===filters.applied.supplier)
-    && (filters.applied.priority==="All"||product.row[12].replace(/^Demo:\s*/,"")===filters.applied.priority)
-    && product.row.join(" ").toLowerCase().includes(filters.applied.search.toLowerCase())
-  ));
-  const filteredRows=filteredProducts.map((product)=>product.row);
-  const selectedProducts=products.filter((product)=>selected.includes(product.row[0]));
-  const toggleAll=(visibleKeys)=>setSelected((current)=>{
-    const allSelected=visibleKeys.every((key)=>current.includes(key));
-    return allSelected?current.filter((key)=>!visibleKeys.includes(key)):[...new Set([...current,...visibleKeys])];
-  });
-  if(currentView==="entry") return <FeatureEntryForm title="Reorder Planning" onCancel={()=>setCurrentView("list")} fields={[
-    {label:"Request Date",value:"2026-12-18",type:"date"},
-    {label:"Supplier",value:"Apex Distributors",options:["Apex Distributors","Om Agencies"]},
-    {label:"Company",value:"Tata Consumer",options:["Tata Consumer","Nestle","HUL"]},
-    {label:"Godown",value:"Main Godown",options:["Main Godown","Market Yard"]},
-    {label:"Expected Delivery",value:"2026-12-22",type:"date"},
-    {label:"Reference",value:"REORDER-DEC-18"},
-  ]} columns={["Product Code","Product Name","Current Stock","Minimum Stock","Pending PO","Suggested Qty","Purchase Rate","Estimated Amount"]} rows={[
-    ["P001","Parle-G Gold","180","120","60","240","12.75","₹3,060"],
-    ["P002","Lay's Classic","42","72","30","180","18.20","₹3,276"],
-  ]}/>;
-  return (
-    <div className="native-preview-page erp-transaction-list-page sales-invoice-modern">
-      <PageHeader eyebrow="Stock Management" title="Reorder Planning" badges={[{label:"Review",value:filteredRows.length},{label:"Selected",value:selectedProducts.length},{label:"High/Critical",value:filteredRows.filter((row)=>/High|Critical/.test(row[12])).length}]} actions={<><button type="button" className="native-btn secondary" disabled title="Export is unavailable for sample rows"><Printer size={14}/>Export unavailable</button><button type="button" className="native-btn secondary" onClick={()=>setCurrentView("entry")}>New Planning Preview</button><button type="button" className="native-btn primary" disabled={!filteredProducts.length} onClick={()=>setDrawer(selectedProducts[0]||filteredProducts[0]||null)}>Review Suggestions</button></>}/>
-      <PreviewNotice>All quantities and rates are illustrative. Demand window, stock scope and reorder formula are not defined.</PreviewNotice>
-      <SearchFilterToolbar filters={filters} placeholder="Search product code or product name">
-        <Field label="Company" value={filters.draft.company} options={["All","Tata Consumer","Nestle","HUL"]} onChange={(value)=>filters.update("company",value)}/>
-        <Field label="Godown" value={filters.draft.godown} options={["All","Main Godown","Market Yard"]} onChange={(value)=>filters.update("godown",value)}/>
-        <Field label="Supplier" value={filters.draft.supplier} options={["All","Apex Distributors","Om Agencies"]} onChange={(value)=>filters.update("supplier",value)}/>
-        <Field label="Priority" value={filters.draft.priority} options={["All","Critical","High","Normal"]} onChange={(value)=>filters.update("priority",value)}/>
-      </SearchFilterToolbar>
-      <NativeGrid title="Purchase Reorder Suggestions — Illustrative" columns={["Product","Product Name","Unit","Current","Average Sales","Minimum","Safety","Pending PO","Lead Days","Suggested","Last Purchase Rate","Estimated Amount","Priority"]} rows={filteredRows} selectable selected={selected} getRowKey={(row)=>row[0]} onToggleRow={(productId)=>setSelected((items)=>items.includes(productId)?items.filter((item)=>item!==productId):[...items,productId])} onToggleAll={toggleAll} actions onView={(index)=>setDrawer(filteredProducts[index]||null)} pageSize/>
-      {drawer&&<Drawer title={`Product Analysis — ${drawer.row[0]} ${drawer.row[1]}`} onClose={()=>setDrawer(null)}>
-        <Summary items={[{label:"Current Stock · sample",value:drawer.row[3]},{label:"Average Sales · sample",value:drawer.row[4]},{label:"Suggested Qty · not calculated",value:drawer.row[9]}]}/>
-        <PreviewNotice>Product history and suggestion figures are synthetic; this is not a buying recommendation.</PreviewNotice>
-        <NativeGrid title="Illustrative Sales History" columns={["Period","Qty","Demand"]} rows={drawer.history}/>
-      </Drawer>}
-    </div>
-  );
-}
+function ReorderPlanning({ view, distributorId, firmId }) {
+  const [loading,setLoading]=useState(false);
+  const [error,setError]=useState("");
+  const [companies,setCompanies]=useState([]);
+  const [godowns,setGodowns]=useState([]);
+  const [rows,setRows]=useState([]);
+  const [companyCode,setCompanyCode]=useState("");
+  const [godownCode,setGodownCode]=useState("");
+  const [search,setSearch]=useState("");
+  const loadRequestRef=useRef(null);
 
-function CollectionReconciliation({ view }) {
-  const [currentView,setCurrentView]=useState(view);
-  const [dialog,setDialog]=useState(false);
-  const [selectedRecord,setSelectedRecord]=useState(null);
-  const filters=usePreviewFilters(previewFilterDefaults.collection);
-  const records=[
-    {load:"LD-4421",loadDate:"18-Dec-2026",salesman:"Rahul Patil",collectionDate:"18-Dec-2026",company:"Tata Consumer",type:"Tender",method:"Cash",recorded:"₹34,200",actual:"₹32,950",difference:"-₹1,250",review:"Demo: Unverified",remarks:"Recount cash"},
-    {load:"LD-4421",loadDate:"18-Dec-2026",salesman:"Rahul Patil",collectionDate:"18-Dec-2026",company:"Tata Consumer",type:"Tender",method:"UPI",recorded:"₹28,740",actual:"₹29,000",difference:"+₹260",review:"Demo: Verified",remarks:"Four merchant batches"},
-    {load:"LD-4421",loadDate:"18-Dec-2026",salesman:"Rahul Patil",collectionDate:"18-Dec-2026",company:"Tata Consumer",type:"Tender",method:"Cheque",recorded:"₹21,680",actual:"₹20,990",difference:"-₹690",review:"Demo: Pending",remarks:"Cheques 3 / 3"},
-    {load:"LD-4421",loadDate:"18-Dec-2026",salesman:"Rahul Patil",collectionDate:"18-Dec-2026",company:"Tata Consumer",type:"Transaction source",method:"Credit",recorded:"₹12,400",actual:"—",difference:"Not applicable",review:"Demo: Source only",remarks:"Not a tender"},
-    {load:"LD-4421",loadDate:"18-Dec-2026",salesman:"Rahul Patil",collectionDate:"18-Dec-2026",company:"Tata Consumer",type:"Transaction source",method:"Returns",recorded:"₹2,100",actual:"—",difference:"Not applicable",review:"Demo: Source only",remarks:"Not a tender"},
-    {load:"LD-4421",loadDate:"18-Dec-2026",salesman:"Rahul Patil",collectionDate:"18-Dec-2026",company:"Tata Consumer",type:"Transaction source",method:"Cancelled Invoices",recorded:"₹1,500",actual:"—",difference:"Not applicable",review:"Demo: Source only",remarks:"Not a tender"},
-    {load:"LD-4419",loadDate:"17-Dec-2026",salesman:"Neha Singh",collectionDate:"17-Dec-2026",company:"Nestle",type:"Tender",method:"UPI",recorded:"₹18,600",actual:"₹18,600",difference:"₹0",review:"Demo: Verified",remarks:"Illustrative second load"},
-  ];
-  const visibleRecords=records.filter((record)=>(
-    (filters.applied.loadNumber==="All"||record.load===filters.applied.loadNumber)
-    && isSamePreviewDate(record.loadDate,filters.applied.loadDate)
-    && (filters.applied.salesman==="All"||record.salesman===filters.applied.salesman)
-    && isSamePreviewDate(record.collectionDate,filters.applied.collectionDate)
-    && (filters.applied.company==="All"||record.company===filters.applied.company)
-    && `${record.load} ${record.salesman} ${record.company} ${record.type} ${record.method} ${record.remarks}`.toLowerCase().includes(filters.applied.search.toLowerCase())
-  ));
-  const tableRows=visibleRecords.map((record)=>[record.type,record.method,record.recorded,record.actual,record.difference,record.review,record.remarks]);
-  if(currentView==="entry") return <FeatureEntryForm title="Collection Reconciliation" onCancel={()=>setCurrentView("list")} fields={[
-    {label:"Load Number",value:"LD-4421",options:["LD-4421","LD-4419"]},
-    {label:"Load Date",value:"2026-12-18",type:"date"},
-    {label:"Salesman",value:"Rahul Patil",options:["Rahul Patil","Neha Singh"]},
-    {label:"Collection Date",value:"2026-12-18",type:"date"},
-    {label:"Company",value:"Tata Consumer",options:["Tata Consumer","Nestle","HUL"]},
-  ]} columns={["Payment Mode","Recorded Collection","Actual Handover","Difference","Verification","Remarks"]} rows={[
-    ["Cash","₹34,200","₹32,950","-₹1,250","Unverified","Recount cash"],
-    ["UPI","₹28,740","₹29,000","+₹260","Verified","Four merchant batches"],
-  ]}/>;
-  return (
-    <div className="native-preview-page erp-transaction-list-page sales-invoice-modern">
-      <PageHeader eyebrow="Transactions" title="Collection Reconciliation" badges={[{label:"Tender",value:visibleRecords.filter((record)=>record.type==="Tender").length},{label:"Source",value:visibleRecords.filter((record)=>record.type!=="Tender").length},{label:"Difference",value:"Not calculated"}]} actions={<><button type="button" className="native-btn secondary" disabled title="Printing is unavailable for sample records"><Printer size={14}/>Print unavailable</button><button type="button" className="native-btn primary" onClick={()=>setDialog(true)}>Review Difference Preview</button></>}/>
-      <PreviewNotice>Tender amounts and transaction-source amounts are separate. Reconciliation totals are not shown because their scope is unapproved.</PreviewNotice>
-      <SearchFilterToolbar filters={filters} placeholder="Search load, salesman or source">
-        <Field label="Load Number" value={filters.draft.loadNumber} options={["All","LD-4421","LD-4419"]} onChange={(value)=>filters.update("loadNumber",value)}/>
-        <Field label="Load Date" value={filters.draft.loadDate} type="date" onChange={(value)=>filters.update("loadDate",value)}/>
-        <Field label="Salesman" value={filters.draft.salesman} options={["All","Rahul Patil","Neha Singh"]} onChange={(value)=>filters.update("salesman",value)}/>
-        <Field label="Collection Date" value={filters.draft.collectionDate} type="date" onChange={(value)=>filters.update("collectionDate",value)}/>
-        <Field label="Company" value={filters.draft.company} options={["All","Tata Consumer","Nestle"]} onChange={(value)=>filters.update("company",value)}/>
-      </SearchFilterToolbar>
-      <NativeGrid title="Collection Comparison" columns={["Record Type","Tender / Source","Recorded Amount","Actual Handover","Difference","Review","Remarks"]} rows={tableRows} actions onView={(index)=>setSelectedRecord(visibleRecords[index]||null)} pageSize/>
-      {selectedRecord&&<Drawer title={`Collection Details — ${selectedRecord.load}`} onClose={()=>setSelectedRecord(null)}>
-        <Summary items={[
-          {label:"Load / Salesman",value:`${selectedRecord.load} / ${selectedRecord.salesman}`},
-          {label:"Collection Date",value:selectedRecord.collectionDate},
-          {label:"Record Type",value:selectedRecord.type},
-          {label:"Payment Mode",value:selectedRecord.method},
-          {label:"Recorded Amount",value:selectedRecord.recorded},
-          {label:"Actual Handover",value:selectedRecord.actual},
-          {label:"Difference",value:selectedRecord.difference},
-          {label:"Review",value:selectedRecord.review.replace(/^Demo:\s*/,"")},
-        ]}/>
-        <PreviewNotice>Sample details only. No receipt, settlement, or accounting record is changed.</PreviewNotice>
-      </Drawer>}
-      {dialog&&<Dialog title="Difference Review — Preview Only" onClose={()=>setDialog(false)}>
-        <FilterBar><Field label="Reason" value="Cash recount" options={["Cash recount","Cheque not handed","UPI difference"]}/><Field label="Remarks" value="Recounted by operator"/><Field label="Supporting Reference" value="Handover slip 4421"/></FilterBar>
-        <div className="native-info">This dialog is local only. It does not update receipts, Settle Load balances, outstanding, or accounting.</div>
-      </Dialog>}
-    </div>
-  );
-}
-
-function PhysicalStockReconciliation({ view }) {
-  const [currentView,setCurrentView]=useState(view);
-  const [tab,setTab]=useState("Stock Count");
-  const [drawer,setDrawer]=useState(null);
-  const filters=usePreviewFilters(previewFilterDefaults.physicalCount,["countDate","countDate"]);
-  const countRows=[
-    ["P001","Parle-G Gold","B2401","15.00","PCS","180","176","-4","Demo: Shortage","Damage checked"],
-    ["P002","Lay's Classic","B2408","20.00","PCS","96","96","0","Demo: Counted",""],
-    ["P003","Tata Salt","B2399","28.00","PCS","120","0","-120","Demo: Explicit Zero","Shelf count"],
-    ["P004","Himalaya Soap","B2211","55.00","PCS","0","","—","Demo: Not Counted",""],
-  ];
-  const countMetadata={
-    P001:{count:"CNT-00812",date:"2026-12-18",company:"Tata Consumer",godown:"Main Godown",countedBy:"Warehouse Staff"},
-    P002:{count:"CNT-00812",date:"2026-12-18",company:"Tata Consumer",godown:"Main Godown",countedBy:"Warehouse Staff"},
-    P003:{count:"CNT-00812",date:"2026-12-18",company:"Nestle",godown:"Market Yard",countedBy:"Warehouse Staff"},
-    P004:{count:"CNT-00812",date:"2026-12-18",company:"Nestle",godown:"Main Godown",countedBy:"Warehouse Staff"},
+  const load=async()=>{
+    const scope=JSON.stringify([distributorId,firmId]);
+    if(loadRequestRef.current?.scope===scope)return loadRequestRef.current.promise;
+    const request={scope,promise:null};
+    loadRequestRef.current=request;
+    setLoading(true);setError("");
+    request.promise=(async()=>{
+      try {
+        const params=new URLSearchParams();
+        if(companyCode)params.set("companyCode",companyCode);
+        if(godownCode)params.set("godownCode",godownCode);
+        const [lookupResponse,reorderResponse]=await Promise.all([
+          authenticatedFetch(`${API_URL}/stock/reconciliation/lookups`),
+          authenticatedFetch(`${API_URL}/stock/reorder${params.size?`?${params}`:""}`)
+        ]);
+        const [lookups,reorder]=await Promise.all([lookupResponse.json(),reorderResponse.json()]);
+        if(!lookupResponse.ok||!lookups.success)throw new Error(lookups.message||"Unable to load Company and Godown masters.");
+        if(!reorderResponse.ok||!reorder.success)throw new Error(reorder.message||"Unable to load reorder planning data.");
+        if(loadRequestRef.current!==request||localStorage.getItem("distributorId")!==distributorId||localStorage.getItem("firmId")!==firmId)return;
+        setCompanies(lookups.companies||[]);setGodowns(lookups.godowns||[]);setRows(reorder.rows||[]);
+      } catch(loadError){
+        if(loadRequestRef.current===request){setRows([]);setError(loadError.message||"Unable to load reorder planning.");}
+      } finally {
+        if(loadRequestRef.current===request){setLoading(false);loadRequestRef.current=null;}
+      }
+    })();
+    return request.promise;
   };
-  const filteredCountRows=countRows.filter((row)=>{
-    const metadata=countMetadata[row[0]];
-    return (!filters.applied.countNumber||metadata.count.toLowerCase().includes(filters.applied.countNumber.toLowerCase()))
-      && isWithinPreviewDateRange(metadata.date,filters.applied.countDate,filters.applied.countDate)
-      && (filters.applied.company==="All"||metadata.company===filters.applied.company)
-      && (filters.applied.godown==="All"||metadata.godown===filters.applied.godown)
-      && (filters.applied.countedBy==="All"||metadata.countedBy===filters.applied.countedBy)
-      && (filters.applied.status==="All"||row[8].replace(/^Demo:\s*/,"")===filters.applied.status)
-      && row.join(" ").toLowerCase().includes(filters.applied.search.toLowerCase());
+  useEffect(()=>{setCompanies([]);setGodowns([]);setRows([]);void load();},[distributorId,firmId]);
+
+  const visibleRows=rows.filter(row=>{
+    if(companyCode&&row.companyCode!==companyCode)return false;
+    if(godownCode&&row.godownCode!==godownCode)return false;
+    return !search||`${row.productCode} ${row.productName} ${row.godownName}`.toLowerCase().includes(search.toLowerCase());
   });
-  if(currentView==="entry") return <FeatureEntryForm title="Physical Stock Reconciliation" onCancel={()=>setCurrentView("list")} fields={[
-    {label:"Count Number",value:"CNT-00813"},
-    {label:"Count Date",value:"2026-12-18",type:"date"},
-    {label:"Company",value:"Tata Consumer",options:["Tata Consumer","Nestle","HUL"]},
-    {label:"Godown",value:"Main Godown",options:["Main Godown","Market Yard"]},
-    {label:"Counted By",value:"Warehouse Staff",options:["Warehouse Staff"]},
-    {label:"Status",value:"Draft",options:["Draft","In Progress","Review"]},
-  ]} columns={["Product Code","Product Name","Batch","ERP Qty","Physical Qty","Difference","Count Status","Remarks"]} rows={[
-    ["P001","Parle-G Gold","B2401","180","176","-4","Counted","Damage checked"],
-    ["P002","Lay's Classic","B2408","96","96","0","Counted",""],
-  ]}/>;
+  const gridRows=visibleRows.map(row=>[
+    row.productCode,
+    row.productName,
+    row.unit,
+    row.companyName||row.companyCode,
+    row.godownName||row.godownCode,
+    row.currentStock,
+    row.reorderLevel,
+    row.minimumHolding,
+    row.belowReorderLevel?"Below Reorder":"At or Above Reorder",
+  ]);
   return (
-    <div className="native-preview-page erp-transaction-list-page sales-invoice-modern">
-      <PageHeader eyebrow="Stock Management" title="Physical Stock Reconciliation" badges={[{label:"Lines",value:filteredCountRows.length},{label:"Not Counted",value:filteredCountRows.filter((row)=>row[8].includes("Not Counted")).length},{label:"Explicit Zero",value:filteredCountRows.filter((row)=>row[8].includes("Explicit Zero")).length}]} actions={<><button type="button" className="native-btn secondary" onClick={()=>setCurrentView("entry")}><Plus size={14}/>New Count Preview</button><button type="button" className="native-btn primary" onClick={()=>setTab("Discrepancy Review")}>Review Differences</button></>}/>
-      <PreviewNotice>Count values are illustrative. Blank means not counted; explicit zero is a counted value. No stock is adjusted.</PreviewNotice>
-      <Tabs tabs={["Stock Count","Discrepancy Review","Stock Adjustment Approval"]} current={tab} onChange={setTab}/>
-      {tab==="Stock Count"?<>
-        <SearchFilterToolbar filters={filters} placeholder="Search product code, name or batch">
-          <Field label="Count Number" value={filters.draft.countNumber} onChange={(value)=>filters.update("countNumber",value)}/>
-          <Field label="Count Date" value={filters.draft.countDate} type="date" onChange={(value)=>filters.update("countDate",value)}/>
-          <Field label="Company" value={filters.draft.company} options={["All","Tata Consumer","Nestle"]} onChange={(value)=>filters.update("company",value)}/>
-          <Field label="Godown" value={filters.draft.godown} options={["All","Main Godown","Market Yard"]} onChange={(value)=>filters.update("godown",value)}/>
-          <Field label="Counted By" value={filters.draft.countedBy} options={["All","Warehouse Staff"]} onChange={(value)=>filters.update("countedBy",value)}/>
-          <Field label="Status" value={filters.draft.status} options={["All","Shortage","Counted","Explicit Zero","Not Counted"]} onChange={(value)=>filters.update("status",value)}/>
-        </SearchFilterToolbar>
-        <NativeGrid title="Stock Count Grid — Illustrative" columns={["Product Code","Product Name","Batch","MRP","Unit","ERP Qty","Physical Qty","Difference","Count Status","Remarks"]} rows={filteredCountRows} actions onView={(index)=>setDrawer(filteredCountRows[index]||null)} pageSize/>
-        {drawer&&<Drawer title={`Count Line — ${drawer[0]} ${drawer[1]}`} onClose={()=>setDrawer(null)}>
-          <Summary items={[{label:"ERP Qty · sample",value:drawer[5]},{label:"Physical Qty",value:drawer[6]===""?"Not counted":drawer[6]},{label:"Difference · sample",value:drawer[7]},{label:"Count Status",value:drawer[8]}]}/>
-          <PreviewNotice>Difference and snapshot values are sample data; movements are not reconciled.</PreviewNotice>
-        </Drawer>}
-      </>:tab==="Discrepancy Review"?<>
-        <NativeGrid title="Discrepancy Review — Illustrative" columns={["Product","ERP Snapshot","Physical","Intervening Movement","Reconciled Qty","Difference","Reason","Review"]} rows={[
-          ["Parle-G Gold","180","176","-2 Sales","178","-2","Damage / breakage","Demo: Pending"],
-          ["Tata Salt","120","0","0","120","-120","Shelf missing","Demo: Review"],
-        ]} pageSize/>
-      </>:<>
-        <NativeGrid title="Proposed Stock Adjustments — Preview" columns={["Request","Count","Product","ERP Qty","Physical Qty","Adjustment","Status"]} rows={[
-          ["Sample ADJ-221","CNT-00812","Parle-G Gold","180","176","-4","Demo: Pending"],
-          ["Sample ADJ-222","CNT-00812","Tata Salt","120","0","-120","Demo: Pending"],
-        ]} pageSize/>
-        <div className="native-entry-footer"><span>Adjustment posting is unavailable; sample quantities are not changed.</span><div><button type="button" className="native-btn secondary" disabled>Reject unavailable</button><button type="button" className="native-btn primary" disabled>Approve unavailable</button></div></div>
-      </>}
+    <div className="purchase-billing-page purchase-invoice-compact native-feature-preview stock-reorder-page">
+      <div className="purchase-billing-card">
+        <header className="purchase-billing-header">
+          <div className="purchase-billing-title-wrap">
+            <h2>Reorder Planning</h2>
+            <span className="purchase-billing-badge">{visibleRows.length} Products</span>
+          </div>
+          <div className="purchase-billing-header-actions">
+            <button type="button" className="native-btn secondary" onClick={load} disabled={loading}>Refresh</button>
+          </div>
+        </header>
+        {error&&<div className="native-preview-notice" role="alert">{error} <button type="button" className="native-btn secondary" onClick={()=>void load()} disabled={loading}>Retry</button></div>}
+        <section className="purchase-billing-section purchase-header-section">
+          <div className="purchase-section-heading"><div className="purchase-section-title"><span className="purchase-section-dot"/><h3>Planning Filters</h3></div></div>
+          <div className="purchase-header-grid grn-header-grid stock-reorder-filters">
+            <label className="labeled-input"><span>Company</span><select className="erp-select" value={companyCode} onChange={event=>setCompanyCode(event.target.value)}><option value="">All Companies</option>{companies.map(row=><option key={row.companyCode} value={row.companyCode}>{row.companyName} ({row.companyCode})</option>)}</select></label>
+            <label className="labeled-input"><span>Godown</span><select className="erp-select" value={godownCode} onChange={event=>setGodownCode(event.target.value)}><option value="">All Godowns</option>{godowns.map(row=><option key={row.godownCode} value={row.godownCode}>{row.godownName} ({row.godownCode})</option>)}</select></label>
+            <label className="labeled-input stock-reorder-search"><span>Search</span><input className="erp-input" value={search} onChange={event=>setSearch(event.target.value)} placeholder="Product code, name or godown"/></label>
+            <button type="button" className="native-btn primary stock-reorder-apply" onClick={load} disabled={loading}>Apply Filters</button>
+          </div>
+        </section>
+        <section className="purchase-billing-section purchase-product-section stock-reorder-section">
+          <div className="purchase-section-heading"><div className="purchase-section-title"><span className="purchase-section-dot"/><h3>Configured Reorder and Minimum Stock</h3></div></div>
+          {loading
+            ? <div className="stock-reorder-loading" role="status"><span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true"/>Loading reorder planning...</div>
+            : <NativeGrid columns={["Product Code","Product Name","Unit","Company","Godown","Current Stock","Reorder Level","Minimum Holding","Status"]} rows={gridRows} pageSize/>}
+        </section>
+      </div>
     </div>
   );
+}
+
+function PhysicalStockReconciliation({ view, distributorId, firmId }) {
+  const [currentView,setCurrentView]=useState(view==="entry"||view==="form"?"entry":"list");
+  const {dirty,markDirty,resetDirty,requestCancel,dialog:exitDialog}=useFormExitGuard();
+  const [tab,setTab]=useState("Stock Count");
+  const [recordSearch,setRecordSearch]=useState("");
+  const [loading,setLoading]=useState(false);
+  const [error,setError]=useState("");
+  const [successMessage,setSuccessMessage]=useState("");
+  const [companies,setCompanies]=useState([]);
+  const [godowns,setGodowns]=useState([]);
+  const [records,setRecords]=useState([]);
+  const [recordPagination,setRecordPagination]=useState({page:1,pageSize:50,total:0,loaded:0});
+  const [selectedRecord,setSelectedRecord]=useState(null);
+  const [companyCode,setCompanyCode]=useState("");
+  const [godownCode,setGodownCode]=useState("");
+  const [reconciliationDate,setReconciliationDate]=useState(new Date().toISOString().slice(0,10));
+  const [countedBy,setCountedBy]=useState(localStorage.getItem("userName")||"");
+  const [narration,setNarration]=useState("");
+  const [lines,setLines]=useState([]);
+  const [selectionExpanded,setSelectionExpanded]=useState(true);
+  const [gridMaximized,setGridMaximized]=useState(false);
+  const [gridPage,setGridPage]=useState(1);
+  const [gridPageSize,setGridPageSize]=useState(50);
+  const [gridSearch,setGridSearch]=useState("");
+  const [gridStatusFilter,setGridStatusFilter]=useState("all");
+  const [gridSort,setGridSort]=useState("productCode");
+  const [gridSortDirection,setGridSortDirection]=useState("asc");
+  const [uploadProgress,setUploadProgress]=useState(null);
+  const [uploadSessionId,setUploadSessionId]=useState("");
+  const lookupRequestRef=useRef(null);
+  const saveInFlightRef=useRef(false);
+  const snapshotRequestRef=useRef(0);
+  const snapshotScopeRef=useRef(JSON.stringify([distributorId,firmId,companyCode,godownCode]));
+  useEffect(()=>{
+    setCurrentView(view==="entry"||view==="form"?"entry":"list");
+  },[view]);
+  const importInputRef=useRef(null);
+  const [importPreview,setImportPreview]=useState(null);
+  const isReadOnly=Boolean(selectedRecord&&!["Draft","Counted","Reviewed"].includes(selectedRecord.Status));
+
+  const loadLookupsAndRecords=async()=>{
+    const scope=JSON.stringify([distributorId,firmId]);
+    if(lookupRequestRef.current?.scope===scope)return lookupRequestRef.current.promise;
+    const request={scope,promise:null};
+    lookupRequestRef.current=request;
+    setLoading(true); setError("");
+    request.promise=(async()=>{
+      try {
+        const [lookupResponse,listResponse]=await Promise.all([
+          authenticatedFetch(`${API_URL}/stock/reconciliation/lookups`),
+          authenticatedFetch(`${API_URL}/stock/reconciliation?${new URLSearchParams({page:"1",pageSize:"50",q:recordSearch})}`)
+        ]);
+        const [lookups,list]=await Promise.all([lookupResponse.json(),listResponse.json()]);
+        if(!lookupResponse.ok||!lookups.success) throw new Error(lookups.message||"Unable to load reconciliation masters.");
+        if(!listResponse.ok||!list.success) throw new Error(list.message||"Unable to load reconciliations.");
+        if(lookupRequestRef.current!==request||localStorage.getItem("distributorId")!==distributorId||localStorage.getItem("firmId")!==firmId)return;
+        setCompanies(lookups.companies||[]);
+        setGodowns(lookups.godowns||[]);
+        setRecords(list.records||[]);
+        setRecordPagination(list.pagination||{page:1,pageSize:50,total:(list.records||[]).length,loaded:(list.records||[]).length});
+      } catch(loadError) {
+        if(lookupRequestRef.current===request)setError(loadError.message||"Unable to load reconciliation data.");
+      } finally {
+        if(lookupRequestRef.current===request){setLoading(false);lookupRequestRef.current=null;}
+      }
+    })();
+    return request.promise;
+  };
+  useEffect(()=>{
+    snapshotRequestRef.current+=1;
+    snapshotScopeRef.current=JSON.stringify([distributorId,firmId,"",""]);
+    setCompanies([]);setGodowns([]);setRecords([]);setSelectedRecord(null);
+    setCompanyCode("");setGodownCode("");setLines([]);
+    void loadLookupsAndRecords();
+  },[distributorId,firmId]);
+  useEffect(()=>{
+    if(currentView!=="list")return undefined;
+    const timeout=window.setTimeout(async()=>{
+      try {
+        const response=await authenticatedFetch(`${API_URL}/stock/reconciliation?${new URLSearchParams({page:String(recordPagination.page),pageSize:"50",q:recordSearch})}`);
+        const body=await response.json();
+        if(response.ok&&body.success){
+          setRecords(body.records||[]);
+          setRecordPagination(body.pagination||{page:1,pageSize:50,total:(body.records||[]).length,loaded:(body.records||[]).length});
+        }
+      } catch {}
+    },250);
+    return()=>window.clearTimeout(timeout);
+  },[recordSearch,recordPagination.page,currentView,distributorId,firmId]);
+
+  const changeStockIdentity=(nextCompanyCode,nextGodownCode)=>{
+    snapshotRequestRef.current+=1;
+    snapshotScopeRef.current=JSON.stringify([distributorId,firmId,nextCompanyCode,nextGodownCode]);
+    setCompanyCode(nextCompanyCode);setGodownCode(nextGodownCode);
+    setLines([]);setError("");setLoading(false);setSelectionExpanded(true);setGridPage(1);setGridSearch("");
+  };
+  const requestStockIdentityChange=(nextCompanyCode,nextGodownCode)=>{
+    const change=()=>changeStockIdentity(nextCompanyCode,nextGodownCode);
+    if(lines.length)requestCancel(change,{saving:loading});
+    else change();
+  };
+
+  const openNew=()=>{
+    resetDirty();
+    setSelectedRecord(null); setLines([]); setNarration("");
+    setReconciliationDate(new Date().toISOString().slice(0,10));
+    setSelectionExpanded(true);setGridPage(1);setGridSearch("");
+    setCurrentView("entry");
+  };
+  const loadSnapshot=async()=>{
+    if(!companyCode||!godownCode){setError("Select Company and Godown before loading stock.");return;}
+    const request=++snapshotRequestRef.current;
+    const scope=JSON.stringify([distributorId,firmId,companyCode,godownCode]);
+    snapshotScopeRef.current=scope;
+    const isCurrentRequest=()=>request===snapshotRequestRef.current&&scope===snapshotScopeRef.current&&
+      localStorage.getItem("distributorId")===distributorId&&localStorage.getItem("firmId")===firmId;
+    setLoading(true); setError("");
+    try {
+      const response=await authenticatedFetch(`${API_URL}/stock/reconciliation/snapshot?${new URLSearchParams({companyCode,godownCode})}`);
+      const body=await response.json();
+      if(!response.ok||!body.success) throw new Error(body.message||"Unable to load stock snapshot.");
+      if(!isCurrentRequest())return;
+      setLines(body.lines||[]);
+      setSelectionExpanded(false);setGridMaximized(true);setGridPage(1);
+    } catch(loadError){if(isCurrentRequest()){setLines([]);setError(loadError.message||"Unable to load stock snapshot.");}}
+    finally{if(isCurrentRequest())setLoading(false);}
+  };
+  const openRecord=async(record)=>{
+    setLoading(true);setError("");
+    try {
+      const response=await authenticatedFetch(`${API_URL}/stock/reconciliation/${encodeURIComponent(record._id)}`);
+      const body=await response.json();
+      if(!response.ok||!body.success) throw new Error(body.message||"Unable to load reconciliation.");
+      setSelectedRecord(body.record);
+      resetDirty();
+      changeStockIdentity(body.record.CompanyCode||"",body.record.GDCode||"");
+      setReconciliationDate(body.record.ReconciliationDate||"");setCountedBy(body.record.CountedBy||"");
+      setNarration(body.record.Narration||"");setLines(body.record.Lines||[]);setSelectionExpanded(false);setGridPage(1);setCurrentView("entry");setTab("Stock Count");
+    } catch(loadError){setError(loadError.message||"Unable to load reconciliation.");}
+    finally{setLoading(false);}
+  };
+  const approveReconciliationFromList=async(record)=>{
+    setLoading(true);setError("");setSuccessMessage("");
+    try{
+      let recordId=record._id;
+      if(["Draft","Counted","Reviewed","Adjustment Draft Generated"].includes(record.Status)){
+        const generateResponse=await authenticatedFetch(`${API_URL}/stock/reconciliation/${encodeURIComponent(recordId)}/generate`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({reason:record.Narration||""})});
+        const generated=await generateResponse.json();
+        if(!generateResponse.ok||!generated.success)throw new Error(generated.message||"Unable to approve reconciliation.");
+      }
+      const postResponse=await authenticatedFetch(`${API_URL}/stock/reconciliation/${encodeURIComponent(recordId)}/post`,{method:"POST"});
+      const posted=await postResponse.json();
+      if(!postResponse.ok||!posted.success)throw new Error(posted.message||"Unable to post reconciliation.");
+      setSuccessMessage("Reconciliation approved and posted.");
+      await loadLookupsAndRecords();
+    }catch(approveError){setError(approveError.message||"Unable to approve reconciliation.");}
+    finally{setLoading(false);}
+  };
+  const cancelReconciliationFromList=async(record)=>{
+    const confirmed=await appConfirm({
+      type:"danger",
+      title:record.Status==="Posted"?"Reverse reconciliation?":"Cancel reconciliation draft?",
+      message:record.Status==="Posted"
+        ?`Reverse reconciliation ${record.ReconciliationNo||""} and all generated stock adjustments exactly once?`
+        :`Cancel reconciliation ${record.ReconciliationNo||""} and its pending drafts?`,
+      confirmText:record.Status==="Posted"?"Reverse Reconciliation":"Cancel Draft",
+      cancelText:"Keep",
+    });
+    if(!confirmed)return;
+    setLoading(true);setError("");
+    try{
+      const response=await authenticatedFetch(`${API_URL}/stock/reconciliation/${encodeURIComponent(record._id)}/cancel`,{method:"POST"});
+      const body=await response.json();
+      if(!response.ok||!body.success)throw new Error(body.message||"Unable to cancel reconciliation.");
+      setSuccessMessage(record.Status==="Posted"?"Reconciliation reversed.":"Reconciliation draft cancelled.");
+      await loadLookupsAndRecords();
+    }catch(cancelError){setError(cancelError.message||"Unable to cancel reconciliation.");}
+    finally{setLoading(false);}
+  };
+  const updatePhysicalQuantity=(lineId,value)=>{
+    markDirty();
+    setLines(current=>current.map(line=>{
+      if(line.lineId!==lineId)return line;
+      if(String(value??"")===""){
+        return {...line,physicalQuantity:"",difference:null,differenceValue:null,countStatus:"Not Counted",adjustmentType:"Not Counted",adjustmentQuantity:0,reason:""};
+      }
+      const physical=Number(value);
+      if(!Number.isFinite(physical)||physical<0){
+        return {...line,physicalQuantity:String(value),difference:null,differenceValue:null,countStatus:"Invalid",adjustmentType:"Requires Investigation",adjustmentQuantity:0};
+      }
+      const erp=Number(line.erpQuantity||0);
+      const difference=physical-erp;
+      const investigation=erp<0;
+      const updatedLine={...line,physicalQuantity:physical,difference,countStatus:"Counted",
+        adjustmentType:investigation?"Requires Investigation":difference>0?"Stock In":difference<0?"Stock Out":"Matched",
+        adjustmentQuantity:investigation?0:Math.abs(difference),
+        verificationStatus:investigation?"Negative ERP Stock":"Stock Verified",differenceValue:null};
+      return {...updatedLine,differenceValue:reconciliationLineDifferenceValue(updatedLine,false)};
+    }));
+  };
+  const persistDraft=async(lineOverride=null)=>{
+    const sourceLines=lineOverride||lines;
+    if(!companyCode||!godownCode||!sourceLines.length)throw new Error("Select Company, Godown and load stock before saving.");
+    if(sourceLines.some(line=>line.countStatus==="Invalid"))throw new Error("Correct negative physical quantities before saving.");
+    const stagedLineCount=sourceLines.length;
+    if(stagedLineCount>250){
+      const createResponse=await authenticatedFetch(`${API_URL}/stock/reconciliation/upload/session`,{
+        method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({companyCode,godownCode,reconciliationDate,countedBy,narration,totalLines:stagedLineCount,snapshotAt:sourceLines[0]?.snapshotAt,reconciliationId:selectedRecord?._id||""})
+      });
+      const created=await createResponse.json();
+      if(!createResponse.ok||!created.success)throw new Error(created.message||"Unable to start reconciliation upload.");
+      setUploadSessionId(created.sessionId);
+      try{localStorage.setItem("erp-physical-reconciliation-upload",JSON.stringify({sessionId:created.sessionId,distributorId,firmId,expiresAt:created.expiresAt}));}catch{}
+      const checksum=async(value)=>{
+        const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(value)));
+        return [...new Uint8Array(digest)].map(byte=>byte.toString(16).padStart(2,"0")).join("");
+      };
+      const chunkSize=250;
+      const chunkCount=Math.ceil(stagedLineCount/chunkSize);
+      for(let chunkIndex=0;chunkIndex<chunkCount;chunkIndex+=1){
+        const chunk=sourceLines.slice(chunkIndex*chunkSize,(chunkIndex+1)*chunkSize);
+        const chunkChecksum=await checksum(chunk);
+        let uploaded=false;
+        let chunkError=null;
+        for(let attempt=0;attempt<3&&!uploaded;attempt+=1){
+          try {
+            setUploadProgress({received:chunkIndex+(attempt===0?0:1),total:chunkCount,label:`Uploading chunk ${chunkIndex+1} of ${chunkCount}`});
+            const response=await authenticatedFetch(`${API_URL}/stock/reconciliation/upload/${encodeURIComponent(created.sessionId)}/chunk/${chunkIndex}`,{
+              method:"PUT",headers:{"Content-Type":"application/json"},
+              body:JSON.stringify({checksum:chunkChecksum,lines:chunk})
+            });
+            const body=await response.json();
+            if(!response.ok||!body.success)throw new Error(body.message||"Unable to upload reconciliation chunk.");
+            uploaded=true;
+            setUploadProgress({received:chunkIndex+1,total:chunkCount,label:`Uploaded chunk ${chunkIndex+1} of ${chunkCount}`});
+          } catch(error){chunkError=error;}
+        }
+        if(!uploaded)throw new Error(chunkError?.message||`Unable to upload reconciliation chunk ${chunkIndex+1}.`);
+      }
+      setUploadProgress({received:chunkCount,total:chunkCount,label:"Finalizing reconciliation draft"});
+      const finalizeResponse=await authenticatedFetch(`${API_URL}/stock/reconciliation/upload/${encodeURIComponent(created.sessionId)}/finalize`,{
+        method:"POST",headers:{"Content-Type":"application/json"},body:"{}"
+      });
+      const finalized=await finalizeResponse.json();
+      if(!finalizeResponse.ok||!finalized.success)throw new Error(finalized.message||"Unable to finalize reconciliation draft.");
+      setUploadProgress(null);
+      setUploadSessionId("");
+      try{localStorage.removeItem("erp-physical-reconciliation-upload");}catch{}
+      return finalized.record;
+    }
+    const reconciliationOperationId=selectedRecord?._id?"":(crypto?.randomUUID?.()||`reconciliation-${Date.now()}-${Math.random()}`);
+    const response=await authenticatedFetch(selectedRecord?._id?`${API_URL}/stock/reconciliation/${encodeURIComponent(selectedRecord._id)}`:`${API_URL}/stock/reconciliation`,{
+      method:selectedRecord?._id?"PUT":"POST",headers:{"Content-Type":"application/json",...(reconciliationOperationId?{"Idempotency-Key":reconciliationOperationId}:{})},
+      body:JSON.stringify({companyCode,godownCode,reconciliationDate,countedBy,narration,snapshotAt:sourceLines[0]?.snapshotAt,lines:sourceLines})
+    });
+    const body=await response.json();
+    if(!response.ok||!body.success)throw new Error(body.message||"Unable to save reconciliation.");
+    return body.record;
+  };
+  const saveDraft=async()=>{
+    if(saveInFlightRef.current)return;
+    saveInFlightRef.current=true;
+    setLoading(true);setError("");setSuccessMessage("");
+    try {
+      const record=await persistDraft();
+      setSelectedRecord(record);setLines(record.Lines||lineOverride||lines);
+      resetDirty();
+      setSuccessMessage("Record saved successfully.");
+      await loadLookupsAndRecords();
+    } catch(saveError){setError(saveError.message||"Unable to save reconciliation.");}
+    finally{saveInFlightRef.current=false;setLoading(false);}
+  };
+  const saveAndApprove=async(lineOverride=null)=>{
+    if(saveInFlightRef.current)return;
+    saveInFlightRef.current=true;
+    setLoading(true);setError("");setSuccessMessage("");
+    try {
+      const record=await persistDraft(lineOverride);
+      setSelectedRecord(record);setLines(record.Lines||lines);
+      resetDirty();
+      const generateResponse=await authenticatedFetch(`${API_URL}/stock/reconciliation/${encodeURIComponent(record._id)}/generate`,{
+        method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({reason:narration})
+      });
+      const generated=await generateResponse.json();
+      if(!generateResponse.ok||!generated.success)throw new Error(generated.message||"Unable to generate adjustment drafts.");
+      setSelectedRecord({...record,Status:"Adjustment Draft Generated"});
+      const postResponse=await authenticatedFetch(`${API_URL}/stock/reconciliation/${encodeURIComponent(record._id)}/post`,{method:"POST"});
+      const posted=await postResponse.json();
+      if(!postResponse.ok||!posted.success)throw new Error(posted.message||"Draft saved, but approval could not be completed.");
+      await openRecord({_id:record._id});await loadLookupsAndRecords();
+      setSuccessMessage("Record saved successfully.");
+    } catch(approvalError){setError(approvalError.message||"Unable to save and approve reconciliation.");}
+    finally{saveInFlightRef.current=false;setLoading(false);}
+  };
+  const generate=async()=>{
+    if(!selectedRecord?._id){setError("Save the reconciliation before generating drafts.");return;}
+    setLoading(true);setError("");
+    try {
+      const response=await authenticatedFetch(`${API_URL}/stock/reconciliation/${encodeURIComponent(selectedRecord._id)}/generate`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({reason:narration})});
+      const body=await response.json();
+      if(!response.ok||!body.success)throw new Error(body.message||"Unable to generate adjustment drafts.");
+      await openRecord({_id:selectedRecord._id});setTab("Stock Adjustment Approval");
+    } catch(generateError){setError(generateError.message||"Unable to generate adjustment drafts.");}
+    finally{setLoading(false);}
+  };
+  const post=async()=>{
+    if(!selectedRecord?._id)return;
+    setLoading(true);setError("");
+    try {
+      const response=await authenticatedFetch(`${API_URL}/stock/reconciliation/${encodeURIComponent(selectedRecord._id)}/post`,{method:"POST"});
+      const body=await response.json();
+      if(!response.ok||!body.success)throw new Error(body.message||"Unable to post reconciliation.");
+      await openRecord({_id:selectedRecord._id});await loadLookupsAndRecords();
+    } catch(postError){setError(postError.message||"Unable to post reconciliation.");}
+    finally{setLoading(false);}
+  };
+  const cancelReconciliation=async()=>{
+    if(!selectedRecord?._id)return;
+    const isPosted=selectedRecord.Status==="Posted";
+    const confirmed=await appConfirm({
+      type:"danger",
+      title:isPosted?"Reverse posted reconciliation?":"Cancel reconciliation draft?",
+      message:isPosted
+        ?"Reverse this posted reconciliation and its generated stock adjustments?"
+        :"Cancel this reconciliation and any pending generated adjustment drafts?",
+      confirmText:isPosted?"Reverse Reconciliation":"Cancel Draft",
+      cancelText:"Keep Reconciliation",
+    });
+    if(!confirmed)return;
+    setLoading(true);setError("");
+    try {
+      const response=await authenticatedFetch(`${API_URL}/stock/reconciliation/${encodeURIComponent(selectedRecord._id)}/cancel`,{method:"POST"});
+      const body=await response.json();
+      if(!response.ok||!body.success)throw new Error(body.message||"Unable to cancel reconciliation.");
+      await openRecord({_id:selectedRecord._id});await loadLookupsAndRecords();
+    } catch(cancelError){setError(cancelError.message||"Unable to cancel reconciliation.");}
+    finally{setLoading(false);}
+  };
+  const exportExcel=()=>{
+    const rows=lines.map(line=>({
+      "Source Reconciliation":selectedRecord?.ReconciliationNo||"",
+      "Line ID":line.lineId,"Product Code":line.productCode,"Product Name":line.productName,
+      "Company":selectedRecord?.CompanyName||companyCode,"Godown":selectedRecord?.GodownName||godownCode,
+      "Batch":line.batch,"MRP":line.mrp,"Unit":line.unit,"BoxPack":line.boxPack,
+      "Batch PRate":reconciliationLineCost(line)??"",
+      "ERP Quantity":line.erpQuantity,"Physical Quantity":line.physicalQuantity===""||line.physicalQuantity==null?"":line.physicalQuantity,
+      "Difference":line.difference??"","Difference Value":reconciliationLineDifferenceValue(line)??"",
+      "Snapshot At":line.snapshotAt||selectedRecord?.SnapshotAt||"",
+      "Adjustment":line.adjustmentType,"Reason":line.reason||""
+    }));
+    const sheet=XLSX.utils.json_to_sheet(rows);
+    const workbook=XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook,sheet,"Physical Count");
+    XLSX.writeFile(workbook,`${selectedRecord?.ReconciliationNo||"Physical-Stock-Count"}.xlsx`);
+  };
+  const downloadTemplate=()=>{
+    const template=[{
+      "Product Code":"",
+      "Product Name":"",
+      "Company":selectedRecord?.CompanyName||companyCode,
+      "Godown":selectedRecord?.GodownName||godownCode,
+      "Batch":"",
+      "MRP":"",
+      "Unit":"",
+      "Pack":"",
+      "ERP Quantity for Reference":"",
+      "Physical Quantity":"",
+      "Reason":"",
+      "Remarks":"",
+    }];
+    const sheet=XLSX.utils.json_to_sheet(template);
+    const workbook=XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook,sheet,"Physical Count Template");
+    XLSX.writeFile(workbook,"Physical-Stock-Count-Template.xlsx");
+  };
+  const downloadAdjustmentFile=(direction)=>{
+    const adjustmentLines=lines.filter(line=>line.adjustmentType===direction);
+    if(!adjustmentLines.length){setError(`There are no valid ${direction} lines to export.`);return;}
+    const rows=adjustmentLines.map(line=>({
+      "Source Reconciliation":selectedRecord?.ReconciliationNo||"",
+      "Source Line ID":line.lineId,
+      "Company":selectedRecord?.CompanyName||companyCode,
+      "Godown":selectedRecord?.GodownName||godownCode,
+      "Product Code":line.productCode,
+      "Product Identity":line.productId||line.productCode,
+      "Product Name":line.productName,
+      "Batch":line.batch,
+      "MRP":line.mrp,
+      "Unit":line.unit,
+      "BoxPack":line.boxPack,
+      "Batch PRate":reconciliationLineCost(line)??"",
+      "Verified ERP Quantity":line.erpQuantity,
+      "Physical Quantity":line.physicalQuantity,
+      "Adjustment Quantity":line.adjustmentQuantity,
+      "Difference Value":reconciliationLineDifferenceValue(line)??"",
+      "Adjustment Direction":direction,
+      "Reason":line.reason||"",
+    }));
+    const workbook=XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook,XLSX.utils.json_to_sheet(rows),direction==="Stock In"?"Stock In":"Stock Out");
+    XLSX.writeFile(workbook,`${selectedRecord?.ReconciliationNo||"Physical-Stock-Count"}-${direction==="Stock In"?"STOCK-IN":"STOCK-OUT"}.xlsx`);
+  };
+  const importExcel=async(event)=>{
+    const file=event.target.files?.[0];
+    if(!file)return;
+    if(!companyCode||!godownCode){setError("Select Company and Godown before importing.");event.target.value="";return;}
+    setLoading(true);setError("");setImportPreview(null);
+    try {
+      const data=await file.arrayBuffer();
+      const workbook=XLSX.read(data,{type:"array"});
+      const sheet=workbook.Sheets[workbook.SheetNames[0]];
+      const rows=XLSX.utils.sheet_to_json(sheet,{defval:""});
+      const snapshotsByIdentity=new Map(lines.map(line=>[
+        `${String(line.productCode).toUpperCase()}\u0000${String(line.batch||".")}\u0000${Number(line.mrp||0)}`,line
+      ]));
+      const normalized=rows.map(row=>{
+        const productCode=String(row["Product Code"]||row.productCode||"").trim();
+        const batch=String(row["Batch"]||row.batch||".").trim()||".";
+        const mrp=row["MRP"]??row.mrp;
+        const snapshot=snapshotsByIdentity.get(`${productCode.toUpperCase()}\u0000${batch}\u0000${Number(mrp||0)}`);
+        return {
+          productCode,batch,mrp,
+          physicalQuantity:row["Physical Quantity"]??row.physicalQuantity,
+          ...(snapshot?{
+            lineId:snapshot.lineId,erpQuantity:snapshot.erpQuantity,
+            inventoryCost:snapshot.inventoryCost,purchaseRate:snapshot.purchaseRate,
+            snapshotAt:snapshot.snapshotAt,
+          }:{}),
+        };
+      });
+      if(normalized.length>250){
+        if(normalized.length>10000)throw new Error("The reconciliation import supports at most 10000 rows.");
+        const createResponse=await authenticatedFetch(`${API_URL}/stock/reconciliation/upload/session`,{
+          method:"POST",headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({companyCode,godownCode,reconciliationDate,countedBy,narration,totalLines:normalized.length,snapshotAt:normalized[0]?.snapshotAt,reconciliationId:selectedRecord?._id||"",importMode:"Excel"})
+        });
+        const created=await createResponse.json();
+        if(!createResponse.ok||!created.success)throw new Error(created.message||"Unable to start reconciliation import.");
+        for(let chunkIndex=0;chunkIndex<created.chunkCount;chunkIndex+=1){
+          const chunk=normalized.slice(chunkIndex*created.chunkSize,(chunkIndex+1)*created.chunkSize);
+          const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(chunk)));
+          const checksum=[...new Uint8Array(digest)].map(byte=>byte.toString(16).padStart(2,"0")).join("");
+          let uploaded=false;
+          for(let attempt=0;attempt<3&&!uploaded;attempt+=1){
+            const chunkResponse=await authenticatedFetch(`${API_URL}/stock/reconciliation/upload/${encodeURIComponent(created.sessionId)}/chunk/${chunkIndex}`,{
+              method:"PUT",headers:{"Content-Type":"application/json"},
+              body:JSON.stringify({checksum,lines:chunk})
+            });
+            const chunkBody=await chunkResponse.json();
+            if(chunkResponse.ok&&chunkBody.success)uploaded=true;
+          }
+          if(!uploaded)throw new Error(`Unable to upload reconciliation import chunk ${chunkIndex+1}.`);
+        }
+        const finalizeResponse=await authenticatedFetch(`${API_URL}/stock/reconciliation/upload/${encodeURIComponent(created.sessionId)}/finalize`,{
+          method:"POST",headers:{"Content-Type":"application/json"},body:"{}"
+        });
+        const finalized=await finalizeResponse.json();
+        if(!finalizeResponse.ok||!finalized.success)throw new Error(finalized.message||"Unable to finalize reconciliation import.");
+        const record=finalized.record;
+        setSelectedRecord(record);setLines(record.Lines||[]);
+        setImportPreview({
+          accepted:(record.Lines||[]).filter(line=>line.countStatus==="Counted"),
+          rejected:(record.Lines||[]).filter(line=>line.countStatus==="Invalid"||line.countStatus==="Not Counted"),
+          duplicates:[],
+          stockIn:(record.Totals?.excesses||0),stockOut:(record.Totals?.shortages||0),
+          matched:record.Totals?.matched||0,uncounted:record.Totals?.uncounted||0,
+        });
+        const confirmed=await appConfirm({
+          type:"warning",
+          title:"Post imported reconciliation?",
+          message:`Post ${normalized.length} imported lines and generate the required Stock In and Stock Out vouchers?`,
+          confirmText:"Confirm and Post",
+          cancelText:"Cancel",
+        });
+        if(!confirmed)return;
+        const generateResponse=await authenticatedFetch(`${API_URL}/stock/reconciliation/${encodeURIComponent(record._id)}/generate`,{
+          method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({reason:"Authorized Excel physical count import"})
+        });
+        const generated=await generateResponse.json();
+        if(!generateResponse.ok||!generated.success)throw new Error(generated.message||"Unable to generate imported reconciliation adjustments.");
+        const postResponse=await authenticatedFetch(`${API_URL}/stock/reconciliation/${encodeURIComponent(record._id)}/post`,{method:"POST"});
+        const posted=await postResponse.json();
+        if(!postResponse.ok||!posted.success)throw new Error(posted.message||"Unable to post imported reconciliation.");
+        setSuccessMessage("Imported reconciliation posted successfully.");
+        await openRecord({_id:record._id});
+        await loadLookupsAndRecords();
+        return;
+      }
+      const response=await authenticatedFetch(`${API_URL}/stock/reconciliation/import`,{
+        method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({companyCode,godownCode,rows:normalized})
+      });
+      const body=await response.json();
+      if(!response.ok||!body.success)throw new Error(body.message||"Unable to validate import.");
+      if((body.preview.rejected||[]).length || (body.preview.duplicates||[]).length){
+        throw new Error(`Import validation failed: ${body.preview.rejected.length} rejected and ${body.preview.duplicates.length} duplicate rows. No records were posted.`);
+      }
+      setImportPreview(body.preview);
+      if(body.preview.accepted.length){
+        markDirty();
+        const acceptedByIdentity=new Map(body.preview.accepted.map(row=>[
+          `${row.productCode.toUpperCase()}\u0000${row.batch}\u0000${row.mrp}`,row
+        ]));
+        const updatedLines=lines.map(line=>{
+          const row=acceptedByIdentity.get(`${line.productCode.toUpperCase()}\u0000${line.batch}\u0000${line.mrp}`);
+          return row?{
+            ...line,
+            physicalQuantity:row.physicalQuantity,
+            erpQuantity:row.erpQuantity,
+            inventoryCost:row.inventoryCost,
+            purchaseRate:row.purchaseRate,
+            snapshotAt:row.snapshotAt,
+            difference:row.difference??null,
+            differenceValue:row.differenceValue??null,
+            countStatus:row.countStatus,
+            adjustmentType:row.adjustmentType,
+            adjustmentQuantity:row.adjustmentQuantity||0,
+            reason:"Authorized Excel physical count import",
+          }:line;
+        });
+        const confirmed=await appConfirm({
+          type:"warning",
+          title:"Post imported reconciliation?",
+          message:`Post ${body.preview.accepted.length} validated imported lines and generate the required Stock In and Stock Out vouchers?`,
+          confirmText:"Confirm and Post",
+          cancelText:"Cancel",
+        });
+        if(!confirmed)return;
+        await saveAndApprove(updatedLines);
+      }
+    } catch(importError){setError(importError.message||"Unable to import physical count.");}
+    finally{setLoading(false);event.target.value="";}
+  };
+  const totals=lines.reduce((acc,line)=>{
+    if(line.countStatus==="Counted")acc.counted++;else acc.uncounted++;
+    if(line.adjustmentType==="Matched")acc.matched++;
+    if(line.adjustmentType==="Stock Out")acc.shortages++;
+    if(line.adjustmentType==="Stock In")acc.excesses++;
+    if(line.verificationStatus==="Negative ERP Stock"||line.adjustmentType==="Requires Investigation")acc.investigation++;
+    return acc;
+  },{counted:0,uncounted:0,matched:0,shortages:0,excesses:0,investigation:0});
+  const valueTotals=lines.reduce((acc,line)=>{
+    const difference=Number(line.difference);
+    if(line.countStatus!=="Counted"||!Number.isFinite(difference))return acc;
+    const value=reconciliationLineDifferenceValue(line);
+    if(value===null){
+      if(difference!==0)acc.unvalued++;
+      return acc;
+    }
+    if(value<0)acc.shortage+=Math.abs(value);
+    if(value>0)acc.excess+=value;
+    acc.net+=value;
+    return acc;
+  },{shortage:0,excess:0,net:0,unvalued:0});
+  const returnToList=()=>{resetDirty();setCurrentView("list");};
+  const cancelEntry=()=>requestCancel(returnToList,{saving:loading});
+  const requestSnapshot=()=>{
+    if(lines.length)requestCancel(()=>void loadSnapshot(),{saving:loading});
+    else void loadSnapshot();
+  };
+  useEffect(()=>{
+    if(!dirty)return undefined;
+    const protectUnsavedChanges=(event)=>{
+      event.preventDefault();
+      event.returnValue="";
+    };
+    window.addEventListener("beforeunload",protectUnsavedChanges);
+    return ()=>window.removeEventListener("beforeunload",protectUnsavedChanges);
+  },[dirty]);
+  const visibleRecords=records.filter(record=>[
+    record.ReconciliationNo,
+    record.ReconciliationDate,
+    record.CompanyName||record.CompanyCode,
+    record.GodownName||record.GDCode,
+    record.CountedBy,
+    record.Status,
+  ].some(value=>String(value??"").toLowerCase().includes(recordSearch.trim().toLowerCase())));
+  const filteredGridLines=useMemo(()=>{
+    const query=gridSearch.trim().toLowerCase();
+    const matches=lines.filter(line=>{
+      const difference=Number(line.difference);
+      const matchesStatus=gridStatusFilter==="all"||
+        (gridStatusFilter==="counted"&&line.countStatus==="Counted")||
+        (gridStatusFilter==="uncounted"&&line.countStatus!=="Counted")||
+        (gridStatusFilter==="matched"&&line.adjustmentType==="Matched")||
+        (gridStatusFilter==="shortage"&&line.adjustmentType==="Stock Out")||
+        (gridStatusFilter==="excess"&&line.adjustmentType==="Stock In")||
+        (gridStatusFilter==="investigation"&&line.adjustmentType==="Requires Investigation");
+      const matchesSearch=!query||[
+        line.productCode,line.productName,line.batch,line.mrp,line.unit,line.erpQuantity,
+        line.physicalQuantity,line.difference,line.countStatus,line.reason,
+      ].some(value=>String(value??"").toLowerCase().includes(query));
+      return matchesStatus&&matchesSearch;
+    });
+    const numericFields=["mrp","erpQuantity","physicalQuantity","difference","inventoryCost"];
+    return matches.sort((left,right)=>{
+      const leftValue=gridSort==="inventoryCost"?reconciliationLineCost(left):left[gridSort];
+      const rightValue=gridSort==="inventoryCost"?reconciliationLineCost(right):right[gridSort];
+      let comparison;
+      if(numericFields.includes(gridSort)){
+        const leftNumber=leftValue===""||leftValue==null?null:Number(leftValue);
+        const rightNumber=rightValue===""||rightValue==null?null:Number(rightValue);
+        const leftValid=leftNumber!==null&&Number.isFinite(leftNumber);
+        const rightValid=rightNumber!==null&&Number.isFinite(rightNumber);
+        comparison=leftValid&&rightValid?leftNumber-rightNumber:leftValid?-1:rightValid?1:0;
+      }else{
+        comparison=String(leftValue??"").localeCompare(String(rightValue??""),undefined,{numeric:true,sensitivity:"base"});
+      }
+      if(comparison!==0)return gridSortDirection==="asc"?comparison:-comparison;
+      return String(left.lineId).localeCompare(String(right.lineId));
+    });
+  },[lines,gridSearch,gridStatusFilter,gridSort,gridSortDirection]);
+  const gridPageCount=Math.max(1,Math.ceil(filteredGridLines.length/gridPageSize));
+  const currentGridPage=Math.min(gridPage,gridPageCount);
+  const visibleLines=filteredGridLines.slice((currentGridPage-1)*gridPageSize,currentGridPage*gridPageSize);
+
+  if(currentView==="list"){
+    return <div className="native-preview-page erp-transaction-list-page sales-invoice-modern stock-reconciliation-list-page">
+      <PageHeader eyebrow="Stock Management" title="Physical Stock Reconciliation"
+        badges={[{label:"Records",value:`${recordPagination.loaded} of ${recordPagination.total}`},{label:"Posted",value:records.filter(row=>row.Status==="Posted").length}]}
+        actions={<><button type="button" className="native-btn secondary" onClick={loadLookupsAndRecords} disabled={loading}><RefreshCw size={14}/>Refresh</button><button type="button" className="native-btn primary" onClick={openNew}><Plus size={14}/>New Count</button></>}/>
+      {error&&<div className="native-preview-notice" role="alert">{error} <button type="button" className="native-btn secondary" onClick={()=>void loadLookupsAndRecords()} disabled={loading}>Retry master lookup</button></div>}
+      <div className="stock-reconciliation-list-search" role="search"><Search size={15} aria-hidden="true"/><input type="search" aria-label="Search physical reconciliations" value={recordSearch} onChange={event=>{setRecordPagination(previous=>({...previous,page:1}));setRecordSearch(event.target.value)}} placeholder="Search number, company, godown, counted by or status"/></div>
+      <NativeGrid title="Physical Stock Reconciliations"
+        columns={["Reconciliation","Date","Company","Godown","Lines","Counted","Excess","Shortage","Adjustment Value","Status","Approved By"]}
+        rows={visibleRecords.map(record=>{
+          const lines=record.Lines||[];
+          const totals=record.Totals||{};
+          return [
+            record.ReconciliationNo,
+            record.ReconciliationDate,
+            record.CompanyName||record.CompanyCode,
+            record.GodownName||record.GDCode,
+            lines.length,
+            totals.counted||0,
+            totals.excesses||0,
+            totals.shortages||0,
+            Number(totals.inventoryIncreaseValue||0)-Number(totals.inventoryDecreaseValue||0),
+            record.Status,
+            record.ApprovedBy||"",
+          ];
+        })}
+        actions onView={index=>void openRecord(visibleRecords[index])}
+        onApprove={index=>void approveReconciliationFromList(visibleRecords[index])}
+        onCancel={index=>void cancelReconciliationFromList(visibleRecords[index])}
+        canApproveRow={index=>["Draft","Counted","Reviewed","Adjustment Draft Generated"].includes(visibleRecords[index]?.Status)}
+        canCancelRow={index=>["Draft","Counted","Reviewed","Adjustment Draft Generated","Posted"].includes(visibleRecords[index]?.Status)}
+        pageSize/>
+      <div className="ts-grid-footer native-grid-footer">
+        <div>Loaded <strong>{recordPagination.loaded}</strong> of <strong>{recordPagination.total}</strong> records</div>
+        <div className="native-pagination ts-pagination">
+          <button type="button" disabled={recordPagination.page<=1} onClick={()=>{const page=Math.max(1,recordPagination.page-1);setRecordPagination(previous=>({...previous,page}))}}>Previous</button>
+          <button type="button" disabled={recordPagination.loaded===0||recordPagination.page*recordPagination.pageSize>=recordPagination.total} onClick={()=>{const page=recordPagination.page+1;setRecordPagination(previous=>({...previous,page}))}}>Next</button>
+        </div>
+      </div>
+    </div>;
+  }
+  return <div className={`purchase-billing-page purchase-invoice-compact native-feature-preview stock-reconciliation-entry-page${gridMaximized?" is-maximized":""}${isReadOnly?" is-readonly":""}`}>
+    {exitDialog}
+    <div className="purchase-billing-card">
+      <header className="purchase-billing-header">
+        <div className="purchase-billing-title-wrap">
+          <h2>Physical Stock Reconciliation</h2>
+          <span className="purchase-billing-badge">{selectedRecord?.Status||"New"}</span>
+        </div>
+        <div className="purchase-billing-header-actions">
+          {lines.length>0&&<button type="button" className="native-btn secondary" onClick={()=>setGridMaximized(value=>!value)}>{gridMaximized?"Exit Maximized":"Maximize"}</button>}
+          <button type="button" className="native-btn secondary" onClick={cancelEntry}>Back to List</button>
+          {selectedRecord?.Status==="Posted"&&<button type="button" className="native-btn secondary reconciliation-reverse-action" onClick={cancelReconciliation} disabled={loading}>Reverse Reconciliation</button>}
+          {selectedRecord&&["Draft","Counted","Reviewed","Adjustment Draft Generated"].includes(selectedRecord.Status)&&<button type="button" className="native-btn secondary" onClick={cancelReconciliation} disabled={loading}>Cancel Draft</button>}
+          {(!selectedRecord||["Draft","Counted","Reviewed"].includes(selectedRecord.Status))&&<button type="button" className="native-btn primary" onClick={saveDraft} disabled={loading}>{loading?"Saving…":"Save Draft"}</button>}
+          {(!selectedRecord||["Draft","Counted","Reviewed"].includes(selectedRecord.Status))&&<button type="button" className="native-btn primary" onClick={()=>saveAndApprove()} disabled={loading||!lines.length}>{loading?"Saving & Posting…":"Save"}</button>}
+        </div>
+      </header>
+      {error&&<div className="native-preview-notice" role="alert">{error}</div>}
+      {successMessage&&<div className="native-preview-notice" role="status">{successMessage}</div>}
+      {uploadProgress&&<div className="native-preview-notice" role="status"><strong>{uploadProgress.label}</strong> ({uploadProgress.received}/{uploadProgress.total})</div>}
+      <section className="purchase-billing-section purchase-header-section stock-reconciliation-header-section">
+        {selectionExpanded&&<div className="purchase-section-heading"><div className="purchase-section-title"><span className="purchase-section-dot"/><h3>Reconciliation Header</h3></div></div>}
+        <div className="purchase-header-grid grn-header-grid stock-reconciliation-header-grid">
+          {selectionExpanded&&<label className="labeled-input"><span>Reconciliation Number</span><input className="erp-input" value={selectedRecord?.ReconciliationNo||"Assigned on save"} readOnly/></label>}
+          {selectionExpanded&&<label className="labeled-input"><span>Reconciliation Date</span><input className="erp-input" type="date" value={reconciliationDate} disabled={loading||isReadOnly} onChange={event=>{markDirty();setReconciliationDate(event.target.value);}}/></label>}
+          {selectionExpanded&&<label className="labeled-input"><span>Company</span><select className="erp-select" value={companyCode} disabled={Boolean(selectedRecord)||loading} onChange={event=>requestStockIdentityChange(event.target.value,godownCode)}><option value="">Select company</option>{companies.map(row=><option key={row.companyCode} value={row.companyCode}>{row.companyName} ({row.companyCode})</option>)}</select></label>}
+          {selectionExpanded&&<label className="labeled-input"><span>Godown</span><select className="erp-select" value={godownCode} disabled={Boolean(selectedRecord)||loading} onChange={event=>requestStockIdentityChange(companyCode,event.target.value)}><option value="">Select godown</option>{godowns.map(row=><option key={row.godownCode} value={row.godownCode}>{row.godownName} ({row.godownCode})</option>)}</select></label>}
+          {selectionExpanded&&<label className="labeled-input"><span>Counted By</span><input className="erp-input" value={countedBy} disabled={loading||isReadOnly} onChange={event=>{markDirty();setCountedBy(event.target.value);}}/></label>}
+          {selectionExpanded&&<label className="labeled-input grn-narration-field"><span>Narration</span><input className="erp-input" value={narration} disabled={loading||isReadOnly} onChange={event=>{markDirty();setNarration(event.target.value);}}/></label>}
+        </div>
+        {!selectionExpanded&&lines.length>0&&<div className="stock-reconciliation-selection-summary" data-testid="reconciliation-selection-summary">
+          <span><strong>Date:</strong> {reconciliationDate}</span>
+          <span><strong>Company:</strong> {companies.find(row=>row.companyCode===companyCode)?.companyName||companyCode}</span>
+          <span><strong>Godown:</strong> {godowns.find(row=>row.godownCode===godownCode)?.godownName||godownCode}</span>
+          <span><strong>Counted By:</strong> {countedBy||"—"}</span>
+          <label className="stock-reconciliation-narration-summary"><span>Narration</span><input aria-label="Reconciliation narration" value={narration} readOnly={isReadOnly} disabled={loading} onChange={event=>{markDirty();setNarration(event.target.value);}}/></label>
+          <span className="stock-reconciliation-loaded-count">{lines.length} product lines</span>
+          {selectedRecord?.ReconciliationNo&&<span><strong>Reconciliation:</strong> {selectedRecord.ReconciliationNo}</span>}
+          {selectedRecord?.StockInVoucherId&&<span><strong>Stock In Ref:</strong> {selectedRecord.StockInVoucherId}</span>}
+          {selectedRecord?.StockOutVoucherId&&<span><strong>Stock Out Ref:</strong> {selectedRecord.StockOutVoucherId}</span>}
+          <span className="stock-reconciliation-status-summary"><strong>Status:</strong> {selectedRecord?.Status||"New"}</span>
+        </div>}
+      </section>
+      <input ref={importInputRef} type="file" accept=".xlsx,.xls" hidden onChange={importExcel}/>
+      {importPreview&&<div className="stock-import-preview" role="status">
+        <strong>Import Preview</strong>
+        <span>Accepted: {importPreview.accepted.length}</span>
+        <span>Rejected: {importPreview.rejected.length}</span>
+        <span>Duplicate: {importPreview.duplicates.length}</span>
+        <span>Stock In: {importPreview.stockIn}</span>
+        <span>Stock Out: {importPreview.stockOut}</span>
+        <span>Matched: {importPreview.matched}</span>
+        <span>Uncounted: {importPreview.uncounted}</span>
+      </div>}
+      <section className="stock-reconciliation-entry-section">
+        {selectionExpanded&&<div className="stock-reconciliation-section-heading purchase-section-heading"><div className="purchase-section-title"><span className="purchase-section-dot"/><h3>Physical Stock Entry</h3></div></div>}
+        <div className="stock-reconciliation-product-toolbar">
+          <div className="stock-reconciliation-toolbar-actions">
+            <button type="button" className="billing-toolbar-button" onClick={selectionExpanded?requestSnapshot:()=>setSelectionExpanded(true)} disabled={loading||Boolean(selectedRecord)}>{selectionExpanded?"Load Stock":"Change Selection"}</button>
+            <button type="button" className="billing-toolbar-button" onClick={()=>importInputRef.current?.click()} disabled={loading||Boolean(selectedRecord)}>Import Excel</button>
+          </div>
+          {lines.length>0&&<div className="stock-reconciliation-grid-controls" role="search">
+            <label className="stock-reconciliation-grid-search"><Search size={14} aria-hidden="true"/><input type="search" aria-label="Filter reconciliation products" value={gridSearch} onChange={event=>{setGridSearch(event.target.value);setGridPage(1);}} placeholder="Search products"/></label>
+            <label className="stock-reconciliation-status-filter"><span>Show</span><select aria-label="Filter reconciliation status" value={gridStatusFilter} onChange={event=>{setGridStatusFilter(event.target.value);setGridPage(1);}}>
+              <option value="all">All counts</option><option value="counted">Counted</option><option value="uncounted">Uncounted</option><option value="matched">Matched</option><option value="shortage">Shortage</option><option value="excess">Excess</option><option value="investigation">Investigation</option>
+            </select></label>
+            <label className="stock-reconciliation-grid-sort"><span>Sort</span><select aria-label="Sort reconciliation products" value={gridSort} onChange={event=>{setGridSort(event.target.value);setGridPage(1);}}>
+              <option value="productCode">Product Code</option><option value="productName">Product Name</option><option value="batch">Batch</option><option value="mrp">MRP</option><option value="erpQuantity">ERP Qty</option><option value="physicalQuantity">Physical Qty</option><option value="difference">Difference</option><option value="inventoryCost">Batch PRate</option><option value="countStatus">Count Status</option><option value="reason">Reason</option>
+            </select></label>
+            <button type="button" className="stock-reconciliation-grid-sort-direction" aria-label="Toggle sort direction" title={`Switch to ${gridSortDirection==="asc"?"descending":"ascending"}`} onClick={()=>setGridSortDirection(direction=>direction==="asc"?"desc":"asc")}>{gridSortDirection==="asc"?"Ascending":"Descending"}</button>
+          </div>}
+          <div className="stock-reconciliation-toolbar-file-actions">
+            <button type="button" className="billing-toolbar-button" onClick={exportExcel} disabled={!lines.length}>Export Excel</button>
+            <button type="button" className="billing-toolbar-button" onClick={downloadTemplate}>Download Template</button>
+          </div>
+        </div>
+        <div className="stock-reconciliation-grid-scroll">
+          <table className="stock-reconciliation-grid">
+            <colgroup>
+              <col className="reconciliation-col-number"/><col className="reconciliation-col-code"/><col className="reconciliation-col-name"/>
+              <col className="reconciliation-col-batch"/><col className="reconciliation-col-mrp"/><col className="reconciliation-col-unit"/>
+              <col className="reconciliation-col-box"/><col className="reconciliation-col-erp"/><col className="reconciliation-col-physical"/>
+              <col className="reconciliation-col-difference"/><col className="reconciliation-col-cost"/><col className="reconciliation-col-value"/>
+              <col className="reconciliation-col-status"/><col className="reconciliation-col-reason"/>
+            </colgroup>
+            <thead><tr><th className="sr-col">Sr</th><th className="reconciliation-product-code">Product Code</th><th className="product-name">Product Name</th><th>Batch</th><th className="numeric-col">MRP</th><th>Unit</th><th className="numeric-col">Box Pack</th><th className="numeric-col">ERP Quantity</th><th className="numeric-col">Physical Quantity</th><th className="numeric-col">Difference Qty</th><th className="numeric-col">Batch PRate</th><th className="numeric-col">Difference Value</th><th>Count Status</th><th>Reason</th></tr></thead>
+            <tbody>{loading?<tr><td colSpan="14" className="stock-reconciliation-empty">Loading authoritative stock…</td></tr>:lines.length===0?<tr><td colSpan="14" className="stock-reconciliation-empty">Select Company and Godown, then click Load Stock.</td></tr>:visibleLines.length===0?<tr><td colSpan="14" className="stock-reconciliation-empty">No products match the current filter.</td></tr>:visibleLines.map((line,index)=>{
+              const difference=line.difference===null||line.difference===undefined||line.difference===""?null:Number(line.difference);
+              const differenceValue=reconciliationLineDifferenceValue(line);
+              const rawCost=line.inventoryCost??line.purchaseRate;
+              const cost=rawCost===null||rawCost===undefined||rawCost===""?null:Number(rawCost);
+              const status=line.countStatus==="Invalid"?"Invalid quantity":line.adjustmentType==="Requires Investigation"?"Requires Investigation":line.countStatus||"Not Counted";
+              const differenceClass=difference>0?"excess":difference<0?"shortage":"";
+              return <tr key={line.lineId}>
+                <td className="sr-col">{(currentGridPage-1)*gridPageSize+index+1}</td>
+                <td className="reconciliation-product-code" title={line.productCode}>{line.productCode}</td>
+                <td className="product-name" title={line.productName}>{line.productName}</td>
+                <td title={line.batch}>{line.batch}</td>
+                <td className="numeric-col">{formatStockValue(line.mrp)}</td>
+                <td title={line.unit}>{line.unit}</td>
+                <td className="numeric-col">{formatStockQuantity(line.boxPack||1)}</td>
+                <td className="numeric-col">{formatStockQuantity(line.erpQuantity)}</td>
+                <td className="numeric-col">
+                  {isReadOnly
+                    ? <span className="reconciliation-readonly-value" aria-label={`Physical quantity ${line.productCode}`}>{line.physicalQuantity===null||line.physicalQuantity===undefined||line.physicalQuantity===""?"—":formatStockQuantity(line.physicalQuantity)}</span>
+                    : <input className="reconciliation-physical-input" aria-label={`Physical quantity ${line.productCode}`} type="number" min="0" step="any" value={line.physicalQuantity??""} disabled={loading} onChange={event=>updatePhysicalQuantity(line.lineId,event.target.value)} onKeyDown={event=>{
+                      if(event.key==="Enter"){
+                        event.preventDefault();
+                        const inputs=[...document.querySelectorAll('.reconciliation-physical-input')];
+                        const current=inputs.indexOf(event.currentTarget);
+                        inputs[current+1]?.focus();
+                      }
+                    }} placeholder="Not counted"/>}
+                </td>
+                <td className={`numeric-col ${differenceClass}`}>{difference===null?"—":difference>0?`+${formatStockQuantity(difference)}`:formatStockQuantity(difference)}</td>
+                <td className="numeric-col">{cost===null||!Number.isFinite(cost)?"—":formatStockValue(cost)}</td>
+                <td className={`numeric-col ${differenceClass}`} title={differenceValue===null?"Not valued: a usable batch PRate is unavailable or the line requires investigation":undefined}>
+                  {differenceValue===null?(line.countStatus==="Counted"&&difference!==0?"Not valued":"—"):formatSignedStockValue(differenceValue)}
+                </td>
+                <td><span className={`reconciliation-count-status ${line.adjustmentType==="Requires Investigation"?"is-investigation":line.countStatus==="Counted"?"is-counted":"is-uncounted"}`}>{status}</span></td>
+                <td>{isReadOnly
+                  ? <span className="reconciliation-readonly-reason" title={line.reason||""}>{line.reason||"—"}</span>
+                  : <input className="reconciliation-reason-input" aria-label={`Reason ${line.productCode}`} value={line.reason||""} disabled={loading} onChange={event=>{markDirty();setLines(current=>current.map(row=>row.lineId===line.lineId?{...row,reason:event.target.value}:row));}}/>}
+                </td>
+              </tr>;
+            })}</tbody>
+          </table>
+        </div>
+        <div className="stock-reconciliation-grid-pagination">
+          <label>Products per page <select aria-label="Products per page" value={gridPageSize} onChange={event=>{setGridPageSize(Number(event.target.value));setGridPage(1);}}>{[50,100,200].map(size=><option key={size} value={size}>{size}</option>)}</select></label>
+          <span>Showing {filteredGridLines.length?((currentGridPage-1)*gridPageSize+1):0}–{Math.min(currentGridPage*gridPageSize,filteredGridLines.length)} of {filteredGridLines.length} products</span>
+          <div><button type="button" className="native-btn secondary" onClick={()=>setGridPage(page=>Math.max(1,page-1))} disabled={currentGridPage<=1}>Previous</button><span>Page {currentGridPage} of {gridPageCount}</span><button type="button" className="native-btn secondary" onClick={()=>setGridPage(page=>Math.min(gridPageCount,page+1))} disabled={currentGridPage>=gridPageCount}>Next</button></div>
+        </div>
+      </section>
+      {lines.length>0&&<section className="purchase-billing-section stock-reconciliation-summary-section">
+        <div className="purchase-section-heading"><div className="purchase-section-title"><span className="purchase-section-dot"/><h3>Reconciliation Summary</h3></div></div>
+        <Summary items={[
+          {label:"Product Lines",value:lines.length},
+          {label:"Counted Lines",value:totals.counted},
+          {label:"Uncounted Lines",value:totals.uncounted},
+          {label:"Matched Lines",value:totals.matched},
+          {label:"Shortage Lines",value:totals.shortages},
+          {label:"Shortage Value",value:formatStockValue(valueTotals.shortage)},
+          {label:"Excess Lines",value:totals.excesses},
+          {label:"Excess Value",value:formatStockValue(valueTotals.excess)},
+          {label:"Net Difference Value",value:formatSignedStockValue(valueTotals.net)},
+          {label:"Unvalued Differences",value:valueTotals.unvalued},
+          {label:"Investigation Required",value:totals.investigation},
+        ]}/>
+      </section>}
+    </div>
+  </div>;
 }
 
 function ProfitabilityReports({ feature }) {
@@ -2649,9 +3395,9 @@ export default function FeaturePreview({
   if (feature === "Mobile Order Billing") return <MobileOrderBilling key={`${feature}-${view}`} view={view} />;
   if (feature === "Purchase Order") return <PurchaseOrder key={`${feature}-${view}`} view={view} distributorId={distributorId} firmId={firmId} canPrint={canPrintPurchaseOrder} canExport={canExportPurchaseOrder} onSaved={onPurchaseOrderSaved} />;
   if (feature === "Goods Receipt Note") return <GoodsReceiptNote key={`${feature}-${view}`} view={view} onConvertToPurchase={onConvertGrnToPurchase} onPreviewChangeClean={onPreviewChangeClean} />;
-  if (feature === "Reorder Planning") return <ReorderPlanning key={`${feature}-${view}`} view={view} />;
-  if (feature === "Collection Reconciliation") return <CollectionReconciliation key={`${feature}-${view}`} view={view} />;
-  if (feature === "Physical Stock Reconciliation") return <PhysicalStockReconciliation key={`${feature}-${view}`} view={view} />;
+  if (feature === "Reorder Planning") return <ReorderPlanning key={`${feature}-${view}`} view={view} distributorId={distributorId} firmId={firmId} />;
+  if (feature === "Collection Reconciliation") return <CollectionReconciliation key={feature} />;
+  if (feature === "Physical Stock Reconciliation") return <PhysicalStockReconciliation key={`${feature}-${view}`} view={view} distributorId={distributorId} firmId={firmId} />;
   if (feature === "Product Profitability" || feature === "Customer Profitability") return <ProfitabilityReports key={`${feature}-${view}`} feature={feature}/>;
   return null;
 }

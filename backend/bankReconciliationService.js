@@ -4,6 +4,7 @@ import { toPaise, validateMatch, validateUnreconcile } from "./bankReconciliatio
 import { postBalancedJournal, reverseSourceJournal } from "./accounting.js";
 import { validateFinancialOperation } from "./financialPeriods.js";
 import { validateBusinessDate } from "./businessDate.js";
+import { postingLedgerCode } from "./ledgerIdentity.js";
 
 const fail = (message, statusCode = 409) => { throw Object.assign(new Error(message), { statusCode }); };
 const tenantFor = req => {
@@ -20,7 +21,7 @@ const objectId = value => {
 };
 
 // The caller owns the transaction, so matching, journal and events commit together.
-export async function reconcileCheque(req, input, session) {
+export async function reconcileCheque(req, input, session, { allowUnconfigured = false } = {}) {
   transactionRequired(session);
   const tenant = tenantFor(req);
   const { instrumentId, statementLineId } = input || {};
@@ -42,7 +43,7 @@ export async function reconcileCheque(req, input, session) {
   const checked = validateMatch({ instrument, receipt, statement: line, allocatedPaise, amount: receipt.receiptAmount, clearanceDate: line.statementDate });
   if (String(receipt.bankCash || "").trim() !== String(instrument.houseBankAccountId)) fail("The receipt bank changed. Review the cheque.");
   if (instrument.accountingMode === "PDC_CLEARING" && !instrument.clearingAccountCode) fail("The PDC clearing account is missing.");
-  await validateFinancialOperation(req, { ...tenant, dates: [checked.clearanceDate] }, session);
+  await validateFinancialOperation(req, { ...tenant, dates: [checked.clearanceDate], allowUnconfigured }, session);
   const matchId = new mongoose.Types.ObjectId();
   const changed = await ChequeInstrument.updateOne({ ...tenant, _id: instrument._id, status: "PRESENTED", __v: instrument.__v }, { $set: { status: "CLEARED", currentReconciliationId: matchId, actualClearanceDate: checked.clearanceDate }, $inc: { __v: 1 } }, { session });
   if (changed.modifiedCount !== 1) fail("The cheque changed. Reload and retry.");
@@ -50,7 +51,7 @@ export async function reconcileCheque(req, input, session) {
   if (instrument.accountingMode === "PDC_CLEARING") {
     const amount = checked.amountPaise / 100;
     await postBalancedJournal({ ...tenant, sourceType: "CHEQUE_CLEARANCE", sourceId: String(matchId), documentDate: checked.clearanceDate, createdBy: req.auth.userId, lines: [
-      { accountCode: instrument.houseBankAccountId, debit: amount, credit: 0 },
+      { accountCode: await postingLedgerCode(tenant, instrument.houseBankAccountId, session), debit: amount, credit: 0 },
       { accountCode: instrument.clearingAccountCode, debit: 0, credit: amount },
     ] }, session);
   } else if (instrument.accountingMode !== "LEGACY_BANK_POSTED") fail("The receipt accounting mode is unknown.");
@@ -58,7 +59,7 @@ export async function reconcileCheque(req, input, session) {
   return matchId;
 }
 
-export async function unreconcileCheque(req, input, session) {
+export async function unreconcileCheque(req, input, session, { allowUnconfigured = false } = {}) {
   transactionRequired(session);
   const tenant = tenantFor(req);
   objectId(input?.matchId);
@@ -68,7 +69,7 @@ export async function unreconcileCheque(req, input, session) {
   const reason = validateUnreconcile({ match, instrument, reason: input.reason });
   const date = validateBusinessDate(String(input.date || ""));
   if (date < instrument.actualClearanceDate) fail("Unreconciliation date cannot precede clearance.", 400);
-  await validateFinancialOperation(req, { ...tenant, dates: [date] }, session);
+  await validateFinancialOperation(req, { ...tenant, dates: [date], allowUnconfigured }, session);
   const lineLock = await BankStatementLine.updateOne({ ...tenant, _id: match.statementLineId }, { $inc: { allocationRevision: 1 } }, { session });
   if (lineLock.matchedCount !== 1) fail("The original bank statement line is missing.");
   const changed = await ChequeInstrument.updateOne({ ...tenant, _id: instrument._id, status: "CLEARED", currentReconciliationId: match._id, __v: instrument.__v }, { $set: { status: "PRESENTED", currentReconciliationId: null, actualClearanceDate: "" }, $inc: { __v: 1 } }, { session });

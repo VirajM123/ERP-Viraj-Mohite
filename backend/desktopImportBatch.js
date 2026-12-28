@@ -1,9 +1,12 @@
+import { DESKTOP_IMPORT_GRANT_HEADER, issueDesktopImportGrant } from "./desktopImportGrant.js";
 import fs from "fs";
 import ExcelJS from "exceljs";
 import mongoose from "mongoose";
 import { createRequire } from "node:module";
 import path from "path";
+import { financialYearFor } from "./businessDate.js";
 import { importConfig } from "./importConfig.js";
+import { cashBankGroup, cashGroup } from "./ledgerIdentity.js";
 
 const require = createRequire(import.meta.url);
 const XLSX = require("xlsx");
@@ -77,6 +80,9 @@ export const DESKTOP_IMPORT_ORDER = [
   "DesktopJournalVoucher", "DesktopContra", "DesktopPayment", "DesktopCollectionVoucher",
 ];
 
+/** Voucher endpoint of an import type, or "" when the type is not a voucher. */
+export const desktopImportEndpoint = (entryType) => Object.hasOwn(transactionDefinitions, entryType) ? transactionDefinitions[entryType].endpoint : "";
+
 const transactionDefinitions = {
   DesktopOpeningStock: { endpoint: "/stock/adjust", required: ["adjustmentType", "prodCode", "quantity"], collection: "T_Stock_Adjustment", duplicate: ["RequestId"], payloadDuplicate: ["requestId"], deleteEndpoint: "/stock/adjustments" },
   DesktopPurchase: { endpoint: "/purchase", nested: "items", identity: ["vouSer", "vouNo"], required: ["vouNo", "supplierCode", "items"], collection: "T_Pur_Header", duplicate: ["vouSer", "vouNo"], deleteEndpoint: "/purchase" },
@@ -116,6 +122,13 @@ const masterDefinitions = {
 const normalize = (value) => String(value ?? "").trim().toLowerCase();
 const validGstin = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][0-9A-Z]Z[0-9A-Z]$/;
 const composite = (row, fields) => fields.map((field) => normalize(row?.[field])).join("|");
+// Receipt and Payment numbers can repeat in another financial year, so a saved
+// one is the same voucher only when its year matches too.
+const receiptYearKey = (definition, row) => {
+  if (!["T_Receipt", "T_Payment"].includes(definition?.collection)) return "";
+  const date = definition.collection === "T_Payment" ? row.vDate : row.receiptDate;
+  try { return `|${row.financialYear || financialYearFor(String(date || ""))}`; } catch { return "|"; }
+};
 const jsonCell = (value) => {
   if (typeof value !== "string" || !/^[{[]/.test(value.trim())) return value;
   try { return JSON.parse(value); } catch { return value; }
@@ -316,6 +329,7 @@ const loadExistingImportKeys = async ({ records, tenant, master, transaction }) 
   const dbFields = master ? master.dbKey : transaction.duplicate;
   const payloadFields = master ? master.excelKey : (transaction.payloadDuplicate || transaction.duplicate);
   const projection = Object.fromEntries(dbFields.map((field) => [field, 1]));
+  if (["T_Receipt", "T_Payment"].includes(definition.collection)) Object.assign(projection, { financialYear: 1, receiptDate: 1, vDate: 1 });
   const documents = [];
   const identityCondition = (value) => {
     const trimmed = String(value ?? "").trim();
@@ -333,7 +347,7 @@ const loadExistingImportKeys = async ({ records, tenant, master, transaction }) 
     if (!clauses.length) continue;
     documents.push(...await collection.find({ ...tenant, $or: clauses }, { projection }).toArray());
   }
-  return new Set(documents.map((document) => composite(document, dbFields)));
+  return new Set(documents.map((document) => composite(document, dbFields) + receiptYearKey(definition, document)));
 };
 
 export const preflightDesktopImport = async ({ job, fileIds, companyCode }) => {
@@ -420,7 +434,7 @@ export const preflightDesktopImport = async ({ job, fileIds, companyCode }) => {
         ? "error"
         : isExistingDesktopPurchase
           ? "repair"
-          : existing.has(record.key) || seen.has(record.key)
+          : existing.has(record.key + receiptYearKey(transaction, record.payload)) || seen.has(record.key)
             ? "duplicate"
             : "ready";
       record.errors = rowErrors; record.warnings = rowWarnings;
@@ -436,8 +450,8 @@ export const preflightDesktopImport = async ({ job, fileIds, companyCode }) => {
   return { files, report, totals: files.reduce((result, file) => ({ total: result.total + file.total, ready: result.ready + file.ready, duplicates: result.duplicates + file.duplicates, errors: result.errors + file.errors, warnings: result.warnings + file.warnings }), { total: 0, ready: 0, duplicates: 0, errors: 0, warnings: 0 }) };
 };
 
-const apiRequest = async ({ baseUrl, authorization, endpoint, method = "POST", body, idempotencyKey }) => {
-  const response = await fetch(`${baseUrl}${endpoint}`, { method, headers: { Authorization: authorization, "Content-Type": "application/json", ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
+const apiRequest = async ({ baseUrl, authorization, endpoint, method = "POST", body, idempotencyKey, grant }) => {
+  const response = await fetch(`${baseUrl}${endpoint}`, { method, headers: { Authorization: authorization, "Content-Type": "application/json", ...(grant ? { [DESKTOP_IMPORT_GRANT_HEADER]: grant } : {}), ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
     const stage = String(result.stage || "").trim();
@@ -471,7 +485,7 @@ export const requestDesktopTransaction = async (options, { attempts = 5 } = {}) 
 
 const responseId = (result) => String(result.savedBillId || result.data?._id || result.data?.header?._id || result.purchase?._id || result.creditNote?._id || result.debitNote?._id || result.voucher?._id || result.load?._id || result.saved?._id || "");
 
-export const desktopCommittedTransactionFilter = (entryType, payload, tenant) => {
+export const desktopCommittedTransactionFilter = (entryType, payload, tenant, idempotencyKey) => {
   if (entryType === "DesktopPurchase" && Number(payload.vouNo) > 0) return {
     ...tenant,
     vouSer: String(payload.vouSer || "").trim(),
@@ -482,11 +496,9 @@ export const desktopCommittedTransactionFilter = (entryType, payload, tenant) =>
     CreditNoteSeries: String(payload.CreditNoteSeries || "CN").trim(),
     CreditNoteNo: Number(payload.CreditNoteNo),
   };
-  if (entryType === "DesktopReceipt" && Number(payload.rno) > 0) return {
-    ...tenant,
-    billSeries: String(payload.billSeries || "").trim(),
-    rno: Number(payload.rno),
-  };
+  // Only the receipt this import row created carries its request key. A number
+  // match could be an older receipt, which undoing the import would cancel.
+  if (entryType === "DesktopReceipt") return idempotencyKey ? { ...tenant, idempotencyKey } : null;
   if (!["DesktopSales", "DesktopCounterSales"].includes(entryType)) return null;
   return {
     ...tenant,
@@ -542,13 +554,19 @@ export const ensureDesktopReceiptBankAccounts = async ({ records, tenant, firmNa
   const existing = await collection.find({ ...tenant, accountCode: { $in: [...accounts.values()].map((item) => item.accountCode) }, isActive: { $ne: false } }, { projection: { accountCode: 1 } }).toArray();
   existing.forEach((item) => accounts.delete(normalize(item.accountCode)));
   if (!accounts.size) return [];
+  // A file that carries the account's name instead of its code refers to the
+  // existing account; a second one with that name would split its ledger.
+  const cashBank = await collection.find({ ...tenant, accountGroup: cashBankGroup, isActive: { $ne: false } }, { projection: { accountName: 1, accountGroup: 1 } }).toArray();
+  cashBank.forEach((item) => accounts.delete(normalize(item.accountName)));
+  if (cashBank.filter((item) => cashGroup.test(String(item.accountGroup || ""))).length === 1) accounts.delete("cash");
+  if (!accounts.size) return [];
   const result = await collection.insertMany([...accounts.values()].map((account) => ({
     ...account, ...tenant, firmName: firmName || "", isActive: true, createdAt: new Date(), updatedAt: new Date(),
   })), { ordered: true });
   return Object.values(result.insertedIds || {}).map((id) => String(id));
 };
 
-export const runDesktopImport = async ({ job, plan, state, companyCode, authorization, baseUrl, retryOnly = false }) => {
+export const runDesktopImport = async ({ job, plan, state, companyCode, authorization, baseUrl, userId, retryOnly = false }) => {
   const tenant = { distributorId: job.distributorId, firmId: job.firmId };
   state.status = "running"; state.startedAt ||= new Date().toISOString(); state.updatedAt = new Date().toISOString();
   const failedKeys = retryOnly ? new Set((state.failures || []).map((item) => `${item.fileId}|${item.row}`)) : null;
@@ -603,12 +621,14 @@ export const runDesktopImport = async ({ job, plan, state, companyCode, authoriz
           await waitWhilePaused(state);
           let payload = { ...record.payload, distributorId: job.distributorId, firmId: job.firmId, firmName: job.firmName || "", _desktopImport: true };
           payload = await resolveDesktopTransactionIds(file.entryType, payload, tenant);
+          const idempotencyKey = `desktop-${job.id}-${file.entryType}-${record.row}`;
           if (definition.endpoint === "/stock/adjust" && !payload.requestId) payload.requestId = `desktop-${job.id}-${file.entryType}-${record.row}`;
           try {
             const endpoint = record.status === "repair" && file.entryType === "DesktopPurchase"
               ? "/purchase/reconcile-desktop-import"
               : definition.endpoint;
-            const request = { baseUrl, authorization, endpoint, body: payload, idempotencyKey: `desktop-${job.id}-${file.entryType}-${record.row}` };
+            const grant = issueDesktopImportGrant({ userId, distributorId: job.distributorId, firmId: job.firmId }, endpoint);
+            const request = { baseUrl, authorization, endpoint, body: payload, idempotencyKey, grant };
             const result = ["DesktopPurchase", "DesktopSales", "DesktopCounterSales", "DesktopCreditNote", "DesktopReceipt"].includes(file.entryType)
               ? await requestDesktopTransaction(request)
               : await apiRequest(request);
@@ -622,7 +642,7 @@ export const runDesktopImport = async ({ job, plan, state, companyCode, authoriz
             // A transaction commit can succeed even when its acknowledgement
             // is lost. Reconcile the sales identity before recording a failure
             // so retrying does not turn a committed bill into a false failure.
-            const committedFilter = desktopCommittedTransactionFilter(file.entryType, payload, tenant);
+            const committedFilter = desktopCommittedTransactionFilter(file.entryType, payload, tenant, idempotencyKey);
             const committed = committedFilter
               ? await mongoose.connection.collection(definition.collection)
                 .findOne(committedFilter, { projection: { _id: 1 } })

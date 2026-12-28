@@ -39,3 +39,26 @@ export async function ensureReconciliationAccount({ distributorId, firmId, role 
   await ChartAccount.create([{ ...scope, accountCode, accountName: definition.name, ...classification }], { session });
   return accountCode;
 }
+
+// Cheque-return charges are the firm's own expense. They go only to a Bank
+// Charges account the owner has already set up: none is created or substituted.
+export async function requireBankChargesAccount({ distributorId, firmId }, session) {
+  const scope = { distributorId, firmId };
+  const setUp = "Create a Bank Charges account in the Expenses Indirect group in Account Master, or map one as Bank Charges in Chart of Accounts Setup, then record the bounce again.";
+  const refuse = (message) => { throw Object.assign(new Error(message), { statusCode: 409 }); };
+  const OtherAccount = mongoose.models.Mas_OtherAccount;
+  if (!OtherAccount) throw new Error("Other Account model is unavailable.");
+  const { code, name } = definitions.BANK_CHARGES;
+  const mapped = await ChartAccount.findOne({ ...scope, postingRole: "BANK_CHARGES" }).session(session).lean();
+  const accounts = await OtherAccount.find({
+    ...scope, isActive: { $ne: false },
+    ...(mapped ? { accountCode: mapped.accountCode } : { $or: [{ accountCode: code }, { accountName: new RegExp(`^\\s*${name}\\s*$`, "i") }] }),
+  }).limit(2).session(session).lean();
+  if (!accounts.length) refuse(`The bank charges cannot be posted: no active Bank Charges account is set up. ${setUp}`);
+  if (accounts.length > 1) refuse("More than one Bank Charges account exists. Map the right one as Bank Charges in Chart of Accounts Setup, then record the bounce again.");
+  const [account] = accounts;
+  if (!/expense/i.test(String(account.accountGroup || "")) && mapped?.accountType !== "EXPENSE") {
+    refuse(`Account ${account.accountName || account.accountCode} is not an expense account, so bank charges cannot be posted to it. ${setUp}`);
+  }
+  return account.accountCode;
+}

@@ -67,6 +67,17 @@ test("authenticated Purchase Order conversions post real Purchase stock and acco
   await mongoose.connect(replica.getUri());
   mongoConnected = true;
   const db = mongoose.connection.db;
+  await db.collection("Acc_ChartOfAccounts").insertOne({
+    ...scope,
+    accountCode: "ROUND_OFF",
+    accountName: "Round Off",
+    accountType: "EXPENSE",
+    normalSide: "DEBIT",
+    cashBankType: "NONE",
+    taxControlType: "NONE",
+    postingRole: "ROUND_OFF",
+    isActive: true,
+  });
   await db.collection("Mas_Register").insertOne({
     ...scope,
     userName: username,
@@ -691,6 +702,7 @@ test("authenticated Purchase Order conversions post real Purchase stock and acco
     },
   };
   const checkpoint = "C:\\Users\\Admin\\AppData\\Local\\Temp\\grn-phase2-implementation-20261221";
+  fs.mkdirSync(checkpoint, { recursive: true });
   fs.writeFileSync(`${checkpoint}\\GST_RECONCILIATION_EVIDENCE.json`, JSON.stringify(gstEvidence, null, 2));
   fs.writeFileSync(`${checkpoint}\\NORMAL_PURCHASE_BASELINE.json`, JSON.stringify({
     timestamp: "2026-12-21",

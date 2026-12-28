@@ -121,7 +121,7 @@ export default function AppDialog() {
             <input
               ref={promptRef}
               className="erp-app-dialog-input"
-              type="text"
+              type={current.inputType || "text"}
               defaultValue={current.defaultValue}
               onKeyDown={(event) => {
                 if (event.key === "Enter") {

@@ -62,7 +62,7 @@ export default function AccountOpeningTransactions({ account, accountId, onApply
     const signature = item => [item.transactionType, item.transactionSeries, item.transactionNo].join('\u0000');
     setRows(previous => previous.map(item => item.clientKey === row.clientKey ? { ...item, lookupMessage: 'Loading...' } : item));
     try {
-      const query = new URLSearchParams({ accountCode: account.accountCode, transactionType: row.transactionType, transactionSeries: row.transactionSeries, transactionNo: row.transactionNo });
+      const query = new URLSearchParams({ accountCode: account.accountCode, transactionType: row.transactionType, transactionSeries: row.transactionSeries, transactionNo: row.transactionNo, date: row.date || '', sourceId: row.sourceId || '' });
       const response = await secureFetch(`${API_URL}/opening-transactions/lookup?${query}`);
       const result = await response.json();
       if (!response.ok || !result.success) throw new Error(result.message || 'Transaction lookup failed.');

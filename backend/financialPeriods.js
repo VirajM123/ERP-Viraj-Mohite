@@ -147,6 +147,31 @@ export async function validateFinancialOperation(req, { distributorId, firmId, d
   return { revision: control.revision + 1, policyVersion: control.policyVersion };
 }
 
+// A voucher date being entered now must be a real calendar date, also in firms
+// without financial periods. Dates already saved are not re-examined here.
+export const requireVoucherDate = (value) => {
+  try { return validateBusinessDate(value); }
+  catch { throw Object.assign(new Error("Enter a valid voucher date."), { statusCode: 400 }); }
+};
+
+// Voucher routes report a period refusal in plain words. Firms that have not
+// set up financial periods keep working, as Sales and Purchase already do.
+export async function requireOpenVoucherPeriod(req, dates, session, voucher, { allowUnconfigured = true } = {}) {
+  try {
+    await validateFinancialOperation(req, {
+      distributorId: req.auth.distributorId, firmId: req.auth.firmId, dates: [...new Set(dates)], allowUnconfigured,
+    }, session);
+  } catch (error) {
+    if (!error?.status) throw error;
+    const messages = {
+      PERIOD_CLOSED: `This financial period is closed. The ${voucher} was not changed.`,
+      PERIOD_CONFIGURATION_REQUIRED: "No open financial period covers this voucher date.",
+      PERIOD_REVISION_CONFLICT: "Another entry was being saved at the same time. Please retry.",
+    };
+    throw Object.assign(new Error(messages[error.code] || error.message), { statusCode: error.status });
+  }
+}
+
 export default function createFinancialPeriodsRouter(security) {
   const router = express.Router();
   const service = createPeriodService(security);

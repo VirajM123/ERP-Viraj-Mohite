@@ -23,6 +23,7 @@ export function validateMatch({ instrument, receipt, statement, allocatedPaise =
   const statementDate = validateBusinessDate(String(statement.statementDate || ""));
   if (date !== statementDate) reject("The clearance date must match the bank statement date.");
   if (instrument.presentedDate && date < instrument.presentedDate) reject("Clearance cannot precede the cheque presentation date.");
+  if (receipt.receiptDate && date < receipt.receiptDate) reject("Clearance cannot precede the receipt date.");
   const chequePaise = toPaise(receipt.receiptAmount);
   const matchPaise = toPaise(amount);
   const statementPaise = toPaise(statement.amount);

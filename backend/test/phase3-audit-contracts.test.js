@@ -14,7 +14,7 @@ test("stock lookup retries a failure, caches genuine empty and rejects an obsole
   const controller = new AbortController();
   let response = { ok: false, json: async () => ({ message: "Temporarily unavailable" }) };
   const context = vm.createContext({
-    controller, URLSearchParams, API_URL: "/api", form: { godownCode: "G1" },
+    controller, URLSearchParams, API_URL: "/api", form: { companyCode: "C1", godownCode: "G1" },
     missing: ["P1"], productCode: code => code, stockType: "SALEABLE",
     tenantDistributorId: "DIST", tenantFirmId: "FIRM",
     batchCacheKey: (...parts) => parts.join("/"),
@@ -30,16 +30,16 @@ test("stock lookup retries a failure, caches genuine empty and rejects an obsole
   response = { ok: true, json: async () => ({ success: true, batchesByProduct: { P1: [] } }) };
   await vm.runInContext("load()", context);
   assert.equal(errors.at(-1), "");
-  assert.deepEqual(cache["DIST/FIRM/G1/P1/SALEABLE"], []);
+  assert.deepEqual(cache["DIST/FIRM/C1/G1/P1/SALEABLE"], []);
 
   response = { ok: true, json: async () => ({ success: true, batchesByProduct: { P1: [{ batch: "B1" }] } }) };
   await vm.runInContext("load()", context);
-  assert.deepEqual(cache["DIST/FIRM/G1/P1/SALEABLE"], [{ batch: "B1" }]);
+  assert.deepEqual(cache["DIST/FIRM/C1/G1/P1/SALEABLE"], [{ batch: "B1" }]);
 
   controller.abort();
   response = { ok: true, json: async () => ({ success: true, batchesByProduct: { P1: [{ batch: "OBSOLETE" }] } }) };
   await vm.runInContext("load()", context);
-  assert.deepEqual(cache["DIST/FIRM/G1/P1/SALEABLE"], [{ batch: "B1" }]);
+  assert.deepEqual(cache["DIST/FIRM/C1/G1/P1/SALEABLE"], [{ batch: "B1" }]);
 });
 
 test("product sales criteria has one canonical protected server registration", async () => {

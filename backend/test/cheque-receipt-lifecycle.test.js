@@ -4,11 +4,12 @@ import mongoose from "mongoose";
 import createRouter from "../transaction.js";
 import { AuditEvent } from "../audit.js";
 import { Journal } from "../accounting.js";
+import { PeriodControl } from "../financialPeriods.js";
 import { ChequeInstrument, ChequeLifecycleEvent } from "../bankReconciliationModels.js";
 import { createHeldChequeInstrument, receiptHasCheque } from "../chequeReceiptLifecycle.js";
 import { inspectLegacyCheque, verifyLegacyCheque, documentExistingCheque } from "../legacyChequeVerification.js";
 
-const auth = { distributorId: "DIST-TEST", firmId: "FIRM-TEST", userId: "operator" };
+const auth = { distributorId: "DIST-TEST", firmId: "FIRM-TEST", userId: "operator", id: "operator" };
 const session = { inTransaction: () => true, withTransaction: async fn => fn(), endSession: async () => {} };
 const receipt = {
   _id: new mongoose.Types.ObjectId(), ...auth, receiptSeries: "RC", rno: 122,
@@ -182,7 +183,8 @@ test("future-dated cheques cannot move from a draft to presented", async t => {
   const instrumentId = new mongoose.Types.ObjectId();
   const row = { receiptId: String(receipt._id), chequeInstrumentId: instrumentId, status: "DRAFT_DOCKET" };
   const write = t.mock.method(ChequeInstrument, "updateOne", () => assert.fail("Future cheque must not transition"));
-  t.mock.method(mongoose, "startSession", async () => ({ withTransaction: async fn => fn(), endSession: async () => {} }));
+  t.mock.method(mongoose, "startSession", async () => session);
+  t.mock.method(PeriodControl, "findOne", () => query(null));
   const bankId = new mongoose.Types.ObjectId();
   t.mock.method(mongoose.connection, "collection", () => ({
     find: () => ({ limit() { return this; }, toArray: async () => [{ _id: bankId }] }),
@@ -216,6 +218,7 @@ function docketFixture(t, { status = "HELD", source = receipt, currentDocketId =
   const instrument = { _id: new mongoose.Types.ObjectId(), sourceReceiptId: source._id, status, currentDocketId, houseBankAccountId: source.bankCash, __v: 0 };
   const fixture = lifecycleFixture(t, { instrument, accounts: [{ accountName: source.bankCash, accountCode: "BANK" }] });
   t.mock.method(mongoose, "startSession", async () => session);
+  t.mock.method(PeriodControl, "findOne", () => query(null));
   t.mock.method(Docket, "findOne", () => query(null));
   t.mock.method(Docket, "find", () => query(historical));
   t.mock.method(Docket, "create", async ([entry], options) => {

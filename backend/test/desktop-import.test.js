@@ -459,6 +459,7 @@ test("desktop sales can be reconciled by their stored bill identity after an unc
     { ...tenant, CreditNoteSeries: "CN", CreditNoteNo: 8 },
   );
   assert.equal(desktopCommittedTransactionFilter("DesktopReceipt", {}, tenant), null);
+  assert.deepEqual(desktopCommittedTransactionFilter("DesktopReceipt", { billSeries: "R", rno: 5 }, tenant, "desktop-job-row-2"), { ...tenant, idempotencyKey: "desktop-job-row-2" });
 });
 
 test("a repeated desktop import refreshes preflight instead of replaying the stale ready rows", () => {

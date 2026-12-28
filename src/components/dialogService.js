@@ -46,6 +46,7 @@ export function appPrompt(options) {
     title: options?.title || "Input",
     message: options?.message || "",
     defaultValue: options?.defaultValue ?? "",
+    inputType: options?.inputType || "text",
     cancelText: options?.cancelText || "Cancel",
     confirmText: options?.confirmText || "OK",
   });

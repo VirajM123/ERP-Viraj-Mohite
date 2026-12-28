@@ -1,3 +1,5 @@
+import { receiptVoucherSeries } from "./receiptIdentity.js";
+import { financialYearFor } from "./businessDate.js";
 import { receiptHasCheque } from "./chequeReceiptLifecycle.js";
 
 const clean = (value) => String(value ?? "").trim().toLowerCase();
@@ -8,7 +10,17 @@ export const docketRowMatchesReceipt = (row, receipt) => {
   if (row.receiptId) return String(row.receiptId) === String(receipt._id);
   return Boolean(String(row.receiptNo || "").trim() && String(row.chequeNo || "").trim()) &&
     String(row.receiptNo).trim() === String(receipt.rno || "").trim() &&
-    clean(row.chequeNo) === clean(receipt.chequeNo);
+    clean(row.chequeNo) === clean(receipt.chequeNo) &&
+    !chequesFromDifferentYears(row.chequeDate, receipt.chequeDate);
+};
+
+// Receipt numbers restart each financial year. A missing or unreadable cheque
+// date proves nothing, so such a row still counts as this receipt.
+const chequesFromDifferentYears = (first, second) => {
+  try {
+    const dates = [first, second].map(normalizePdcChequeDate);
+    return dates.every(Boolean) && financialYearFor(dates[0]) !== financialYearFor(dates[1]);
+  } catch { return false; }
 };
 
 export const receiptUsedInDockets = (receipt, dockets, excludeDocketId = "") =>
@@ -60,7 +72,7 @@ export const buildEligiblePdcChequeRows = (receipts, criteria = {}) => {
       clearingDate: criteria.clearingDate || "",
       // This deliberately follows the existing PDC behaviour: its "Rec Series"
       // column has always used billSeries, not the receipt's document series.
-      receiptSeries: receipt.billSeries || "REC",
+      receiptSeries: receiptVoucherSeries(receipt) || "REC",
       receiptNo: receipt.rno || "",
       receiptTrnBank: receipt.drawerBankName || receipt.drawerBank || "",
       branch: receipt.drawerBankBranch || receipt.branch || "",

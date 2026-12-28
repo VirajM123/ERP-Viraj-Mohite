@@ -1,3 +1,4 @@
+import { bouncedReceiptIds } from "./chequeBounceAllocation.js";
 import { verifyLoadSelection } from "./loadSelection.js";
 import express from "express";
 import crypto from "node:crypto";
@@ -9,7 +10,7 @@ import cors from "cors";
 import dotenv from "dotenv";
 import { normalizePaymentMode, isChequePaymentMode } from "./paymentModes.js";
 import { createHeldChequeInstrument, flushNewReceiptCheques } from "./chequeReceiptLifecycle.js";
-import createTransactionRouter from "./transaction.js"; 
+import createTransactionRouter, { PAYMENT_NUMBER_INDEX, RECEIPT_NUMBER_INDEX } from "./transaction.js"; 
 import generalSetupRoutes from "./generalSetup.js";
 import companyWiseSeriesRoutes from "./companyWiseSeries.js";
 import createBatchLockRouter from "./batchLock.js";
@@ -21,7 +22,9 @@ import { buildLoadReports } from "./loadReports.js";
 import createSecuritySetupRouter from "./securitySetup.js";
 import { authorizeAny } from "./authorizeAny.js";
 import { allowedBrowserOrigin, browserLoginRequested, createBrowserSession, revokeBrowserSession } from "./browserSessions.js";
+import { hasDesktopImportGrant } from "./desktopImportGrant.js";
 import createFinancialPeriodsRouter, { validateFinancialOperation } from "./financialPeriods.js";
+import { postingLedgerCode } from "./ledgerIdentity.js";
 import createImportRouter from "./importRoutes.js";
 import createDesktopImportRouter from "./desktopImportRoutes.js";
 import createProductSalesReportRouter from "./productSalesReport.js";
@@ -39,13 +42,15 @@ import {
 } from "./auth.js";
 import { insertAuditEvents, prepareAuditEvent, writeAuditEvent } from "./audit.js";
 import { postBalancedJournal, postSettlementReceiptJournals, reverseSourceJournal } from "./accounting.js";
+import { ChartAccount } from "./chartOfAccounts.js";
 import { salesLoadStatusCondition } from "../shared/salesLoadStatus.js";
 import { activeSettlementInvoiceReference, isUnchangedSettlementPayload, normalizeSettlementWriteResult, readLoadedSalesInvoices, readSettlementReceiptTotals, reserveSettlementAllocation, reserveSettlementAllocations, resolveLoadedSalesInvoice, settlementInvoiceAction, settlementReceiptAuditSnapshot } from "./settlementAllocation.js";
 import { nextDocumentNumber, reserveDocumentNumberRange } from "./counters.js";
-import { businessDateIST } from "./businessDate.js";
+import { businessDateIST, financialYearFor } from "./businessDate.js";
 import { assertSalesDateAllowed } from "./generalSetupDatePolicy.js";
-import { roundMoney, validateFinancialEnvelope } from "./financialValidation.js";
-import createP0FeaturesRouter, { isDamageReturnMovement, recordStockMovements, validateCustomerCredit } from "./p0Features.js";
+import { roundMoney, validateFinancialEnvelope, wholeRupeeCreditNote, wholeRupeeRounding, wholeRupeeSale } from "./financialValidation.js";
+import { nearestWholeRupee } from "../shared/moneyRounding.js";
+import createP0FeaturesRouter, { isDamageReturnMovement, recordStockMovements, validateCustomerCredit, StockMovement } from "./p0Features.js";
 import createServiceRouter from "./service.js";
 import createProductMappingRouter from "./productMapping.js";
 import createPurchaseOrdersRouter, {
@@ -242,6 +247,12 @@ const connectDB = async () => {
 
     console.log("mongodb connected succesfully");
     console.log(`DB name: ${mongoose.connection.name}`);
+    if (loopbackDatabase) {
+      await mongoose.connection.collection("T_Receipt").createIndex(RECEIPT_NUMBER_INDEX, { unique: true })
+        .catch((error) => console.error("Receipt number index was not created:", error.message));
+      await mongoose.connection.collection("T_Payment").createIndex(PAYMENT_NUMBER_INDEX, { unique: true })
+        .catch((error) => console.error("Payment number index was not created:", error.message));
+    }
   } catch (error) {
     console.error("MongoDB connection failed.");
     process.exit(1);
@@ -358,6 +369,22 @@ const securityRouter =
 
 const authorizeReadFor = (...permissions) =>
   authorizeAny(securityRouter.authorize, permissions, securityRouter.authorizeOneOf);
+
+// _desktopImport relaxes voucher checks (old numbers, missing bills or accounts).
+// The marker is only a request for that mode: it needs the Desktop Import
+// permission in this firm and an import grant for the same endpoint.
+const authorizeDesktopImport = securityRouter.authorizeRequest("TOOLS", "DESKTOP_IMPORT", "add");
+app.use("/api", (req, res, next) => {
+  if (!req.body || typeof req.body !== "object" || !Object.hasOwn(req.body, "_desktopImport")) return next();
+  if (req.body._desktopImport !== true) {
+    delete req.body._desktopImport;
+    return next();
+  }
+  return ensureConnection(req, res, (error) => error ? next(error) : authorizeDesktopImport(req, res, () => {
+    if (hasDesktopImportGrant(req)) return next();
+    return res.status(403).json({ success: false, message: "Imported vouchers are accepted only from Import Data. Refresh the page and load the file again." });
+  }));
+});
 
 app.use("/api/financial-periods", ensureConnection, createFinancialPeriodsRouter(securityRouter));
 
@@ -2466,6 +2493,8 @@ app.use(
 const stockAdjustmentSchema = new mongoose.Schema(
   {
     RequestId: { type: String, required: true },
+    VoucherId: { type: String, default: "" },
+    LineNo: { type: Number, default: 0 },
     VoucherNo: { type: String, required: true },
     VoucherDate: { type: String, required: true },
     AdjustmentType: { type: String, enum: ["IN", "OUT", "DAMAGE_IN", "DAMAGE_OUT"], required: true },
@@ -2488,6 +2517,8 @@ const stockAdjustmentSchema = new mongoose.Schema(
     TotalQty: { type: Number, default: 0 },
     BalanceAfter: { type: Number, default: 0 },
     Narration: { type: String, default: "" },
+    SourceReconciliationId: { type: String, default: "" },
+    SourceReconciliationLineId: { type: String, default: "" },
     Status: { type: String, enum: ["PENDING", "COMPLETED", "FAILED", "CANCELLED"], default: "PENDING" },
     CancelledAt: Date,
     CancelledBy: { type: String, default: "" },
@@ -2504,8 +2535,253 @@ stockAdjustmentSchema.index(
   { distributorId: 1, firmId: 1, RequestId: 1 },
   { unique: true }
 );
+stockAdjustmentSchema.index(
+  { distributorId: 1, firmId: 1, VoucherId: 1, Status: 1, LineNo: 1 }
+);
 
 const StockAdjustment = mongoose.model("T_Stock_Adjustment", stockAdjustmentSchema);
+const stockAdjustmentVoucherSchema = new mongoose.Schema(
+  {
+    VoucherRequestId: { type: String, required: true },
+    VoucherNo: { type: String, required: true },
+    VoucherDate: { type: String, required: true },
+    AdjustmentType: { type: String, enum: ["IN", "OUT", "DAMAGE_IN", "DAMAGE_OUT"], required: true },
+    GDCode: { type: String, required: true },
+    GodownName: { type: String, default: "" },
+    CompanyCode: { type: String, default: "" },
+    CompanyName: { type: String, default: "" },
+    Narration: { type: String, default: "" },
+    SourceReconciliationId: { type: String, default: "" },
+    Status: { type: String, enum: ["PENDING", "COMPLETED", "CANCELLED"], default: "PENDING" },
+    Lines: { type: [mongoose.Schema.Types.Mixed], default: [] },
+    TotalQty: { type: Number, default: 0 },
+    TotalFreeQty: { type: Number, default: 0 },
+    TotalValue: { type: Number, default: 0 },
+    CancelledAt: Date,
+    CancelledBy: { type: String, default: "" },
+    CancellationReason: { type: String, default: "" },
+    distributorId: { type: String, required: true },
+    firmId: { type: String, required: true },
+    firmName: { type: String, default: "" },
+    createdBy: { type: String, default: "" },
+  },
+  { timestamps: true, collection: "T_StockAdjustmentVoucher" }
+);
+stockAdjustmentVoucherSchema.index(
+  { distributorId: 1, firmId: 1, VoucherRequestId: 1 },
+  { unique: true }
+);
+stockAdjustmentVoucherSchema.index(
+  { distributorId: 1, firmId: 1, AdjustmentType: 1, Status: 1, VoucherDate: -1, VoucherNo: -1 }
+);
+stockAdjustmentVoucherSchema.index(
+  { distributorId: 1, firmId: 1, "Lines.ProdCode": 1, "Lines.Batch": 1, VoucherDate: -1 }
+);
+const StockAdjustmentVoucher = mongoose.model("T_StockAdjustmentVoucher", stockAdjustmentVoucherSchema);
+const physicalStockReconciliationSchema = new mongoose.Schema(
+  {
+    ReconciliationNo: { type: String, required: true },
+    ReconciliationDate: { type: String, required: true },
+    CompanyCode: { type: String, required: true },
+    CompanyName: { type: String, default: "" },
+    GDCode: { type: String, required: true },
+    GodownName: { type: String, default: "" },
+    CountedBy: { type: String, default: "" },
+    Narration: { type: String, default: "" },
+    Status: {
+      type: String,
+      enum: ["Draft", "Counted", "Reviewed", "Adjustment Draft Generated", "Approved", "Posted", "Cancelled", "Reversed"],
+      default: "Draft",
+    },
+    SnapshotAt: { type: Date, required: true },
+    Lines: { type: [mongoose.Schema.Types.Mixed], default: [] },
+    Totals: { type: mongoose.Schema.Types.Mixed, default: {} },
+    ApprovedBy: { type: String, default: "" },
+    ApprovedAt: Date,
+    StockInVoucherId: { type: String, default: "" },
+    StockOutVoucherId: { type: String, default: "" },
+    JournalSourceId: { type: String, default: "" },
+    distributorId: { type: String, required: true },
+    firmId: { type: String, required: true },
+    createdBy: { type: String, default: "" },
+    modifiedBy: { type: String, default: "" },
+  },
+  { timestamps: true, collection: "T_PhysicalStockReconciliation" }
+);
+physicalStockReconciliationSchema.index(
+  { distributorId: 1, firmId: 1, ReconciliationNo: 1 },
+  { unique: true }
+);
+physicalStockReconciliationSchema.index(
+  { distributorId: 1, firmId: 1, Status: 1, ReconciliationDate: -1 }
+);
+const PhysicalStockReconciliation = mongoose.models.T_PhysicalStockReconciliation ||
+  mongoose.model("T_PhysicalStockReconciliation", physicalStockReconciliationSchema);
+
+const reconciliationCost = (rawCost) => {
+  if (rawCost === null || rawCost === undefined || rawCost === "") return null;
+  const cost = Number(rawCost);
+  return Number.isFinite(cost) && cost >= 0 ? cost : null;
+};
+
+const reconciliationLineCost = (line) => {
+  const hasInventoryCost = Object.prototype.hasOwnProperty.call(line || {}, "inventoryCost");
+  return reconciliationCost(hasInventoryCost
+    ? line.inventoryCost
+    : line.purchaseRate ?? line.PRate ?? line.cost);
+};
+
+const reconciliationStockCost = (stock) => reconciliationCost(stock?.PRate);
+
+const reconciliationSnapshotMatchesStock = (snapshot, stock) => {
+  const hasCostSnapshot = Object.prototype.hasOwnProperty.call(snapshot || {}, "inventoryCost") ||
+    Object.prototype.hasOwnProperty.call(snapshot || {}, "purchaseRate");
+  const snapshotQuantity = Number(snapshot?.erpQuantity);
+  const snapshotAt = new Date(snapshot?.snapshotAt);
+  return hasCostSnapshot &&
+    Number.isFinite(snapshotAt.getTime()) &&
+    Number.isFinite(snapshotQuantity) &&
+    snapshotQuantity === Number(stock?.Qty || 0) &&
+    reconciliationLineCost(snapshot) === reconciliationStockCost(stock);
+};
+
+const reconciliationLineDifferenceValue = (line, useStoredValue = true) => {
+  const difference = Number(line?.difference);
+  if (line?.countStatus !== "Counted" || !Number.isFinite(difference) ||
+      line?.adjustmentType === "Requires Investigation") return null;
+  if (useStoredValue && line.differenceValue !== null && line.differenceValue !== undefined && line.differenceValue !== "") {
+    const storedValue = Number(line.differenceValue);
+    if (Number.isFinite(storedValue)) return storedValue;
+  }
+  if (difference === 0) return 0;
+  const cost = reconciliationLineCost(line);
+  return cost === null ? null : Number((difference * cost).toFixed(2));
+};
+
+const reconcileInventoryAdjustmentValue = (line) => {
+  const value = reconciliationLineDifferenceValue(line);
+  return value === null ? null : Math.abs(value);
+};
+
+const reconciliationTotalsWithValues = (normalizedLines) => {
+  const totals = (normalizedLines || []).reduce((acc, line) => {
+    acc.totalLines += 1;
+    if (line.countStatus === "Counted") acc.counted += 1;
+    if (line.countStatus !== "Counted") acc.uncounted += 1;
+    if (line.adjustmentType === "Matched") acc.matched += 1;
+    const differenceValue = reconciliationLineDifferenceValue(line);
+    if (line.countStatus === "Counted" && Number(line.difference) !== 0 &&
+        line.adjustmentType !== "Requires Investigation" && differenceValue === null) {
+      acc.unvaluedDifferences += 1;
+    }
+    if (line.adjustmentType === "Stock Out") {
+      acc.shortages += 1;
+      acc.stockOutQuantity += Number(line.adjustmentQuantity || 0);
+      acc.inventoryDecreaseValue += reconcileInventoryAdjustmentValue(line) || 0;
+    }
+    if (line.adjustmentType === "Stock In") {
+      acc.excesses += 1;
+      acc.stockInQuantity += Number(line.adjustmentQuantity || 0);
+      acc.inventoryIncreaseValue += reconcileInventoryAdjustmentValue(line) || 0;
+    }
+    if (line.verificationStatus === "Negative ERP Stock") acc.negativeErp += 1;
+    if (line.adjustmentType === "Requires Investigation") acc.requiresInvestigation += 1;
+    return acc;
+  }, {
+    totalLines: 0, counted: 0, uncounted: 0, matched: 0, shortages: 0,
+    excesses: 0, negativeErp: 0, requiresInvestigation: 0,
+    unvaluedDifferences: 0,
+    stockInQuantity: 0, stockOutQuantity: 0,
+    inventoryIncreaseValue: 0, inventoryDecreaseValue: 0,
+  });
+  totals.inventoryIncreaseValue = Number(totals.inventoryIncreaseValue.toFixed(2));
+  totals.inventoryDecreaseValue = Number(totals.inventoryDecreaseValue.toFixed(2));
+  totals.netInventoryValue = Number((totals.inventoryIncreaseValue - totals.inventoryDecreaseValue).toFixed(2));
+  return totals;
+};
+
+const resolveReconciliationPostingAccounts = async (scope, session) => {
+  const roles = ["INVENTORY", "INVENTORY_GAIN", "INVENTORY_LOSS"];
+  const mappings = await ChartAccount.find({
+    ...scope,
+    postingRole: { $in: roles },
+  }).session(session).lean();
+  const byRole = new Map(mappings.map((mapping) => [mapping.postingRole, mapping.accountCode]));
+  const missing = roles.filter((role) => !byRole.has(role));
+  if (missing.length) {
+    throw Object.assign(new Error(
+      `Reconciliation accounting mapping is missing: ${missing.join(", ")}. Map Inventory, Inventory Adjustment Gain and Inventory Adjustment Loss in Chart of Accounts.`
+    ), { statusCode: 422 });
+  }
+  return {
+    inventory: byRole.get("INVENTORY"),
+    gain: byRole.get("INVENTORY_GAIN"),
+    loss: byRole.get("INVENTORY_LOSS"),
+  };
+};
+
+const reconciliationUploadSessionSchema = new mongoose.Schema({
+  SessionId: { type: String, required: true },
+  ReconciliationId: { type: String, default: "" },
+  ImportMode: { type: String, enum: ["Excel", ""], default: "" },
+  CompanyCode: { type: String, required: true },
+  GDCode: { type: String, required: true },
+  ReconciliationDate: { type: String, required: true },
+  SnapshotAt: { type: Date, default: null },
+  CountedBy: { type: String, default: "" },
+  Narration: { type: String, default: "" },
+  Status: { type: String, enum: ["Staging", "Ready", "Finalizing", "Finalized", "Failed", "Cancelled"], default: "Staging" },
+  TotalLines: { type: Number, default: 0 },
+  ChunkCount: { type: Number, default: 0 },
+  ReceivedChunks: { type: [Number], default: [] },
+  PayloadHash: { type: String, default: "" },
+  ErrorMessage: { type: String, default: "" },
+  expiresAt: { type: Date, required: true },
+  distributorId: { type: String, required: true },
+  firmId: { type: String, required: true },
+  createdBy: { type: String, default: "" },
+}, { timestamps: true, collection: "T_PhysicalReconciliationUploadSession" });
+reconciliationUploadSessionSchema.index(
+  { distributorId: 1, firmId: 1, SessionId: 1 },
+  { unique: true }
+);
+reconciliationUploadSessionSchema.index(
+  { expiresAt: 1 },
+  { expireAfterSeconds: 0 }
+);
+const ReconciliationUploadSession = mongoose.model("T_PhysicalReconciliationUploadSession", reconciliationUploadSessionSchema);
+
+const reconciliationUploadChunkSchema = new mongoose.Schema({
+  SessionId: { type: String, required: true },
+  ChunkIndex: { type: Number, required: true },
+  ChunkSize: { type: Number, required: true },
+  Checksum: { type: String, required: true },
+  Lines: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  distributorId: { type: String, required: true },
+  firmId: { type: String, required: true },
+  expiresAt: { type: Date, required: true },
+}, { timestamps: true, collection: "T_PhysicalReconciliationUploadChunk" });
+reconciliationUploadChunkSchema.index(
+  { distributorId: 1, firmId: 1, SessionId: 1, ChunkIndex: 1 },
+  { unique: true }
+);
+reconciliationUploadChunkSchema.index(
+  { expiresAt: 1 },
+  { expireAfterSeconds: 0 }
+);
+const ReconciliationUploadChunk = mongoose.model("T_PhysicalReconciliationUploadChunk", reconciliationUploadChunkSchema);
+
+const reconciliationSaveOperationSchema = new mongoose.Schema({
+  _id: { type: String, required: true },
+  distributorId: { type: String, required: true },
+  firmId: { type: String, required: true },
+  payloadHash: { type: String, required: true },
+  reconciliationId: { type: mongoose.Schema.Types.ObjectId, required: true },
+}, { timestamps: true, collection: "T_PhysicalReconciliationSaveOperation" });
+const ReconciliationSaveOperation = mongoose.models.T_PhysicalReconciliationSaveOperation ||
+  mongoose.model("T_PhysicalReconciliationSaveOperation", reconciliationSaveOperationSchema);
+const reconciliationSaveOperationKey = (auth, operationId) =>
+  JSON.stringify([auth.distributorId, auth.firmId, operationId]);
 const PurchaseHeader = mongoose.model("T_Pur_Header", purchaseHeaderSchema);
 
 const enforceTrustedSalesRates = async ({ req, items, distributorId, firmId, gdCode, generalSetup, session, historicalItems = [] }) => {
@@ -2732,6 +3008,14 @@ const salesHeaderSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    RoundingAmount: {
+      type: Number,
+      default: 0,
+    },
+    Rounding: {
+      type: Number,
+      default: 0,
+    },
 
     TotalQty: Number,
     TotalFreeQty: Number,
@@ -2766,6 +3050,31 @@ salesHeaderSchema.index(
 );
 
 const SalesHeader = mongoose.model("T_Sal_Header", salesHeaderSchema);
+
+const resolveRoundOffAccount = async ({ distributorId, firmId, session }) => {
+  const accounts = await ChartAccount.find({
+    distributorId,
+    firmId,
+    isActive: { $ne: false },
+    $or: [
+      { postingRole: "ROUND_OFF" },
+      { accountCode: { $in: ["ROUND_OFF", "ROUNDING", "ROUNDOFF"] } },
+      { accountName: { $regex: /^round\s*(off|ing)$/i } },
+    ],
+  }).session(session).lean();
+  const accountCodes = [...new Set(accounts.map((account) => String(account.accountCode || "").trim()).filter(Boolean))];
+  if (!accountCodes.length) {
+    throw Object.assign(new Error(
+      "Round Off accounting is not configured. Map an existing Round Off ledger account before saving a rounded transaction."
+    ), { statusCode: 422 });
+  }
+  if (accountCodes.length > 1) {
+    throw Object.assign(new Error(
+      "More than one Round Off ledger is configured. Keep exactly one active Round Off account for this firm."
+    ), { statusCode: 422 });
+  }
+  return accountCodes[0];
+};
 
 const salesSaveOperationSchema = new mongoose.Schema(
   {
@@ -5316,19 +5625,29 @@ app.get(
     } = req.security;
 
     try {
-      const distributorId = String(
+      const requestedDistributorId = String(
         req.query.distributorId || ""
       ).trim();
 
-      const firmId = String(
+      const requestedFirmId = String(
         req.query.firmId || ""
       ).trim();
 
-      if (!distributorId || !firmId) {
+      if (!requestedDistributorId || !requestedFirmId) {
         return res.status(400).json({
           success: false,
           message:
             "distributorId and firmId are required",
+        });
+      }
+
+      if (
+        requestedDistributorId !== distributorId ||
+        requestedFirmId !== firmId
+      ) {
+        return res.status(403).json({
+          success: false,
+          message: "Invalid firm selection.",
         });
       }
 
@@ -8891,7 +9210,8 @@ app.put(
     }
     const canonicalSales = validateFinancialEnvelope(req.body, items, { vatMode: generalSetup?.vatOn, salesUnitConversion: true });
     items.splice(0, items.length, ...canonicalSales.items);
-    Object.assign(req.body, canonicalSales);
+    Object.assign(req.body, req.body._desktopImport === true ? canonicalSales
+      : wholeRupeeSale(canonicalSales, req.body.CreditNoteAmount, oldBill.receiptAllocated));
 
     if (req.body.settleLoadAdjustment === true && Number(oldBill.LoadNo) > 0) {
       const posted = await getLoadPostedReceipts({ distributorId, firmId }, [{
@@ -9136,6 +9456,12 @@ const editedStockItems = await applySalesStockMovement({
 
           NetAmount: Number(
             req.body.NetAmount ?? oldBill.NetAmount ?? 0
+          ),
+          RoundingAmount: Number(
+            req.body.RoundingAmount ?? req.body.Rounding ?? oldBill.RoundingAmount ?? oldBill.Rounding ?? 0
+          ),
+          Rounding: Number(
+            req.body.Rounding ?? req.body.RoundingAmount ?? oldBill.Rounding ?? oldBill.RoundingAmount ?? 0
           ),
           TotalQty: Number(req.body.TotalQty || 0),
           TotalFreeQty: Number(req.body.TotalFreeQty || 0),
@@ -9436,21 +9762,43 @@ synchronizedBill.Items =
 
     const editedOutputTax = Number(req.body.CGSTAmount || 0) + Number(req.body.SGSTAmount || 0) + Number(req.body.IGSTAmount || 0);
     const editedCreditNote = Number(req.body.CreditNoteAmount || 0);
+    // A saved Credit Note has already credited the customer through its own
+    // journal, so that part of the deduction must not be posted here again.
+    const postedCreditNotes = editedCreditNote > 0 ? await CreditNote.find({
+      distributorId, firmId, isActive: true, PartyCode: String(PartyCode || ""), $or: [
+        { salesInvoiceId: oldBill._id },
+        { salesInvoiceId: null, BillSeries: oldBill.BillSeries, BillNo: oldBill.BillNo },
+      ],
+    }).select("NetAmount").session(session).lean() : [];
+    const separatelyPostedCredit = Math.min(editedCreditNote,
+      roundMoney(postedCreditNotes.reduce((sum, note) => sum + Number(note.NetAmount || 0), 0)));
+    const remainingCreditNote = roundMoney(editedCreditNote - separatelyPostedCredit);
     // Desktop history includes legitimate zero-value bills. Creation already
     // omits their journal because accounting requires positive totals; editing
     // the same bill must follow that rule instead of raising a hidden 500.
     const isZeroValueSalesEdit = Math.abs(Number(req.body.NetAmount || 0)) <= 0.01
       && Math.abs(Number(req.body.OriginalNetAmount || 0)) <= 0.01;
-    const hadPostedSalesJournal = Math.abs(Number(oldBill.NetAmount ?? oldBill.BillAmount ?? 0)) > 0.01;
+    // A fully returned bill has a zero balance but still has its posting.
+    const hadPostedSalesJournal = Math.abs(Number(oldBill.NetAmount ?? oldBill.BillAmount ?? 0)) > 0.01
+      || Number(oldBill.CreditNoteAmount || 0) > 0.01;
     if (hadPostedSalesJournal) {
       await reverseSourceJournal({ distributorId, firmId, sourceType: "SALES", sourceId: String(id), createdBy: req.auth.userId, documentDate: BillDate, reason: "Sales bill edited", requirePostedJournal: true }, session);
     }
     if (!isZeroValueSalesEdit) {
+      const editedSalesRounding = roundMoney(Number(req.body.RoundingAmount ?? req.body.Rounding ?? 0));
+      const editedSalesRoundOffAccount = editedSalesRounding
+        ? await resolveRoundOffAccount({ distributorId, firmId, session })
+        : null;
       await postBalancedJournal({ distributorId, firmId, sourceType: "SALES", sourceId: String(id), documentNo: `${String(BillSeries || "")}${Number(BillNo)}`, documentDate: String(BillDate || ""), createdBy: req.auth.userId, lines: [
-        { accountCode: String(PartyCode || PartyName), debit: Number(req.body.NetAmount || 0), credit: 0, narration: Narration || "Sales edit" },
-        ...(editedCreditNote > 0 ? [{ accountCode: "CREDIT_NOTE_ALLOWED", debit: editedCreditNote, credit: 0, narration: "Credit note" }] : []),
-        { accountCode: "SALES", debit: 0, credit: Number(req.body.OriginalNetAmount || 0) - editedOutputTax, narration: Narration || "Sales edit" },
+        { accountCode: String(PartyCode || PartyName), debit: roundMoney(Number(req.body.NetAmount || 0) + separatelyPostedCredit), credit: 0, narration: Narration || "Sales edit" },
+        ...(remainingCreditNote > 0 ? [{ accountCode: "CREDIT_NOTE_ALLOWED", debit: remainingCreditNote, credit: 0, narration: "Credit note" }] : []),
+        { accountCode: "SALES", debit: 0, credit: Number(req.body.OriginalNetAmount || 0) - editedSalesRounding - editedOutputTax, narration: Narration || "Sales edit" },
         ...(editedOutputTax > 0 ? [{ accountCode: "OUTPUT_GST", debit: 0, credit: editedOutputTax, narration: Narration || "Output GST" }] : []),
+        ...(editedSalesRounding > 0
+          ? [{ accountCode: editedSalesRoundOffAccount, debit: 0, credit: editedSalesRounding, narration: "Sales round off edit" }]
+          : editedSalesRounding < 0
+            ? [{ accountCode: editedSalesRoundOffAccount, debit: Math.abs(editedSalesRounding), credit: 0, narration: "Sales round off edit" }]
+            : []),
       ] }, session);
     }
     await writeAuditEvent(req, { entityType: "SALES", entityId: String(id), action: "UPDATE", before: oldBill.toObject(), after: updatedBill.toObject() }, session);
@@ -9871,15 +10219,27 @@ app.get(
   ),
   async (req, res) => {
   try {
-    const { distributorId, firmId } = req.query;
+    const requestedDistributorId = String(req.query.distributorId || "").trim();
+    const requestedFirmId = String(req.query.firmId || "").trim();
 
-    if (!distributorId || !firmId) {
+    if (!requestedDistributorId || !requestedFirmId) {
       return res.status(400).json({
         success: false,
         message: "distributorId and firmId are required",
       });
     }
 
+    if (
+      requestedDistributorId !== req.security.distributorId ||
+      requestedFirmId !== req.security.firmId
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Invalid firm selection.",
+      });
+    }
+
+    const { distributorId, firmId } = req.security;
     const godowns = await GodownModel.find({
       distributorId,
       firmId,
@@ -11120,13 +11480,17 @@ app.post(
         { session }
       );
       const purchaseTax = Number(req.body.cgstAmt || 0) + Number(req.body.sgstAmt || 0) + Number(req.body.igstAmt || 0);
+      const purchaseRounding = roundMoney(Number(req.body.rounding || 0));
+      const purchaseRoundOffAccount = purchaseRounding ? await resolveRoundOffAccount({ distributorId, firmId, session }) : null;
+      const purchaseNetBeforeRounding = roundMoney(Number(req.body.netAmt || 0) - purchaseRounding);
       await postBalancedJournal({
         distributorId, firmId, sourceType: "PURCHASE", sourceId: String(header[0]._id),
         documentNo: `${String(vouSer || "")}${assignedVouNo}`, documentDate: String(invoiceDate || ""), createdBy: req.auth.userId,
         lines: [
-          { accountCode: "PURCHASE", debit: Number(req.body.netAmt || 0) - purchaseTax, credit: 0, narration: narration || "Purchase" },
+          { accountCode: "PURCHASE", debit: purchaseNetBeforeRounding - purchaseTax, credit: 0, narration: narration || "Purchase" },
           ...(purchaseTax > 0 ? [{ accountCode: "INPUT_GST", debit: purchaseTax, credit: 0, narration: "Input GST" }] : []),
           { accountCode: String(supplierCode || supplierName), debit: 0, credit: Number(req.body.netAmt || 0), narration: narration || "Purchase" },
+          ...(purchaseRounding > 0 ? [{ accountCode: purchaseRoundOffAccount, debit: purchaseRounding, credit: 0, narration: "Purchase round off" }] : purchaseRounding < 0 ? [{ accountCode: purchaseRoundOffAccount, debit: 0, credit: Math.abs(purchaseRounding), narration: "Purchase round off" }] : []),
         ],
       }, session);
       await writeAuditEvent(req, { entityType: "PURCHASE", entityId: String(header[0]._id), action: "CREATE", after: header[0].toObject() }, session);
@@ -11791,6 +12155,9 @@ app.post(
         purchase.isActive = true;
 
         const purchaseTax = Number(purchase.cgstAmt || 0) + Number(purchase.sgstAmt || 0) + Number(purchase.igstAmt || 0);
+        const purchaseRounding = roundMoney(Number(purchase.rounding || 0));
+        const purchaseRoundOffAccount = purchaseRounding ? await resolveRoundOffAccount({ distributorId, firmId, session }) : null;
+        const purchaseNetBeforeRounding = roundMoney(Number(purchase.netAmt || 0) - purchaseRounding);
         await postBalancedJournal({
           distributorId,
           firmId,
@@ -11800,9 +12167,10 @@ app.post(
           documentDate: String(purchase.invoiceDate || req.body.invoiceDate || ""),
           createdBy: req.auth.userId,
           lines: [
-            { accountCode: "PURCHASE", debit: Number(purchase.netAmt || 0) - purchaseTax, credit: 0, narration: purchase.narration || "Purchase" },
+            { accountCode: "PURCHASE", debit: purchaseNetBeforeRounding - purchaseTax, credit: 0, narration: purchase.narration || "Purchase" },
             ...(purchaseTax > 0 ? [{ accountCode: "INPUT_GST", debit: purchaseTax, credit: 0, narration: "Input GST" }] : []),
             { accountCode: String(purchase.supplierCode || purchase.supplierName), debit: 0, credit: Number(purchase.netAmt || 0), narration: purchase.narration || "Purchase" },
+            ...(purchaseRounding > 0 ? [{ accountCode: purchaseRoundOffAccount, debit: purchaseRounding, credit: 0, narration: "Purchase round off" }] : purchaseRounding < 0 ? [{ accountCode: purchaseRoundOffAccount, debit: 0, credit: Math.abs(purchaseRounding), narration: "Purchase round off" }] : []),
           ],
         }, session);
         await recordStockMovements({
@@ -11940,7 +12308,7 @@ app.put(
         validatePurchaseMasterPacking: req.body._desktopImport !== true,
         historicalPurchaseItems: oldPurchase.gdCode === gdCode ? oldPurchase.items : undefined,
       });
-      const canonicalPurchase = validateFinancialEnvelope(req.body, items, { type: "purchase", purchaseUnitConversion: true });
+      const canonicalPurchase = validateFinancialEnvelope(req.body, items, { type: "purchase", purchaseUnitConversion: true, paidAmount: oldPurchase.paymentAllocated });
       items.splice(0, items.length, ...canonicalPurchase.items);
       Object.assign(req.body, canonicalPurchase);
       if (!purchaseSupplier) throw Object.assign(new Error("Invalid or inactive supplier account."), { statusCode: 400 });
@@ -12024,10 +12392,14 @@ app.put(
       if (!updatedPurchase) throw new Error("Purchase not found during update");
       await reverseSourceJournal({ distributorId, firmId, sourceType: "PURCHASE", sourceId: String(id), createdBy: req.auth.userId, documentDate: invoiceDate, reason: "Purchase edited", requirePostedJournal: true }, session);
       const editedPurchaseTax = Number(req.body.cgstAmt || 0) + Number(req.body.sgstAmt || 0) + Number(req.body.igstAmt || 0);
+      const editedPurchaseRounding = roundMoney(Number(req.body.rounding || 0));
+      const editedPurchaseRoundOffAccount = editedPurchaseRounding ? await resolveRoundOffAccount({ distributorId, firmId, session }) : null;
+      const editedPurchaseNetBeforeRounding = roundMoney(Number(req.body.netAmt || 0) - editedPurchaseRounding);
       await postBalancedJournal({ distributorId, firmId, sourceType: "PURCHASE", sourceId: String(id), documentNo: `${String(vouSer || "")}${Number(vouNo)}`, documentDate: String(invoiceDate || ""), createdBy: req.auth.userId, lines: [
-        { accountCode: "PURCHASE", debit: Number(req.body.netAmt || 0) - editedPurchaseTax, credit: 0, narration: narration || "Purchase edit" },
+        { accountCode: "PURCHASE", debit: editedPurchaseNetBeforeRounding - editedPurchaseTax, credit: 0, narration: narration || "Purchase edit" },
         ...(editedPurchaseTax > 0 ? [{ accountCode: "INPUT_GST", debit: editedPurchaseTax, credit: 0, narration: "Input GST" }] : []),
         { accountCode: String(supplierCode || supplierName), debit: 0, credit: Number(req.body.netAmt || 0), narration: narration || "Purchase edit" },
+        ...(editedPurchaseRounding > 0 ? [{ accountCode: editedPurchaseRoundOffAccount, debit: editedPurchaseRounding, credit: 0, narration: "Purchase round off edit" }] : editedPurchaseRounding < 0 ? [{ accountCode: editedPurchaseRoundOffAccount, debit: 0, credit: Math.abs(editedPurchaseRounding), narration: "Purchase round off edit" }] : []),
       ] }, session);
       await recordStockMovements({
         distributorId, firmId, godown: gdCode, items, movementDate: invoiceDate,
@@ -13539,7 +13911,9 @@ app.post(
         salesUnitConversion: req.body._desktopImport !== true,
       });
       items.splice(0, items.length, ...canonicalSales.items);
-      Object.assign(req.body, canonicalSales);
+      // Imported bills keep the amount at which they were originally posted.
+      Object.assign(req.body, req.body._desktopImport === true ? canonicalSales
+        : wholeRupeeSale(canonicalSales, req.body.CreditNoteAmount));
       // Credit controls govern new orders. Applying them while reconstructing
       // historical invoices makes earlier bills block later bills in the same
       // migration and prevents the outstanding ledger from being restored.
@@ -13788,6 +14162,24 @@ app.post(
                   0
                 ),
 
+              RoundingAmount:
+                Number(
+                  req.body
+                    .RoundingAmount ??
+                  req.body
+                    .Rounding ??
+                  0
+                ),
+
+              Rounding:
+                Number(
+                  req.body
+                    .Rounding ??
+                  req.body
+                    .RoundingAmount ??
+                  0
+                ),
+
               TotalQty:
                 Number(
                   req.body
@@ -13826,14 +14218,23 @@ app.post(
         && Math.abs(Number(req.body.NetAmount || 0)) <= 0.01
         && Math.abs(Number(req.body.OriginalNetAmount || 0)) <= 0.01;
       if (!isZeroValueDesktopSale) {
+        const salesRounding = roundMoney(Number(req.body.RoundingAmount ?? req.body.Rounding ?? 0));
+        const salesRoundOffAccount = salesRounding
+          ? await resolveRoundOffAccount({ distributorId, firmId, session })
+          : null;
         await postBalancedJournal({
           distributorId, firmId, sourceType: "SALES", sourceId: String(savedHeader._id),
           documentNo: `${normalizedBillSeries}${assignedBillNo}`, documentDate: String(BillDate || ""), createdBy: req.auth.userId,
           lines: [
             { accountCode: String(PartyCode || PartyName), debit: Number(req.body.NetAmount || 0), credit: 0, narration: Narration || "Sales" },
             ...(creditNote > 0 ? [{ accountCode: "CREDIT_NOTE_ALLOWED", debit: creditNote, credit: 0, narration: "Credit note" }] : []),
-            { accountCode: "SALES", debit: 0, credit: Number(req.body.OriginalNetAmount || 0) - outputTax, narration: Narration || "Sales" },
+            { accountCode: "SALES", debit: 0, credit: Number(req.body.OriginalNetAmount || 0) - salesRounding - outputTax, narration: Narration || "Sales" },
             ...(outputTax > 0 ? [{ accountCode: "OUTPUT_GST", debit: 0, credit: outputTax, narration: "Output GST" }] : []),
+            ...(salesRounding > 0
+              ? [{ accountCode: salesRoundOffAccount, debit: 0, credit: salesRounding, narration: "Sales round off" }]
+              : salesRounding < 0
+                ? [{ accountCode: salesRoundOffAccount, debit: Math.abs(salesRounding), credit: 0, narration: "Sales round off" }]
+                : []),
           ],
         }, session);
       }
@@ -15738,7 +16139,7 @@ app.get(
             )
           ) {
             billDateFilter.$gte =
-              startDate;
+              fromDate;
           }
         }
 
@@ -15753,7 +16154,7 @@ app.get(
             )
           ) {
             billDateFilter.$lte =
-              endDate;
+              toDate;
           }
         }
 
@@ -16717,9 +17118,12 @@ app.get(
           status: { $ne: "REVERSED" },
           receiptBills: { $elemMatch: { $or: receiptReferences } },
         }).select("receiptBills").lean();
+        // A returned cheque no longer settles the bill.
+        const returned = new Set((await bouncedReceiptIds({ distributorId: req.auth.distributorId || distributorId, firmId: req.auth.firmId || firmId }, receipts.map((receipt) => receipt._id))).map(String));
         const allocatedBySalesId = new Map();
 
         for (const receipt of receipts) {
+          if (returned.has(String(receipt._id))) continue;
           for (const bill of receipt.receiptBills || []) {
             if (bill.openingTransactionId || bill.legacyUnmatched) continue;
 
@@ -16970,20 +17374,122 @@ app.get(
     const distributorId = String(req.auth.distributorId || "").trim();
     const firmId = String(req.auth.firmId || "").trim();
     const adjustmentType = String(req.query.adjustmentType || "").trim().toUpperCase();
+    const page = Math.min(1000, Math.max(1, Number.parseInt(req.query.page, 10) || 1));
+    const pageSize = Math.min(100, Math.max(10, Number.parseInt(req.query.pageSize, 10) || 50));
+    const skip = (page - 1) * pageSize;
+    const q = String(req.query.q || "").trim();
 
     if (!distributorId || !firmId) {
       return res.status(400).json({ success: false, message: "Firm details are required." });
     }
 
-    const filter = { distributorId, firmId, Status: "COMPLETED" };
-    if (["IN", "OUT", "DAMAGE_IN", "DAMAGE_OUT"].includes(adjustmentType)) filter.AdjustmentType = adjustmentType;
-
-    const adjustments = await StockAdjustment.find(filter)
-      .sort({ createdAt: -1 })
-      .limit(500)
-      .lean();
-
-    return res.json({ success: true, adjustments });
+    const baseFilter = {
+      distributorId,
+      firmId,
+      Status: { $in: ["COMPLETED", null] },
+    };
+    if (["IN", "OUT", "DAMAGE_IN", "DAMAGE_OUT"].includes(adjustmentType)) baseFilter.AdjustmentType = adjustmentType;
+    const escaped = q.replace(/[.*+^${}()|[\]\\]/g, "\\$&");
+    const search = q ? new RegExp(escaped, "i") : null;
+    const pipeline = [
+      { $match: baseFilter },
+      { $match: search ? { $or: [
+        { VoucherNo: search },
+        { GDCode: search },
+        { GodownName: search },
+        { CompanyCode: search },
+        { Narration: search },
+        { "Lines.ProdCode": search },
+        { "Lines.ProductName": search },
+        { "Lines.Batch": search },
+      ] } : {} },
+      { $sort: { VoucherDate: -1, VoucherNo: -1, _id: -1 } },
+    ];
+    const [pageRows, countRows] = await Promise.all([
+      StockAdjustmentVoucher.aggregate([
+        ...pipeline,
+        { $skip: skip },
+        { $limit: pageSize },
+        { $project: {
+          _id: 1, VoucherRequestId: 1, VoucherNo: 1, VoucherDate: 1, AdjustmentType: 1,
+          GDCode: 1, GodownName: 1, CompanyCode: 1, CompanyName: 1, Narration: 1, Status: 1,
+          TotalQty: 1, TotalFreeQty: 1, TotalValue: 1, distributorId: 1, firmId: 1,
+          Lines: 1,
+        } },
+      ]),
+      StockAdjustmentVoucher.aggregate([
+        ...pipeline,
+        { $count: "total" },
+      ]),
+    ]);
+    const adjustments = pageRows.map((voucher) => ({
+      ...voucher,
+      _id: String(voucher._id),
+      VoucherId: String(voucher._id),
+      Lines: Array.isArray(voucher.Lines) ? voucher.Lines : voucher.Lines ? [voucher.Lines] : [],
+      LineCount: Array.isArray(voucher.Lines) ? voucher.Lines.length : voucher.Lines ? 1 : 0,
+      RequestId: Array.isArray(voucher.Lines)
+        ? String(voucher.Lines[0]?.RequestId || "")
+        : String(voucher.Lines?.RequestId || ""),
+    }));
+    let legacyLines = [];
+    try {
+      legacyLines = await StockAdjustment.find({
+        distributorId,
+        firmId,
+        Status: "COMPLETED",
+        $or: [{ VoucherId: "" }, { VoucherId: { $exists: false } }],
+        ...(["IN", "OUT", "DAMAGE_IN", "DAMAGE_OUT"].includes(adjustmentType) ? { AdjustmentType: adjustmentType } : {}),
+      }).sort({ VoucherDate: -1, VoucherNo: -1, LineNo: 1, createdAt: 1 }).limit(5000).lean();
+    } catch {
+      legacyLines = [];
+    }
+    const legacyGrouped = new Map();
+    for (const line of legacyLines) {
+      const identity = legacyStockVoucherIdentity(line);
+      if (!legacyGrouped.has(identity)) {
+        legacyGrouped.set(identity, {
+          _id: String(line._id),
+          VoucherId: `legacy:${identity}`,
+          VoucherRequestId: "",
+          VoucherNo: line.VoucherNo,
+          VoucherDate: line.VoucherDate,
+          AdjustmentType: line.AdjustmentType,
+          GDCode: line.GDCode,
+          GodownName: line.GodownName,
+          CompanyCode: line.CompanyCode,
+          CompanyName: line.CompanyName,
+          Narration: line.Narration,
+          Status: line.Status,
+          Lines: [],
+        });
+      }
+      legacyGrouped.get(identity).Lines.push(line);
+    }
+    let legacyRows = [...legacyGrouped.values()].map((row) => ({
+      ...row,
+      LineCount: row.Lines.length,
+      TotalQty: row.Lines.reduce((sum, line) => sum + Number(line.TotalQty != null ? line.TotalQty : Number(line.Qty || 0) + Number(line.FreeQty || 0)), 0),
+      RequestId: String(row.Lines[0]?.RequestId || ""),
+    }));
+    if (search) {
+      legacyRows = legacyRows.filter((row) =>
+        [row.VoucherNo, row.GodownName, row.GDCode, row.CompanyCode, row.Narration,
+          ...row.Lines.flatMap((line) => [line.ProdCode, line.ProductName, line.Batch])]
+          .some((value) => search.test(String(value || "")))
+      );
+    }
+    const combined = [...adjustments, ...legacyRows].sort((a, b) =>
+      String(b.VoucherDate || "").localeCompare(String(a.VoucherDate || "")) ||
+      String(b.VoucherNo || "").localeCompare(String(a.VoucherNo || ""))
+    );
+    const pagedCombined = combined.slice(skip, skip + pageSize);
+    const total = Number(countRows[0]?.total || 0) + legacyRows.length;
+    return res.json({
+      success: true,
+      adjustments: pagedCombined,
+      pagination: { page, pageSize, total, loaded: adjustments.length },
+    });
   } catch (error) {
     console.error("Stock adjustment list error:", error);
     return res.status(500).json({
@@ -17012,6 +17518,46 @@ const getStockAdjustmentLabel = (adjustmentType) => ({
   DAMAGE_IN: "Self Damage (Godown Damage)",
   DAMAGE_OUT: "Damage Stock Out",
 }[String(adjustmentType).toUpperCase()] || "Stock");
+const legacyStockVoucherIdentity = (row) => [
+  row.distributorId,
+  row.firmId,
+  row.AdjustmentType,
+  row.VoucherNo,
+  row.VoucherDate || "",
+  row.GDCode || "",
+  row.CompanyCode || "",
+  row.SourceReconciliationId || "",
+].map(value => String(value ?? "")).join("\u0000");
+const legacyStockVoucherFilter = (row) => ({
+  distributorId: row.distributorId,
+  firmId: row.firmId,
+  AdjustmentType: row.AdjustmentType,
+  VoucherNo: row.VoucherNo,
+  VoucherDate: row.VoucherDate || { $in: [null, ""] },
+  GDCode: row.GDCode || { $in: [null, ""] },
+  CompanyCode: row.CompanyCode || { $in: [null, ""] },
+  SourceReconciliationId: row.SourceReconciliationId || { $in: [null, ""] },
+});
+
+const stockCompanyFields = ["companyCode", "CompanyCode", "companyId", "companyName", "CompanyName"];
+const stockCompanyKeys = (company) => [
+  company?.companyCode, company?.code, company?._id, company?.companyName, company?.name,
+].map(value => String(value || "").trim()).filter(Boolean);
+const stockCompanyProductFilter = (scope, company) => {
+  const keys = stockCompanyKeys(company);
+  return {
+    ...scope,
+    isActive: { $ne: false },
+    $or: stockCompanyFields.map(field => ({ [field]: { $in: keys } })),
+  };
+};
+const stockProductBelongsToCompany = (product, company) => {
+  const accepted = new Set(stockCompanyKeys(company).map(value => value.toLowerCase()));
+  const assigned = stockCompanyFields
+    .map(field => String(product?.[field] || "").trim().toLowerCase())
+    .filter(Boolean);
+  return !assigned.length || assigned.every(value => accepted.has(value));
+};
 
 const validateStockAdjustmentReferences = async ({ distributorId, firmId, gdCode, prodCode, companyCode, session }) => {
   const godown = await GodownModel.findOne({ distributorId, firmId, godownCode: gdCode, isActive: { $ne: false } }).session(session).lean();
@@ -17022,6 +17568,9 @@ const validateStockAdjustmentReferences = async ({ distributorId, firmId, gdCode
   if (!godown) throw Object.assign(new Error("Invalid or inactive godown."), { statusCode: 400 });
   if (!product) throw Object.assign(new Error("Invalid or inactive product."), { statusCode: 400 });
   if (companyCode && !company) throw Object.assign(new Error("Invalid or inactive company."), { statusCode: 400 });
+  if (company && !stockProductBelongsToCompany(product, company)) {
+    throw Object.assign(new Error("The selected product does not belong to this company."), { statusCode: 400 });
+  }
   return { godown, product, company };
 };
 
@@ -17030,12 +17579,74 @@ const validateStockAdjustmentReferences = async ({ distributorId, firmId, gdCode
  * adjustment. Negative movements are guarded so an edit/delete can never
  * take the current batch below zero.
  */
-const moveStockForAdjustment = async (adjustment, direction = 1, session = null) => {
+const moveStockForAdjustment = async (adjustment, direction = 1, session = null, options = {}) => {
   const totalQuantity = Number(adjustment.TotalQty || 0);
   const typeSign = isStockInAdjustment(adjustment.AdjustmentType) ? 1 : -1;
   const quantityDelta = direction * typeSign * totalQuantity;
+  const preserveStockRates = options.preserveStockRates === true;
   const stockKey = getStockAdjustmentKey(adjustment);
   const StockModel = getAdjustmentStockModel(adjustment.AdjustmentType);
+
+  if (adjustment.AdjustmentType === "DAMAGE_IN") {
+    const saleableStockKey = {
+      distributorId: stockKey.distributorId,
+      firmId: stockKey.firmId,
+      GDCode: stockKey.GDCode,
+      ProdCode: stockKey.ProdCode,
+      Batch: stockKey.Batch,
+      MRP: stockKey.MRP,
+    };
+    const damagedStockKey = { ...saleableStockKey };
+    if (direction > 0) {
+      const saleableStock = await Stock.findOneAndUpdate(
+        { ...saleableStockKey, Qty: { $gte: totalQuantity }, IsLocked: { $ne: "Y" } },
+        { $inc: { Qty: -totalQuantity } },
+        { new: true, runValidators: true, session }
+      ).lean();
+      if (!saleableStock) {
+        const currentSaleable = await Stock.findOne(saleableStockKey).session(session).lean();
+        const error = new Error(currentSaleable
+          ? `Only ${Number(currentSaleable.Qty || 0)} saleable units are available for Self Damage.`
+          : "The saleable stock batch no longer exists.");
+        error.statusCode = 409;
+        throw error;
+      }
+      const damagedStock = await DamStock.findOneAndUpdate(
+        damagedStockKey,
+        {
+          $inc: { Qty: totalQuantity },
+          $set: { PRate: Number(adjustment.PRate || 0), SRate: Number(adjustment.SRate || 0), firmName: String(adjustment.firmName || "").trim() },
+          $setOnInsert: { ...damagedStockKey, IsLocked: "N", BoxPack: Number(adjustment.BoxPack || 1), InBoxPack: Number(adjustment.InBoxPack || 1) },
+        },
+        { new: true, upsert: true, runValidators: true, session }
+      ).lean();
+      return damagedStock;
+    }
+
+    const damagedStock = await DamStock.findOneAndUpdate(
+      { ...damagedStockKey, Qty: { $gte: totalQuantity }, IsLocked: { $ne: "Y" } },
+      { $inc: { Qty: -totalQuantity } },
+      { new: true, runValidators: true, session }
+    ).lean();
+    if (!damagedStock) {
+      const currentDamaged = await DamStock.findOne(damagedStockKey).session(session).lean();
+      const error = new Error(currentDamaged
+        ? `Only ${Number(currentDamaged.Qty || 0)} damaged units are available to reverse.`
+        : "The damaged stock batch no longer exists.");
+      error.statusCode = 409;
+      throw error;
+    }
+    const saleableStock = await Stock.findOneAndUpdate(
+      saleableStockKey,
+      {
+        $inc: { Qty: totalQuantity },
+        $set: { PRate: Number(adjustment.PRate || 0), SRate: Number(adjustment.SRate || 0), firmName: String(adjustment.firmName || "").trim() },
+        $setOnInsert: { ...saleableStockKey, IsLocked: "N", BoxPack: Number(adjustment.BoxPack || 1), InBoxPack: Number(adjustment.InBoxPack || 1) },
+      },
+      { new: true, upsert: true, runValidators: true, session }
+    ).lean();
+    return saleableStock;
+  }
 
   if (quantityDelta < 0) {
     const stockRow = await StockModel.findOneAndUpdate(
@@ -17059,8 +17670,10 @@ const moveStockForAdjustment = async (adjustment, direction = 1, session = null)
   }
 
   const setValues = {
-    PRate: Number(adjustment.PRate || 0),
-    SRate: Number(adjustment.SRate || 0),
+    ...(preserveStockRates ? {} : {
+      PRate: Number(adjustment.PRate || 0),
+      SRate: Number(adjustment.SRate || 0),
+    }),
     firmName: String(adjustment.firmName || "").trim(),
   };
 
@@ -17082,6 +17695,41 @@ const moveStockForAdjustment = async (adjustment, direction = 1, session = null)
   ).lean();
 };
 
+app.get(
+  "/api/stock/adjustments/:id",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "STOCK_ADJUSTMENT", "view"),
+  async (req, res) => {
+    try {
+      const distributorId = String(req.auth.distributorId || "").trim();
+      const firmId = String(req.auth.firmId || "").trim();
+      if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+        return res.status(400).json({ success: false, message: "A valid stock voucher is required." });
+      }
+      const voucher = await StockAdjustmentVoucher.findOne({ _id: req.params.id, distributorId, firmId }).lean();
+      let lines = [];
+      let adjustment = null;
+      if (voucher) {
+        lines = await StockAdjustment.find({ distributorId, firmId, VoucherId: String(voucher._id), Status: { $ne: "CANCELLED" } }).sort({ LineNo: 1, createdAt: 1 }).lean();
+        if (!lines.length) lines = (voucher.Lines || []).map((line, index) => ({ ...line, LineNo: index + 1 }));
+        adjustment = { ...voucher, _id: String(voucher._id), VoucherId: String(voucher._id), LineCount: lines.length, Lines: lines };
+      } else {
+        const first = await StockAdjustment.findOne({ _id: req.params.id, distributorId, firmId }).lean();
+        if (!first) return res.status(404).json({ success: false, message: "Stock voucher was not found." });
+        lines = first.VoucherId
+          ? await StockAdjustment.find({ distributorId, firmId, VoucherId: first.VoucherId, Status: "COMPLETED" }).sort({ LineNo: 1, createdAt: 1 }).lean()
+          : await StockAdjustment.find({ ...legacyStockVoucherFilter(first), Status: "COMPLETED" }).sort({ createdAt: 1 }).lean();
+        adjustment = { ...first, _id: String(first._id), VoucherId: first.VoucherId || "", LineCount: lines.length, Lines: lines };
+      }
+      const totalQty = lines.reduce((sum, line) => sum + Number(line.Qty || 0), 0);
+      const totalFreeQty = lines.reduce((sum, line) => sum + Number(line.FreeQty || 0), 0);
+      return res.json({ success: true, adjustment, lines, totals: { totalQty, totalFreeQty, totalQuantity: totalQty + totalFreeQty } });
+    } catch (error) {
+      return res.status(500).json({ success: false, message: "Failed to load stock voucher." });
+    }
+  }
+);
+
 app.put(
   "/api/stock/adjustments/:id",
   ensureConnection,
@@ -17094,7 +17742,7 @@ app.put(
   try {
     const distributorId = String(req.auth.distributorId || "").trim();
     const firmId = String(req.auth.firmId || "").trim();
-    const adjustmentType = String(req.body?.adjustmentType || "").trim().toUpperCase();
+    let adjustmentType = String(req.body?.adjustmentType || "").trim().toUpperCase();
     const quantity = Number(req.body?.quantity || 0);
     const freeQuantity = Number(req.body?.freeQuantity || 0);
     const totalQuantity = quantity + freeQuantity;
@@ -17103,8 +17751,109 @@ app.put(
       return res.status(400).json({ success: false, message: "A valid stock entry and firm are required." });
     }
 
-    if (!["IN", "OUT", "DAMAGE_IN", "DAMAGE_OUT"].includes(adjustmentType) || totalQuantity <= 0) {
+    if (!Array.isArray(req.body?.rows) && (!["IN", "OUT", "DAMAGE_IN", "DAMAGE_OUT"].includes(adjustmentType) || totalQuantity <= 0)) {
       return res.status(400).json({ success: false, message: "Adjustment type and a quantity greater than zero are required." });
+    }
+
+    if (Array.isArray(req.body?.rows)) {
+      if (!req.body.rows.length || req.body.rows.length > 1000) {
+        return res.status(400).json({ success: false, message: "Provide at least one and at most 1000 voucher lines." });
+      }
+      const voucher = await StockAdjustmentVoucher.findOne({
+        _id: req.params.id, distributorId, firmId, Status: "COMPLETED",
+      }).session(session);
+      let originalLines = [];
+      let voucherNo = "";
+      if (voucher) {
+        if (String(voucher.SourceReconciliationId || "").trim()) {
+          throw Object.assign(new Error("Reconciliation-generated vouchers cannot be changed independently. Reverse or edit the parent reconciliation."), { statusCode: 409 });
+        }
+        originalLines = await StockAdjustment.find({
+          distributorId, firmId, VoucherId: String(voucher._id), Status: "COMPLETED",
+        }).session(session).lean();
+        if (!originalLines.length) originalLines = (voucher.Lines || []).map((line) => ({ ...line, AdjustmentType: voucher.AdjustmentType, GDCode: voucher.GDCode }));
+        voucherNo = voucher.VoucherNo;
+      } else {
+        const representative = await StockAdjustment.findOne({
+          _id: req.params.id, distributorId, firmId, Status: "COMPLETED",
+        }).session(session).lean();
+        if (!representative) return res.status(404).json({ success: false, message: "Stock voucher was not found." });
+        if (String(representative.SourceReconciliationId || "").trim()) {
+          throw Object.assign(new Error("Reconciliation-generated vouchers cannot be changed independently. Reverse or edit the parent reconciliation."), { statusCode: 409 });
+        }
+        originalLines = representative.VoucherId
+          ? await StockAdjustment.find({ distributorId, firmId, VoucherId: representative.VoucherId, Status: "COMPLETED" }).session(session).lean()
+          : await StockAdjustment.find({ ...legacyStockVoucherFilter(representative), Status: "COMPLETED" }).session(session).lean();
+        voucherNo = representative.VoucherNo;
+      }
+      adjustmentType ||= String(voucher?.AdjustmentType || originalLines[0]?.AdjustmentType || "").trim().toUpperCase();
+      if (!["IN", "OUT", "DAMAGE_IN", "DAMAGE_OUT"].includes(adjustmentType) ||
+          req.body.rows.some((row) =>
+            String(row?.adjustmentType || adjustmentType).trim().toUpperCase() !== adjustmentType ||
+            !Number.isFinite(Number(row?.quantity || 0)) ||
+            !Number.isFinite(Number(row?.freeQuantity || 0)) ||
+            Number(row?.quantity || 0) < 0 ||
+            Number(row?.freeQuantity || 0) < 0 ||
+            Number(row?.quantity || 0) + Number(row?.freeQuantity || 0) <= 0
+          )) {
+        throw Object.assign(new Error("Every voucher line must use the original adjustment type and have a valid quantity."), { statusCode: 400 });
+      }
+      session.startTransaction();
+      for (const oldLine of originalLines) await moveStockForAdjustment(oldLine, -1, session);
+      const replacementLines = [];
+      for (const [index, row] of req.body.rows.entries()) {
+        const replacement = {
+          RequestId: `edit-${req.params.id}-${index + 1}-${new mongoose.Types.ObjectId().toString()}`,
+          VoucherId: String(voucher?._id || ""),
+          LineNo: index + 1,
+          VoucherNo: voucherNo,
+          VoucherDate: String(row.voucherDate || "").trim() || businessDateIST(),
+          AdjustmentType: adjustmentType,
+          GDCode: String(row.gdCode || ""),
+          GodownName: String(row.godownName || ""),
+          CompanyCode: String(row.companyCode || ""),
+          ProdCode: String(row.prodCode || ""),
+          ProductName: String(row.productName || ""),
+          Unit: String(row.unit || "PCS"),
+          Batch: String(row.batch || ".").trim() || ".",
+          MRP: Number(row.mrp || 0),
+          PRate: Number(row.purchaseRate || 0),
+          SRate: Number(row.salesRate || 0),
+          MfgDate: String(row.manufacturingDate || ""),
+          ExpiryDate: String(row.expiryDate || ""),
+          BoxPack: Number(row.boxPack || 1),
+          InBoxPack: Number(row.inBoxPack || 1),
+          Qty: Number(row.quantity || 0),
+          FreeQty: Number(row.freeQuantity || 0),
+          TotalQty: Number(row.quantity || 0) + Number(row.freeQuantity || 0),
+          Narration: String(row.narration || req.body.narration || ""),
+          distributorId,
+          firmId,
+          firmName: String(req.auth.firmName || row.firmName || ""),
+        };
+        if (!replacement.GDCode || !replacement.ProdCode || replacement.TotalQty <= 0) {
+          throw Object.assign(new Error("Godown, product and quantity are required for every voucher line."), { statusCode: 400 });
+        }
+        await validateStockAdjustmentReferences({ distributorId, firmId, gdCode: replacement.GDCode, prodCode: replacement.ProdCode, companyCode: replacement.CompanyCode, session });
+        const [savedLine] = await StockAdjustment.create([replacement], { session });
+        const stockRow = await moveStockForAdjustment(savedLine, 1, session);
+        await StockAdjustment.updateOne({ _id: savedLine._id }, { $set: { Status: "COMPLETED", BalanceAfter: Number(stockRow.Qty || 0) } }, { session });
+        replacementLines.push({ ...replacement, _id: String(savedLine._id), BalanceAfter: Number(stockRow.Qty || 0) });
+      }
+      await StockAdjustment.updateMany({
+        distributorId, firmId,
+        _id: { $in: originalLines.map((line) => line._id).filter(Boolean) },
+        Status: "COMPLETED",
+      }, { $set: { Status: "CANCELLED", CancelledAt: new Date(), CancelledBy: req.auth.userId, CancellationReason: "Replaced by voucher edit" } }, { session });
+      if (voucher) {
+        await StockAdjustmentVoucher.updateOne(
+          { _id: voucher._id, distributorId, firmId },
+          { $set: { VoucherDate: String(req.body.rows[0]?.voucherDate || voucher.VoucherDate), GDCode: String(req.body.rows[0]?.gdCode || voucher.GDCode), GodownName: String(req.body.rows[0]?.godownName || voucher.GodownName), CompanyCode: String(req.body.rows[0]?.companyCode || voucher.CompanyCode), Narration: String(req.body.narration || req.body.rows[0]?.narration || voucher.Narration), Lines: replacementLines, TotalQty: replacementLines.reduce((sum, line) => sum + line.Qty, 0), TotalFreeQty: replacementLines.reduce((sum, line) => sum + line.FreeQty, 0) } },
+          { session }
+        );
+      }
+      await commitTransactionReliably(session);
+      return res.json({ success: true, message: "Stock voucher updated with all product lines.", lines: replacementLines });
     }
 
     session.startTransaction();
@@ -17118,6 +17867,10 @@ app.put(
     if (!originalAdjustment) {
       await session.abortTransaction();
       return res.status(404).json({ success: false, message: "Stock adjustment was not found." });
+    }
+    if (String(originalAdjustment.SourceReconciliationId || "").trim()) {
+      await session.abortTransaction();
+      return res.status(409).json({ success: false, message: "Reconciliation-generated vouchers cannot be changed independently. Reverse or edit the parent reconciliation." });
     }
 
     replacementAdjustment = {
@@ -17263,6 +18016,70 @@ app.delete(
     }
 
     session.startTransaction();
+    const voucher = await StockAdjustmentVoucher.findOne({
+      _id: req.params.id, distributorId, firmId, Status: "COMPLETED",
+    }).session(session);
+    if (voucher) {
+      if (String(voucher.SourceReconciliationId || "").trim()) {
+        await session.abortTransaction();
+        return res.status(409).json({ success: false, message: "Reconciliation-generated vouchers cannot be cancelled independently. Reverse the parent reconciliation." });
+      }
+      let voucherLines = await StockAdjustment.find({
+        distributorId, firmId, VoucherId: String(voucher._id), Status: "COMPLETED",
+      }).session(session).lean();
+      if (!voucherLines.length) voucherLines = (voucher.Lines || []).map((line) => ({
+        AdjustmentType: voucher.AdjustmentType,
+        GDCode: voucher.GDCode,
+        ProdCode: line.ProdCode,
+        ProductName: line.ProductName,
+        Batch: line.Batch,
+        MRP: line.MRP,
+        PRate: line.PRate,
+        SRate: line.SRate,
+        MfgDate: line.MfgDate,
+        ExpiryDate: line.ExpiryDate,
+        BoxPack: line.BoxPack,
+        InBoxPack: line.InBoxPack,
+        Qty: line.Qty,
+        FreeQty: line.FreeQty,
+        TotalQty: line.TotalQty,
+      }));
+      const lockResult = await StockAdjustmentVoucher.updateOne(
+        { _id: voucher._id, distributorId, firmId, Status: "COMPLETED" },
+        { $set: { Status: "PENDING" } },
+        { session }
+      );
+      if (lockResult.modifiedCount !== 1) {
+        await session.abortTransaction();
+        return res.status(409).json({ success: false, message: "This stock voucher is already being changed." });
+      }
+      for (const line of voucherLines) {
+        await moveStockForAdjustment(line, -1, session);
+        if (line._id) await StockAdjustment.updateOne(
+          { _id: line._id, distributorId, firmId, Status: "COMPLETED" },
+          { $set: { Status: "CANCELLED", CancelledAt: new Date(), CancelledBy: req.auth.userId, CancellationReason: cancellationReason } },
+          { session }
+        );
+      }
+      await StockAdjustmentVoucher.updateOne(
+        { _id: voucher._id, distributorId, firmId, Status: "PENDING" },
+        { $set: { Status: "CANCELLED", CancelledAt: new Date(), CancelledBy: req.auth.userId, CancellationReason: cancellationReason } },
+        { session }
+      );
+      await recordStockMovements({
+        distributorId, firmId, godown: voucher.GDCode,
+        items: voucherLines.map((line) => ({ productCode: line.ProdCode, productName: line.ProductName, batch: line.Batch, mrp: line.MRP, quantity: line.Qty, free: line.FreeQty })),
+        movementDate: businessDateIST(), sourceType: "STOCK_ADJUSTMENT_CANCEL", sourceId: String(voucher._id),
+        documentNo: voucher.VoucherNo, direction: isStockInAdjustment(voucher.AdjustmentType) ? -1 : 1,
+        userId: req.auth.userId, session,
+      });
+      await writeAuditEvent(req, {
+        entityType: "STOCK_ADJUSTMENT", entityId: String(voucher._id), action: "CANCEL",
+        reason: cancellationReason, before: voucher.toObject(), after: { ...voucher.toObject(), Status: "CANCELLED" },
+      }, session);
+      await commitTransactionReliably(session);
+      return res.json({ success: true, message: "Stock voucher cancelled and all product balances restored." });
+    }
     adjustment = await StockAdjustment.findOne({
       _id: req.params.id,
       distributorId,
@@ -17274,38 +18091,54 @@ app.delete(
       await session.abortTransaction();
       return res.status(404).json({ success: false, message: "Stock adjustment was not found." });
     }
-
-    const lockResult = await StockAdjustment.updateOne(
-      { _id: adjustment._id, distributorId, firmId, Status: "COMPLETED" },
-      { $set: { Status: "PENDING" } },
-      { session }
-    );
-    if (lockResult.modifiedCount !== 1) {
+    if (String(adjustment.SourceReconciliationId || "").trim()) {
       await session.abortTransaction();
-      return res.status(409).json({ success: false, message: "This stock adjustment is already being changed. Refresh and try again." });
+      return res.status(409).json({ success: false, message: "Reconciliation-generated vouchers cannot be cancelled independently. Reverse the parent reconciliation." });
     }
 
-    await moveStockForAdjustment(adjustment, -1, session);
-    const cancelled = await StockAdjustment.findOneAndUpdate(
-      { _id: adjustment._id, distributorId, firmId, Status: "PENDING" },
-      { $set: { Status: "CANCELLED", CancelledAt: new Date(), CancelledBy: req.auth.userId, CancellationReason: cancellationReason } },
-      { new: true, session }
-    );
-    if (!cancelled) throw new Error("The stock adjustment changed while it was being cancelled.");
+    const voucherLines = adjustment.VoucherId
+      ? await StockAdjustment.find({
+        distributorId, firmId, VoucherId: adjustment.VoucherId, Status: "COMPLETED",
+      }).session(session).lean()
+      : await StockAdjustment.find({
+        ...legacyStockVoucherFilter(adjustment), Status: "COMPLETED",
+      }).session(session).lean();
+    if (!voucherLines.length) {
+      await session.abortTransaction();
+      return res.status(409).json({ success: false, message: "No active lines remain in this stock voucher." });
+    }
+
+    for (const line of voucherLines) {
+      const lockResult = await StockAdjustment.updateOne(
+        { _id: line._id, distributorId, firmId, Status: "COMPLETED" },
+        { $set: { Status: "PENDING" } },
+        { session }
+      );
+      if (lockResult.modifiedCount !== 1) {
+        throw Object.assign(new Error("This stock voucher is already being changed. Refresh and try again."), { statusCode: 409 });
+      }
+      await moveStockForAdjustment(line, -1, session);
+      const cancelled = await StockAdjustment.findOneAndUpdate(
+        { _id: line._id, distributorId, firmId, Status: "PENDING" },
+        { $set: { Status: "CANCELLED", CancelledAt: new Date(), CancelledBy: req.auth.userId, CancellationReason: cancellationReason } },
+        { new: true, session }
+      );
+      if (!cancelled) throw new Error("A stock voucher line changed while it was being cancelled.");
+    }
     await recordStockMovements({
       distributorId, firmId, godown: adjustment.GDCode,
-      items: [{ productCode: adjustment.ProdCode, productName: adjustment.ProductName, batch: adjustment.Batch, mrp: adjustment.MRP, quantity: adjustment.Qty, free: adjustment.FreeQty }],
+      items: voucherLines.map(line => ({ productCode: line.ProdCode, productName: line.ProductName, batch: line.Batch, mrp: line.MRP, quantity: line.Qty, free: line.FreeQty })),
       movementDate: businessDateIST(), sourceType: "STOCK_ADJUSTMENT_CANCEL", sourceId: String(adjustment._id),
       documentNo: adjustment.VoucherNo, direction: isStockInAdjustment(adjustment.AdjustmentType) ? -1 : 1,
       userId: req.auth.userId, session,
     });
     await writeAuditEvent(req, {
-      entityType: "STOCK_ADJUSTMENT", entityId: String(adjustment._id), action: "CANCEL",
-      reason: cancellationReason, before: adjustment, after: cancelled.toObject(),
+      entityType: "STOCK_ADJUSTMENT", entityId: String(adjustment.VoucherId || adjustment._id), action: "CANCEL",
+      reason: cancellationReason, before: voucherLines, after: voucherLines.map(line => ({ ...line, Status: "CANCELLED" })),
     }, session);
     await commitTransactionReliably(session);
 
-    return res.json({ success: true, message: "Stock adjustment cancelled and stock balance restored." });
+    return res.json({ success: true, message: "Stock voucher cancelled and all product balances restored." });
   } catch (error) {
     if (session.inTransaction()) await session.abortTransaction();
 
@@ -17319,7 +18152,7 @@ app.delete(
   }
 });
 
-const applyStockAdjustmentRow = async (req, body, session, batch) => {
+const applyStockAdjustmentRow = async (req, body, session, batch, voucherContext = null) => {
   const distributorId = String(req.auth.distributorId || "").trim();
   const firmId = String(req.auth.firmId || "").trim();
   const firmName = String(body?.firmName || "").trim();
@@ -17394,7 +18227,9 @@ const applyStockAdjustmentRow = async (req, body, session, batch) => {
   const voucherPrefix = ({ IN: "STI", OUT: "STO", DAMAGE_IN: "DMI", DAMAGE_OUT: "DMO" })[adjustmentType];
   const [adjustment] = await StockAdjustment.create([{
     RequestId: requestId,
-    VoucherNo: `${voucherPrefix}-${Date.now()}`,
+    VoucherId: voucherContext?.voucherId || "",
+    LineNo: voucherContext?.lineNo || 0,
+    VoucherNo: voucherContext?.voucherNo || `${voucherPrefix}-${Date.now()}`,
     VoucherDate: String(body?.voucherDate || "").trim() || new Date().toISOString().slice(0, 10),
     AdjustmentType: adjustmentType,
     GDCode,
@@ -17424,7 +18259,9 @@ const applyStockAdjustmentRow = async (req, body, session, batch) => {
 
   const StockModel = getAdjustmentStockModel(adjustmentType);
 
-  if (isStockInAdjustment(adjustmentType)) {
+  if (adjustmentType === "DAMAGE_IN") {
+    stockRow = await moveStockForAdjustment(adjustment, 1, session);
+  } else if (isStockInAdjustment(adjustmentType)) {
     stockRow = await StockModel.findOneAndUpdate(
       stockKey,
       {
@@ -17511,11 +18348,81 @@ app.post(
 
     const session = await mongoose.startSession();
     try {
+      const voucherRequestId = String(req.body?.voucherRequestId || "").trim();
       const results = await session.withTransaction(async () => {
+        if (batch && voucherRequestId) {
+          const priorVoucher = await StockAdjustmentVoucher.findOne({
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            VoucherRequestId: voucherRequestId,
+            Status: "COMPLETED",
+          }).session(session).lean();
+          if (priorVoucher) return rows.map((row) => ({
+            success: true,
+            replayed: true,
+            stock: { quantity: Number(priorVoucher.Lines?.find((line) => line.ProdCode === row.prodCode)?.BalanceAfter || 0) },
+          }));
+        }
+        const adjustmentType = String(rows[0]?.adjustmentType || "").trim().toUpperCase();
+        const voucherPrefix = ({ IN: "STI", OUT: "STO", DAMAGE_IN: "DMI", DAMAGE_OUT: "DMO" })[adjustmentType] || "ST";
+        const voucherDate = String(rows[0]?.voucherDate || "").trim() || businessDateIST();
+        const voucherNumber = await nextDocumentNumber({
+          distributorId: req.auth.distributorId,
+          firmId: req.auth.firmId,
+          documentType: `STOCK_${adjustmentType}`,
+          series: voucherPrefix,
+          documentDate: voucherDate,
+          session,
+        });
+        const voucherId = new mongoose.Types.ObjectId();
+        const voucherNo = `${voucherPrefix}-${voucherNumber}`;
+        const voucherContext = { voucherId: String(voucherId), voucherNo };
         const results = [];
-        for (const row of rows) results.push(await applyStockAdjustmentRow(req, row, session, batch));
+        for (const [index, row] of rows.entries()) {
+          results.push(await applyStockAdjustmentRow(req, row, session, batch, { ...voucherContext, lineNo: index + 1 }));
+        }
         if (batch && results.some(result => result.replayed) && results.some(result => !result.replayed)) {
           throw Object.assign(new Error("Some rows were already saved. Refresh the adjustment list before creating a new batch."), { statusCode: 409 });
+        }
+        {
+          const normalizedLines = rows.map((row, index) => ({
+            LineNo: index + 1,
+            ProdCode: String(row.prodCode || ""),
+            ProductName: String(row.productName || ""),
+            Unit: String(row.unit || "PCS"),
+            Batch: String(row.batch || ".").trim() || ".",
+            MRP: Number(row.mrp || 0),
+            PRate: Number(row.purchaseRate || 0),
+            SRate: Number(row.salesRate || 0),
+            MfgDate: String(row.manufacturingDate || ""),
+            ExpiryDate: String(row.expiryDate || ""),
+            BoxPack: Number(row.boxPack || 1),
+            InBoxPack: Number(row.inBoxPack || 1),
+            Qty: Number(row.quantity || 0),
+            FreeQty: Number(row.freeQuantity || 0),
+            TotalQty: Number(row.quantity || 0) + Number(row.freeQuantity || 0),
+            RequestId: String(row.requestId || ""),
+          }));
+          await StockAdjustmentVoucher.create([{
+            _id: voucherId,
+            VoucherRequestId: voucherRequestId || `voucher-${voucherId}`,
+            VoucherNo: voucherNo,
+            VoucherDate: voucherDate,
+            AdjustmentType: adjustmentType,
+            GDCode: String(rows[0]?.gdCode || ""),
+            GodownName: String(rows[0]?.godownName || ""),
+            CompanyCode: String(rows[0]?.companyCode || ""),
+            Narration: String(rows[0]?.narration || ""),
+            Status: "COMPLETED",
+            Lines: normalizedLines,
+            TotalQty: normalizedLines.reduce((sum, line) => sum + line.Qty, 0),
+            TotalFreeQty: normalizedLines.reduce((sum, line) => sum + line.FreeQty, 0),
+            TotalValue: normalizedLines.reduce((sum, line) => sum + line.TotalQty * line.PRate, 0),
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            firmName: String(req.auth.firmName || rows[0]?.firmName || ""),
+            createdBy: req.auth.userId,
+          }], { session });
         }
         return results;
       }, { writeConcern: { w: "majority" } });
@@ -17530,6 +18437,1307 @@ app.post(
           ? "The stock adjustment could not be confirmed. Retry the same rows to check the result."
           : "Failed to update stock.",
       });
+    } finally {
+      await session.endSession();
+    }
+  }
+);
+
+// Physical Stock Reconciliation uses the existing Mas_Stock, Mas_DamStock,
+// T_Stock_Adjustment and inventory movement architecture. It never trusts
+// frontend ERP quantities or adjustment totals.
+app.get(
+  "/api/stock/reconciliation/lookups",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "STOCK_ADJUSTMENT", "view"),
+  async (req, res) => {
+    try {
+      const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+      const [companies, godowns] = await Promise.all([
+        Company.find({ ...scope, isActive: { $ne: false } })
+          .select("companyCode companyName code name")
+          .sort({ companyName: 1, companyCode: 1 })
+          .lean(),
+        GodownModel.find({ ...scope, isActive: { $ne: false } })
+          .select("godownCode godownName gdCode name")
+          .sort({ godownName: 1, godownCode: 1 })
+          .lean(),
+      ]);
+      res.json({
+        success: true,
+        companies: companies.map(row => ({
+          companyCode: String(row.companyCode || row.code || ""),
+          companyName: String(row.companyName || row.name || row.companyCode || row.code || ""),
+        })),
+        godowns: godowns.map(row => ({
+          godownCode: String(row.godownCode || row.gdCode || ""),
+          godownName: String(row.godownName || row.name || row.godownCode || row.gdCode || ""),
+        })),
+      });
+    } catch (error) {
+      res.status(500).json({ success: false, message: "Unable to load reconciliation masters." });
+    }
+  }
+);
+
+app.get(
+  "/api/stock/reconciliation",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "STOCK_ADJUSTMENT", "view"),
+  async (req, res) => {
+    try {
+      const page = Math.min(1000, Math.max(1, Number.parseInt(req.query.page, 10) || 1));
+      const pageSize = Math.min(100, Math.max(10, Number.parseInt(req.query.pageSize, 10) || 50));
+      const skip = (page - 1) * pageSize;
+      const q = String(req.query.q || "").trim();
+      const status = String(req.query.status || "").trim();
+      const filter = {
+        distributorId: req.auth.distributorId,
+        firmId: req.auth.firmId,
+      };
+      if (status) filter.Status = status;
+      if (q) {
+        const escaped = q.replace(/[.*+^${}()|[\]\\]/g, "\\$&");
+        const search = new RegExp(escaped, "i");
+        filter.$or = [
+          { ReconciliationNo: search },
+          { CompanyName: search },
+          { CompanyCode: search },
+          { GodownName: search },
+          { GDCode: search },
+          { CountedBy: search },
+          { Status: search },
+        ];
+      }
+      const [records, total] = await Promise.all([
+        PhysicalStockReconciliation.find(filter)
+          .sort({ ReconciliationDate: -1, createdAt: -1, _id: -1 })
+          .skip(skip)
+          .limit(pageSize)
+          .lean(),
+        PhysicalStockReconciliation.countDocuments(filter),
+      ]);
+      res.json({ success: true, records, pagination: { page, pageSize, total, loaded: records.length } });
+    } catch (error) {
+      res.status(500).json({ success: false, message: "Unable to load reconciliations." });
+    }
+  }
+);
+
+app.post(
+  "/api/stock/reconciliation/upload/session",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "STOCK_ADJUSTMENT", "add"),
+  async (req, res) => {
+    try {
+      const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+      const companyCode = String(req.body?.companyCode || "").trim();
+      const gdCode = String(req.body?.godownCode || "").trim();
+      const totalLines = Number(req.body?.totalLines || 0);
+      const reconciliationId = String(req.body?.reconciliationId || "").trim();
+      if (!companyCode || !gdCode || !Number.isInteger(totalLines) || totalLines < 1 || totalLines > 10000) {
+        return res.status(400).json({ success: false, message: "A valid company, godown and 1-10000 line count are required." });
+      }
+      if (reconciliationId && !mongoose.Types.ObjectId.isValid(reconciliationId)) {
+        return res.status(400).json({ success: false, message: "A valid reconciliation is required." });
+      }
+      if (reconciliationId) {
+        const existing = await PhysicalStockReconciliation.findOne({ _id: reconciliationId, ...scope }).lean();
+        if (!existing) return res.status(404).json({ success: false, message: "Reconciliation not found." });
+        if (["Posted", "Cancelled"].includes(existing.Status)) {
+          return res.status(409).json({ success: false, message: "Posted or cancelled reconciliations cannot be staged again." });
+        }
+      }
+      const sessionId = crypto.randomUUID();
+      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      await ReconciliationUploadSession.create({
+        SessionId: sessionId,
+        ReconciliationId: reconciliationId,
+        ImportMode: String(req.body?.importMode || "").trim() === "Excel" ? "Excel" : "",
+        CompanyCode: companyCode,
+        GDCode: gdCode,
+        ReconciliationDate: String(req.body?.reconciliationDate || businessDateIST()).trim(),
+        SnapshotAt: req.body?.snapshotAt ? new Date(req.body.snapshotAt) : null,
+        CountedBy: String(req.body?.countedBy || req.auth.userId || "").trim(),
+        Narration: String(req.body?.narration || "").trim(),
+        TotalLines: totalLines,
+        ChunkCount: Math.ceil(totalLines / 250),
+        expiresAt,
+        ...scope,
+        createdBy: req.auth.userId,
+      });
+      res.status(201).json({
+        success: true,
+        sessionId,
+        chunkSize: 250,
+        chunkCount: Math.ceil(totalLines / 250),
+        expiresAt,
+      });
+    } catch (error) {
+      res.status(500).json({ success: false, message: error.message || "Unable to create reconciliation upload session." });
+    }
+  }
+);
+
+app.put(
+  "/api/stock/reconciliation/upload/:sessionId/chunk/:chunkIndex",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "STOCK_ADJUSTMENT", "add"),
+  async (req, res) => {
+    try {
+      const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+      const sessionId = String(req.params.sessionId || "").trim();
+      const chunkIndex = Number.parseInt(req.params.chunkIndex, 10);
+      if (!sessionId || !Number.isInteger(chunkIndex) || chunkIndex < 0) {
+        return res.status(400).json({ success: false, message: "A valid session and chunk index are required." });
+      }
+      const sessionRecord = await ReconciliationUploadSession.findOne({ SessionId: sessionId, ...scope, expiresAt: { $gt: new Date() } });
+      if (!sessionRecord) return res.status(404).json({ success: false, message: "Upload session expired or not found." });
+      if (sessionRecord.Status === "Finalized") return res.status(409).json({ success: false, message: "Upload session is already finalized." });
+      if (chunkIndex >= sessionRecord.ChunkCount) return res.status(400).json({ success: false, message: "Chunk index is outside this upload." });
+      if (!Array.isArray(req.body?.lines) || req.body.lines.length > 250) {
+        return res.status(400).json({ success: false, message: "A chunk must contain 1-250 reconciliation lines." });
+      }
+      const serializedLines = JSON.stringify(req.body.lines);
+      const checksum = crypto.createHash("sha256").update(serializedLines).digest("hex");
+      const suppliedChecksum = String(req.body?.checksum || "").trim().toLowerCase();
+      if (!suppliedChecksum || suppliedChecksum !== checksum) {
+        return res.status(400).json({ success: false, message: "Chunk checksum mismatch." });
+      }
+      const existing = await ReconciliationUploadChunk.findOne({ SessionId: sessionId, ChunkIndex: chunkIndex, ...scope }).lean();
+      if (existing) {
+        if (existing.Checksum !== checksum) return res.status(409).json({ success: false, message: "The same chunk index has different content." });
+        return res.json({ success: true, duplicate: true, chunkIndex, received: sessionRecord.ReceivedChunks.length });
+      }
+      await ReconciliationUploadChunk.create({
+        SessionId: sessionId,
+        ChunkIndex: chunkIndex,
+        ChunkSize: req.body.lines.length,
+        Checksum: checksum,
+        Lines: req.body.lines,
+        expiresAt: sessionRecord.expiresAt,
+        ...scope,
+      });
+      await ReconciliationUploadSession.updateOne(
+        { SessionId: sessionId, ...scope, expiresAt: { $gt: new Date() } },
+        { $addToSet: { ReceivedChunks: chunkIndex }, $set: { Status: "Staging" } }
+      );
+      const updated = await ReconciliationUploadSession.findOne({ SessionId: sessionId, ...scope }).lean();
+      const receivedCount = updated.ReceivedChunks.length;
+      if (receivedCount === updated.ChunkCount) {
+        await ReconciliationUploadSession.updateOne({ SessionId: sessionId, ...scope }, { $set: { Status: "Ready" } });
+      }
+      res.json({ success: true, duplicate: false, chunkIndex, received: receivedCount, total: updated.ChunkCount });
+    } catch (error) {
+      res.status(error.statusCode || 500).json({ success: false, message: error.message || "Unable to stage reconciliation chunk." });
+    }
+  }
+);
+
+app.get(
+  "/api/stock/reconciliation/upload/:sessionId/status",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "STOCK_ADJUSTMENT", "view"),
+  async (req, res) => {
+    const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+    const sessionRecord = await ReconciliationUploadSession.findOne({
+      SessionId: String(req.params.sessionId || ""), ...scope, expiresAt: { $gt: new Date() },
+    }).lean();
+    if (!sessionRecord) return res.status(404).json({ success: false, message: "Upload session expired or not found." });
+    res.json({
+      success: true,
+      session: {
+        sessionId: sessionRecord.SessionId,
+        status: sessionRecord.Status,
+        receivedChunks: sessionRecord.ReceivedChunks.length,
+        chunkCount: sessionRecord.ChunkCount,
+        totalLines: sessionRecord.TotalLines,
+        reconciliationId: sessionRecord.ReconciliationId,
+      },
+    });
+  }
+);
+
+app.delete(
+  "/api/stock/reconciliation/upload/:sessionId",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "STOCK_ADJUSTMENT", "delete"),
+  async (req, res) => {
+    const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+    const sessionId = String(req.params.sessionId || "").trim();
+    await ReconciliationUploadChunk.deleteMany({ SessionId: sessionId, ...scope });
+    const deleted = await ReconciliationUploadSession.deleteOne({ SessionId: sessionId, ...scope });
+    res.json({ success: true, deleted: deleted.deletedCount === 1 });
+  }
+);
+
+app.post(
+  "/api/stock/reconciliation/upload/:sessionId/finalize",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "STOCK_ADJUSTMENT", "edit"),
+  async (req, res) => {
+    const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+    const sessionId = String(req.params.sessionId || "").trim();
+    let session;
+    let replayed = false;
+    try {
+      session = await mongoose.startSession();
+      let record;
+      await session.withTransaction(async () => {
+        const staged = await ReconciliationUploadSession.findOne({
+          SessionId: sessionId, ...scope, expiresAt: { $gt: new Date() },
+        }).session(session);
+        if (!staged) throw Object.assign(new Error("Upload session expired or not found."), { statusCode: 404 });
+        if (staged.Status === "Finalized" && staged.ReconciliationId) {
+          replayed = true;
+          record = await PhysicalStockReconciliation.findOne({ _id: staged.ReconciliationId, ...scope }).session(session).lean();
+          if (!record) throw Object.assign(new Error("The finalized reconciliation could not be found."), { statusCode: 404 });
+          return;
+        }
+        if (staged.Status === "Finalizing") throw Object.assign(new Error("Finalization is already in progress."), { statusCode: 409 });
+        if (staged.ReceivedChunks.length !== staged.ChunkCount) {
+          throw Object.assign(new Error(`Upload incomplete: ${staged.ReceivedChunks.length} of ${staged.ChunkCount} chunks received.`), { statusCode: 409 });
+        }
+        staged.Status = "Finalizing";
+        staged.ErrorMessage = "";
+        await staged.save({ session });
+
+        const chunks = await ReconciliationUploadChunk.find({
+          SessionId: sessionId, ...scope,
+        }).sort({ ChunkIndex: 1 }).session(session).lean();
+        if (chunks.length !== staged.ChunkCount) throw Object.assign(new Error("A staged chunk is missing."), { statusCode: 409 });
+        const lines = chunks.flatMap((chunk) => chunk.Lines);
+        if (lines.length !== staged.TotalLines) throw Object.assign(new Error("The staged line count is incomplete."), { statusCode: 409 });
+        const snapshotAt = new Date(staged.SnapshotAt || lines[0]?.snapshotAt);
+        if (!Number.isFinite(snapshotAt.getTime()) || lines.some(line =>
+          new Date(line?.snapshotAt).getTime() !== snapshotAt.getTime())) {
+          throw Object.assign(new Error("Reload stock before finalizing so every line shares one authoritative snapshot."), { statusCode: 409 });
+        }
+
+        const company = await Company.findOne({ ...scope, isActive: { $ne: false }, companyCode: staged.CompanyCode }).session(session).lean();
+        const godown = await GodownModel.findOne({ ...scope, isActive: { $ne: false }, godownCode: staged.GDCode }).session(session).lean();
+        if (!company || !godown) throw Object.assign(new Error("Invalid Company or Godown."), { statusCode: 400 });
+
+        const stagedProductCodes = [...new Set(lines.map(input => String(input.productCode || "").trim()).filter(Boolean))];
+        const stagedProducts = await Product.find({
+          ...scope,
+          isActive: { $ne: false },
+          $or: [
+            { productCode: { $in: stagedProductCodes } },
+            { ProdCode: { $in: stagedProductCodes } },
+          ],
+        }).session(session).lean();
+        const stagedProductByCode = new Map(stagedProducts.map(product =>
+          [String(product.productCode || product.ProdCode || "").trim().toUpperCase(), product],
+        ));
+        const stagedStocks = await Stock.find({
+          ...scope,
+          GDCode: staged.GDCode,
+          ProdCode: { $in: stagedProductCodes },
+        }).session(session).lean();
+        const stagedStockByIdentity = new Map(stagedStocks.map(stock =>
+          [`${String(stock.ProdCode || "").trim().toUpperCase()}\u0000${String(stock.Batch || ".").trim()}\u0000${Number(stock.MRP || 0)}`, stock],
+        ));
+
+        const normalizedLines = [];
+        const stagedIdentityKeys = new Set();
+        for (const input of lines) {
+          const lineId = String(input.lineId || "").trim();
+          const productCode = String(input.productCode || "").trim();
+          const batch = String(input.batch || ".").trim() || ".";
+          const mrp = Number(input.mrp || 0);
+          const identityKey = `${productCode.toUpperCase()}\u0000${batch}\u0000${mrp}`;
+          if (staged.ImportMode === "Excel" && stagedIdentityKeys.has(identityKey)) {
+            throw Object.assign(new Error(`Duplicate product, batch and MRP row for ${productCode}.`), { statusCode: 400 });
+          }
+          stagedIdentityKeys.add(identityKey);
+          const product = stagedProductByCode.get(productCode.toUpperCase());
+          if (!product) throw Object.assign(new Error(`Invalid product ${productCode}.`), { statusCode: 400 });
+          if (!stockProductBelongsToCompany(product, company)) throw Object.assign(new Error(`Product ${productCode} does not belong to the selected company.`), { statusCode: 400 });
+          const stock = stagedStockByIdentity.get(`${productCode.toUpperCase()}\u0000${batch}\u0000${mrp}`);
+          if (!stock) throw Object.assign(new Error(`Invalid batch or MRP identity for ${productCode}.`), { statusCode: 400 });
+          if (!reconciliationSnapshotMatchesStock(input, stock)) {
+            throw Object.assign(new Error(`Stock quantity or batch PRate changed since Load Stock for ${productCode}. Reload and recount.`), { statusCode: 409 });
+          }
+          const physicalRaw = input.physicalQuantity;
+          const hasPhysical = physicalRaw !== null && physicalRaw !== undefined && String(physicalRaw).trim() !== "";
+          const physical = hasPhysical ? Number(physicalRaw) : null;
+          if (hasPhysical && (!Number.isFinite(physical) || physical < 0)) throw Object.assign(new Error(`Physical quantity for ${productCode} must be zero or greater.`), { statusCode: 400 });
+          const erpQuantity = Number(input.erpQuantity);
+          const batchCost = reconciliationStockCost(stock);
+          if (!hasPhysical) {
+            normalizedLines.push({
+              ...input, lineId: lineId || new mongoose.Types.ObjectId().toString(), productId: String(product._id),
+              purchaseRate: batchCost, inventoryCost: batchCost,
+              physicalQuantity: null, difference: null, erpQuantity, verificationStatus: "Stock Not Verified",
+              differenceValue: null, countStatus: "Not Counted", adjustmentType: "Not Counted", adjustmentQuantity: 0,
+            });
+            continue;
+          }
+          const difference = physical - erpQuantity;
+          const negativeVerified = erpQuantity < 0;
+          const normalized = {
+            ...input, lineId: lineId || new mongoose.Types.ObjectId().toString(), productId: String(product._id),
+            purchaseRate: batchCost, inventoryCost: batchCost,
+            erpQuantity, physicalQuantity: physical, difference, differenceValue: null,
+            adjustmentType: negativeVerified ? "Requires Investigation" : difference > 0 ? "Stock In" : difference < 0 ? "Stock Out" : "Matched",
+            adjustmentQuantity: negativeVerified ? 0 : Math.abs(difference),
+            countStatus: "Counted", verificationStatus: negativeVerified ? "Negative ERP Stock" : "Stock Verified",
+          };
+          normalized.differenceValue = reconciliationLineDifferenceValue(normalized, false);
+          normalizedLines.push(normalized);
+        }
+
+        const totals = reconciliationTotalsWithValues(normalizedLines);
+        const payloadHash = crypto.createHash("sha256").update(JSON.stringify(normalizedLines)).digest("hex");
+
+        if (staged.ReconciliationId) {
+          record = await PhysicalStockReconciliation.findOne({ _id: staged.ReconciliationId, ...scope }).session(session);
+          if (!record) throw Object.assign(new Error("Reconciliation not found."), { statusCode: 404 });
+          record.ReconciliationDate = staged.ReconciliationDate;
+          record.CountedBy = staged.CountedBy;
+          record.Narration = staged.Narration;
+          record.SnapshotAt = snapshotAt;
+          record.Lines = normalizedLines;
+          record.Totals = totals;
+          record.modifiedBy = req.auth.userId;
+          await record.save({ session });
+        } else {
+          const counter = await nextDocumentNumber({
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            documentType: "PHYSICAL_STOCK_RECONCILIATION",
+            series: "CNT",
+            documentDate: staged.ReconciliationDate,
+            session,
+          });
+          const created = await PhysicalStockReconciliation.create([{
+            ...scope,
+            ReconciliationNo: `CNT/${counter}`,
+            ReconciliationDate: staged.ReconciliationDate,
+            CompanyCode: staged.CompanyCode,
+            CompanyName: company.companyName || company.name || staged.CompanyCode,
+            GDCode: staged.GDCode,
+            GodownName: godown.godownName || godown.name || staged.GDCode,
+            CountedBy: staged.CountedBy,
+            Narration: staged.Narration,
+            Status: "Draft",
+            SnapshotAt: snapshotAt,
+            Lines: normalizedLines,
+            Totals: totals,
+            createdBy: req.auth.userId,
+            modifiedBy: req.auth.userId,
+          }], { session });
+          record = created[0];
+          staged.ReconciliationId = String(record._id);
+        }
+        staged.PayloadHash = payloadHash;
+        staged.Status = "Finalized";
+        await staged.save({ session });
+      }, { writeConcern: { w: "majority" } });
+      res.status(record ? 200 : 201).json({ success: true, record, replayed });
+    } catch (error) {
+      if (sessionId) {
+        await ReconciliationUploadSession.updateOne(
+          { SessionId: sessionId, ...scope },
+          { $set: { Status: "Failed", ErrorMessage: error.message || "Finalization failed." } }
+        ).catch(() => {});
+      }
+      res.status(error.statusCode || 500).json({ success: false, message: error.message || "Unable to finalize reconciliation upload." });
+    } finally {
+      if (session) await session.endSession();
+    }
+  }
+);
+
+app.get(
+  "/api/stock/reconciliation/snapshot",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "STOCK_ADJUSTMENT", "view"),
+  async (req, res) => {
+    try {
+      const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+      const companyCode = String(req.query.companyCode || "").trim();
+      const gdCode = String(req.query.godownCode || "").trim();
+      if (!companyCode || !gdCode) {
+        return res.status(400).json({ success: false, message: "Company and Godown are required." });
+      }
+      const company = await Company.findOne({ ...scope, isActive: { $ne: false }, companyCode }).lean();
+      const godown = await GodownModel.findOne({ ...scope, isActive: { $ne: false }, godownCode: gdCode }).lean();
+      if (!company || !godown) {
+        return res.status(400).json({ success: false, message: "Invalid Company or Godown." });
+      }
+
+      const companyProducts = (await Product.find(stockCompanyProductFilter(scope, company))
+        .select("productCode ProdCode productName ProdName companyCode CompanyCode companyId companyName CompanyName basicUnit BasicUnit boxPack BoxPack inboxPack InBoxPack mrp MRP")
+        .lean()).filter(product => stockProductBelongsToCompany(product, company));
+
+      const productCodes = companyProducts.map(row => String(row.productCode || row.ProdCode || "").trim()).filter(Boolean);
+      const stockRows = await Stock.find({
+        ...scope,
+        GDCode: gdCode,
+        ...(productCodes.length ? { ProdCode: { $in: productCodes } } : {}),
+      }).select("ProdCode Batch MRP Qty PRate SRate Unit BoxPack InBoxPack MfgDt ExpDt").lean();
+
+      const productByCode = new Map(companyProducts.map(row => [String(row.productCode || row.ProdCode || "").toUpperCase(), row]));
+      const snapshotAt = new Date();
+      const lines = stockRows.map((stock, index) => {
+        const code = String(stock.ProdCode || "").trim();
+        const product = productByCode.get(code.toUpperCase());
+        const erpQuantity = Number(stock.Qty || 0);
+        const batchCost = reconciliationStockCost(stock);
+        return {
+          lineId: new mongoose.Types.ObjectId().toString(),
+          productId: String(product?._id || ""),
+          productCode: code,
+          productName: String(product?.productName || product?.ProdName || code),
+          batch: String(stock.Batch || "."),
+          mrp: Number(stock.MRP || 0),
+          unit: String(stock.Unit || product?.basicUnit || product?.BasicUnit || "PCS"),
+          boxPack: Number(stock.BoxPack || product?.boxPack || product?.BoxPack || 1),
+          inboxPack: Number(stock.InBoxPack || product?.inboxPack || product?.InBoxPack || 1),
+          purchaseRate: batchCost,
+          inventoryCost: batchCost,
+          salesRate: Number(stock.SRate || 0),
+          mfgDate: String(stock.MfgDt || ""),
+          expDate: String(stock.ExpDt || ""),
+          erpQuantity,
+          physicalQuantity: "",
+          difference: null,
+          differenceValue: null,
+          adjustmentType: erpQuantity < 0 ? "Requires Investigation" : "Not Counted",
+          countStatus: "Not Counted",
+          reason: "",
+          verificationStatus: erpQuantity < 0 ? "Negative ERP Stock" : "Stock Not Verified",
+          snapshotAt,
+          serial: index + 1,
+        };
+      });
+      res.json({
+        success: true,
+        snapshotAt,
+        company: { companyCode: company.companyCode || companyCode, companyName: company.companyName || company.name || companyCode },
+        godown: { godownCode: godown.godownCode || gdCode, godownName: godown.godownName || godown.name || gdCode },
+        lines,
+      });
+    } catch (error) {
+      res.status(500).json({ success: false, message: "Unable to load the authoritative stock snapshot." });
+    }
+  }
+);
+
+app.post(
+  "/api/stock/reconciliation/import",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "STOCK_ADJUSTMENT", "add"),
+  async (req, res) => {
+    try {
+      const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+      const companyCode = String(req.body?.companyCode || "").trim();
+      const gdCode = String(req.body?.godownCode || "").trim();
+      if (!companyCode || !gdCode) {
+        return res.status(400).json({ success: false, message: "Company and Godown are required." });
+      }
+      const company = await Company.findOne({ ...scope, isActive: { $ne: false }, companyCode }).lean();
+      const godown = await GodownModel.findOne({ ...scope, isActive: { $ne: false }, godownCode: gdCode }).lean();
+      if (!company || !godown) return res.status(400).json({ success: false, message: "Invalid Company or Godown." });
+      if (!Array.isArray(req.body?.rows) || req.body.rows.length > 10000) {
+        return res.status(400).json({ success: false, message: "Provide at most 10000 physical count rows." });
+      }
+
+      const companyProducts = (await Product.find(stockCompanyProductFilter(scope, company))
+        .select("productCode ProdCode companyCode CompanyCode companyId companyName CompanyName")
+        .lean()).filter(product => stockProductBelongsToCompany(product, company));
+      const productCodes = companyProducts.map(product => String(product.productCode || product.ProdCode || "").trim()).filter(Boolean);
+      const stockRows = productCodes.length
+        ? await Stock.find({ ...scope, GDCode: gdCode, ProdCode: { $in: productCodes } }).lean()
+        : [];
+      const stockByIdentity = new Map(stockRows.map(row =>
+        [`${String(row.ProdCode || "").trim().toUpperCase()}\u0000${String(row.Batch || ".").trim()}\u0000${Number(row.MRP || 0)}`, row],
+      ));
+      const seen = new Set();
+      const accepted = [];
+      const rejected = [];
+      const duplicates = [];
+
+      for (let index = 0; index < req.body.rows.length; index += 1) {
+        const row = req.body.rows[index] || {};
+        const productCode = String(row.productCode || row["Product Code"] || "").trim();
+        const batch = String(row.batch || row["Batch"] || ".").trim() || ".";
+        const mrp = Number(row.mrp ?? row["MRP"] ?? 0);
+        const rawPhysical = row.physicalQuantity ?? row["Physical Quantity"];
+        const key = `${productCode.toUpperCase()}\u0000${batch}\u0000${mrp}`;
+        const identity = stockByIdentity.get(key);
+        if (!productCode || !batch || !Number.isFinite(mrp) || mrp <= 0) {
+          rejected.push({ row: index + 1, reason: "Product, Batch and MRP are required.", rowData: row });
+        } else if (!identity) {
+          rejected.push({ row: index + 1, reason: "Product, Batch and MRP do not match authorized stock.", rowData: row });
+        } else if (seen.has(key)) {
+          duplicates.push({ row: index + 1, reason: "Duplicate product, batch and MRP row.", rowData: row });
+        } else if (!reconciliationSnapshotMatchesStock(row, identity)) {
+          rejected.push({ row: index + 1, reason: "Stock quantity or batch PRate changed since Load Stock. Reload the snapshot and import again.", rowData: row });
+        } else {
+          seen.add(key);
+          const raw = rawPhysical === undefined || rawPhysical === null ? "" : String(rawPhysical).trim();
+          const erpQuantity = Number(row.erpQuantity);
+          const batchCost = reconciliationStockCost(identity);
+          const snapshotFields = {
+            row: index + 1, productCode, batch, mrp,
+            erpQuantity, inventoryCost: batchCost, purchaseRate: batchCost,
+            snapshotAt: row.snapshotAt,
+          };
+          if (raw === "") {
+            accepted.push({
+              ...snapshotFields, physicalQuantity: null, difference: null, differenceValue: null,
+              countStatus: "Not Counted", adjustmentType: "Not Counted", adjustmentQuantity: 0,
+            });
+          } else {
+            const physical = Number(raw);
+            if (!Number.isFinite(physical) || physical < 0) {
+              rejected.push({ row: index + 1, reason: "Physical quantity must be zero or greater.", rowData: row });
+              continue;
+            }
+            const difference = physical - erpQuantity;
+            const adjustmentType = erpQuantity < 0 ? "Requires Investigation" : difference > 0 ? "Stock In" : difference < 0 ? "Stock Out" : "Matched";
+            const valuedLine = {
+              ...snapshotFields, physicalQuantity: physical, difference,
+              countStatus: "Counted", adjustmentType,
+            };
+            accepted.push({
+              ...valuedLine,
+              differenceValue: reconciliationLineDifferenceValue(valuedLine, false),
+              countStatus: "Counted",
+              adjustmentQuantity: erpQuantity < 0 ? 0 : Math.abs(difference),
+            });
+          }
+        }
+      }
+
+      res.json({
+        success: true,
+        preview: {
+          accepted,
+          rejected,
+          duplicates,
+          unmatched: rejected.filter(item => /do not match/i.test(item.reason)).length,
+          counted: accepted.filter(item => item.countStatus === "Counted").length,
+          uncounted: accepted.filter(item => item.countStatus === "Not Counted").length,
+          matched: accepted.filter(item => item.adjustmentType === "Matched").length,
+          stockIn: accepted.filter(item => item.adjustmentType === "Stock In").length,
+          stockOut: accepted.filter(item => item.adjustmentType === "Stock Out").length,
+        },
+      });
+    } catch (error) {
+      res.status(500).json({ success: false, message: "Unable to validate physical count import." });
+    }
+  }
+);
+
+app.get(
+  "/api/stock/reconciliation/:id",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "STOCK_ADJUSTMENT", "view"),
+  async (req, res) => {
+    try {
+      if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+        return res.status(404).json({ success: false, message: "Reconciliation not found." });
+      }
+      const record = await PhysicalStockReconciliation.findOne({
+        _id: req.params.id,
+        distributorId: req.auth.distributorId,
+        firmId: req.auth.firmId,
+      }).lean();
+      if (!record) return res.status(404).json({ success: false, message: "Reconciliation not found." });
+      res.json({ success: true, record });
+    } catch (error) {
+      res.status(500).json({ success: false, message: "Unable to load reconciliation." });
+    }
+  }
+);
+
+app.post(
+  "/api/stock/reconciliation",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "STOCK_ADJUSTMENT", "add"),
+  async (req, res) => {
+    const session = await mongoose.startSession();
+    try {
+      const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+      const operationId = req.get("Idempotency-Key");
+      if (operationId !== undefined && !validSalesSaveOperationId(operationId)) {
+        await session.abortTransaction();
+        return res.status(400).json({ success: false, message: "Invalid reconciliation operation ID." });
+      }
+      const operationKey = operationId && reconciliationSaveOperationKey(req.auth, operationId);
+      const payloadHash = operationKey ? crypto.createHash("sha256").update(JSON.stringify(req.body ?? null)).digest("hex") : null;
+      const companyCode = String(req.body?.companyCode || "").trim();
+      const gdCode = String(req.body?.godownCode || "").trim();
+      if (!companyCode || !gdCode || !Array.isArray(req.body?.lines) || !req.body.lines.length) {
+        throw Object.assign(new Error("Company, Godown and at least one stock line are required."), { statusCode: 400 });
+      }
+      const snapshotAt = new Date(req.body?.snapshotAt || req.body.lines[0]?.snapshotAt);
+      if (!Number.isFinite(snapshotAt.getTime()) || req.body.lines.some(line =>
+        new Date(line?.snapshotAt).getTime() !== snapshotAt.getTime())) {
+        throw Object.assign(new Error("Reload stock before saving so every line shares one authoritative snapshot."), { statusCode: 409 });
+      }
+      const countDate = String(req.body?.reconciliationDate || businessDateIST()).trim();
+      let record;
+      await session.withTransaction(async () => {
+        if (operationKey) {
+          const priorOperation = await ReconciliationSaveOperation.findById(operationKey).session(session).lean();
+          if (priorOperation) {
+            if (priorOperation.payloadHash !== payloadHash) {
+              throw Object.assign(new Error("This reconciliation operation was already used for different details."), { statusCode: 409 });
+            }
+            record = await PhysicalStockReconciliation.findOne({
+              _id: priorOperation.reconciliationId,
+              distributorId: req.auth.distributorId,
+              firmId: req.auth.firmId,
+            }).session(session).lean();
+            if (!record) throw Object.assign(new Error("The previous reconciliation could not be found."), { statusCode: 409 });
+            return;
+          }
+        }
+        const company = await Company.findOne({ ...scope, isActive: { $ne: false }, companyCode }).session(session).lean();
+        const godown = await GodownModel.findOne({ ...scope, isActive: { $ne: false }, godownCode: gdCode }).session(session).lean();
+        if (!company || !godown) throw Object.assign(new Error("Invalid Company or Godown."), { statusCode: 400 });
+
+        const normalizedLines = [];
+        for (const input of req.body.lines) {
+          const lineId = String(input.lineId || "").trim();
+          const productCode = String(input.productCode || "").trim();
+          const batch = String(input.batch || ".").trim() || ".";
+          const mrp = Number(input.mrp || 0);
+          const product = await Product.findOne({ ...scope, isActive: { $ne: false }, $or: [{ productCode }, { ProdCode: productCode }] }).session(session).lean();
+          if (!product) throw Object.assign(new Error(`Invalid product ${productCode}.`), { statusCode: 400 });
+          if (!stockProductBelongsToCompany(product, company)) {
+            throw Object.assign(new Error(`Product ${productCode} does not belong to the selected company.`), { statusCode: 400 });
+          }
+          const stock = await Stock.findOne({ ...scope, GDCode: gdCode, ProdCode: productCode, Batch: batch, MRP: mrp }).session(session).lean();
+          if (!stock) throw Object.assign(new Error(`Invalid batch or MRP identity for ${productCode}.`), { statusCode: 400 });
+          if (!reconciliationSnapshotMatchesStock(input, stock)) {
+            throw Object.assign(new Error(`Stock quantity or batch PRate changed since Load Stock for ${productCode}. Reload and recount.`), { statusCode: 409 });
+          }
+
+          const physicalRaw = input.physicalQuantity;
+          const hasPhysical = physicalRaw !== null && physicalRaw !== undefined && String(physicalRaw).trim() !== "";
+          const physical = hasPhysical ? Number(physicalRaw) : null;
+          if (hasPhysical && (!Number.isFinite(physical) || physical < 0)) {
+            throw Object.assign(new Error(`Physical quantity for ${productCode} must be zero or greater.`), { statusCode: 400 });
+          }
+          const erpQuantity = Number(input.erpQuantity);
+          const batchCost = reconciliationStockCost(stock);
+          if (!hasPhysical) {
+            normalizedLines.push({
+              ...input, lineId: lineId || new mongoose.Types.ObjectId().toString(),
+              productId: String(product._id), purchaseRate: batchCost, inventoryCost: batchCost,
+              physicalQuantity: null, difference: null, differenceValue: null,
+              erpQuantity, verificationStatus: "Stock Not Verified", countStatus: "Not Counted",
+              adjustmentType: "Not Counted", adjustmentQuantity: 0,
+            });
+            continue;
+          }
+          const difference = physical - erpQuantity;
+          const negativeVerified = erpQuantity < 0;
+          const normalized = {
+            ...input,
+            lineId: lineId || new mongoose.Types.ObjectId().toString(),
+            productId: String(product._id),
+            purchaseRate: batchCost,
+            inventoryCost: batchCost,
+            erpQuantity,
+            physicalQuantity: physical,
+            difference,
+            differenceValue: null,
+            adjustmentType: negativeVerified ? "Requires Investigation" : difference > 0 ? "Stock In" : difference < 0 ? "Stock Out" : "Matched",
+            adjustmentQuantity: negativeVerified ? 0 : Math.abs(difference),
+            countStatus: "Counted",
+            verificationStatus: negativeVerified ? "Negative ERP Stock" : "Stock Verified",
+          };
+          normalized.differenceValue = reconciliationLineDifferenceValue(normalized, false);
+          normalizedLines.push(normalized);
+        }
+
+        const totals = reconciliationTotalsWithValues(normalizedLines);
+
+        const counter = await nextDocumentNumber({
+          distributorId: req.auth.distributorId,
+          firmId: req.auth.firmId,
+          documentType: "PHYSICAL_STOCK_RECONCILIATION",
+          series: "CNT",
+          documentDate: countDate,
+          session,
+        });
+        record = await PhysicalStockReconciliation.create([{
+          ...scope,
+          ReconciliationNo: `CNT/${counter}`,
+          ReconciliationDate: countDate,
+          CompanyCode: companyCode,
+          CompanyName: company.companyName || company.name || companyCode,
+          GDCode: gdCode,
+          GodownName: godown.godownName || godown.name || gdCode,
+          CountedBy: String(req.body?.countedBy || req.auth.userId || "").trim(),
+          Narration: String(req.body?.narration || "").trim(),
+          Status: "Draft",
+          SnapshotAt: snapshotAt,
+          Lines: normalizedLines,
+          Totals: totals,
+          createdBy: req.auth.userId,
+          modifiedBy: req.auth.userId,
+        }], { session });
+        record = record[0];
+        if (operationKey) {
+          await ReconciliationSaveOperation.create([{
+            _id: operationKey,
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            payloadHash,
+            reconciliationId: record._id,
+          }], { session });
+        }
+      }, { writeConcern: { w: "majority" } });
+      res.status(201).json({ success: true, record });
+    } catch (error) {
+      res.status(error.statusCode || 500).json({ success: false, message: error.message || "Unable to save reconciliation." });
+    } finally {
+      await session.endSession();
+    }
+  }
+);
+
+app.put(
+  "/api/stock/reconciliation/:id",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "STOCK_ADJUSTMENT", "edit"),
+  async (req, res) => {
+    try {
+      if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+        return res.status(404).json({ success: false, message: "Reconciliation not found." });
+      }
+      const record = await PhysicalStockReconciliation.findOne({
+        _id: req.params.id,
+        distributorId: req.auth.distributorId,
+        firmId: req.auth.firmId,
+      });
+      if (!record) return res.status(404).json({ success: false, message: "Reconciliation not found." });
+      if (!["Draft", "Counted", "Reviewed"].includes(record.Status)) {
+        return res.status(409).json({ success: false, message: "Only a draft or reviewed reconciliation can be edited." });
+      }
+      if (!Array.isArray(req.body?.lines)) {
+        return res.status(400).json({ success: false, message: "Stock reconciliation lines are required." });
+      }
+      const originalByLine = new Map((record.Lines || []).map(line => [String(line.lineId), line]));
+      if (req.body.lines.length !== originalByLine.size) {
+        return res.status(400).json({ success: false, message: "The reconciliation line set cannot be changed." });
+      }
+      const trustedLines = [];
+      for (const submitted of req.body.lines) {
+        const lineId = String(submitted.lineId || "");
+        const original = originalByLine.get(lineId);
+        if (!original) throw Object.assign(new Error("An unknown reconciliation line was submitted."), { statusCode: 400 });
+        const currentStock = await Stock.findOne({
+          distributorId: req.auth.distributorId,
+          firmId: req.auth.firmId,
+          GDCode: record.GDCode,
+          ProdCode: original.productCode,
+          Batch: original.batch || ".",
+          MRP: Number(original.mrp || 0),
+        }).lean();
+        if (!currentStock) throw Object.assign(new Error(`Stock identity ${original.productCode} / ${original.batch} no longer exists.`), { statusCode: 409 });
+        if (!reconciliationSnapshotMatchesStock(original, currentStock)) {
+          throw Object.assign(new Error(`Stock quantity or batch PRate changed since Load Stock for ${original.productCode}. Reload and recount.`), { statusCode: 409 });
+        }
+        const erpQuantity = Number(original.erpQuantity);
+        const batchCost = reconciliationStockCost(currentStock);
+        const raw = submitted.physicalQuantity;
+        const hasPhysical = raw !== null && raw !== undefined && String(raw).trim() !== "";
+        const physical = hasPhysical ? Number(raw) : null;
+        if (hasPhysical && (!Number.isFinite(physical) || physical < 0)) {
+          throw Object.assign(new Error(`Physical quantity for ${original.productCode} must be zero or greater.`), { statusCode: 400 });
+        }
+        const difference = hasPhysical ? physical - erpQuantity : null;
+        const investigation = erpQuantity < 0;
+        const trustedLine = {
+          ...original,
+          purchaseRate: batchCost,
+          inventoryCost: batchCost,
+          erpQuantity,
+          physicalQuantity: hasPhysical ? physical : null,
+          difference,
+          differenceValue: null,
+          countStatus: hasPhysical ? "Counted" : "Not Counted",
+          adjustmentType: !hasPhysical ? "Not Counted" : investigation ? "Requires Investigation" : difference > 0 ? "Stock In" : difference < 0 ? "Stock Out" : "Matched",
+          adjustmentQuantity: hasPhysical && !investigation ? Math.abs(difference) : 0,
+          verificationStatus: !hasPhysical ? "Stock Not Verified" : investigation ? "Negative ERP Stock" : "Stock Verified",
+          reason: String(submitted.reason || "").trim(),
+        };
+        trustedLine.differenceValue = reconciliationLineDifferenceValue(trustedLine, false);
+        trustedLines.push(trustedLine);
+      }
+      record.Narration = String(req.body?.narration || record.Narration || "").trim();
+      record.Lines = trustedLines;
+      record.Totals = reconciliationTotalsWithValues(trustedLines);
+      record.Status = "Reviewed";
+      record.modifiedBy = req.auth.userId;
+      await record.save();
+      res.json({ success: true, record });
+    } catch (error) {
+      res.status(error.statusCode || 500).json({ success: false, message: error.message || "Unable to update reconciliation." });
+    }
+  }
+);
+
+app.post(
+  "/api/stock/reconciliation/:id/generate",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "STOCK_ADJUSTMENT", "edit"),
+  async (req, res) => {
+    const session = await mongoose.startSession();
+    try {
+      let result;
+      await session.withTransaction(async () => {
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+          throw Object.assign(new Error("Reconciliation not found."), { statusCode: 404 });
+        }
+        const record = await PhysicalStockReconciliation.findOne({
+          _id: req.params.id,
+          distributorId: req.auth.distributorId,
+          firmId: req.auth.firmId,
+        }).session(session);
+        if (!record) throw Object.assign(new Error("Reconciliation not found."), { statusCode: 404 });
+        if (["Posted", "Cancelled"].includes(record.Status)) {
+          throw Object.assign(new Error("Posted or cancelled reconciliations cannot generate adjustments."), { statusCode: 409 });
+        }
+
+        const drafts = [];
+        const candidateDrafts = [];
+        const reconciliationVoucherContexts = new Map();
+        for (const line of record.Lines || []) {
+          if (!line.physicalQuantity && line.physicalQuantity !== 0) continue;
+          if (line.adjustmentType === "Requires Investigation" || line.verificationStatus !== "Stock Verified") continue;
+          if (!["Stock In", "Stock Out"].includes(line.adjustmentType) || Number(line.adjustmentQuantity || 0) <= 0) continue;
+          if (!String(line.reason || req.body?.reason || "").trim()) {
+            throw Object.assign(new Error(`A reason is required for ${line.productCode} adjustment ${line.lineId}.`), { statusCode: 400 });
+          }
+          const adjustmentType = line.adjustmentType === "Stock In" ? "IN" : "OUT";
+          if (!reconciliationVoucherContexts.has(adjustmentType)) {
+            const prefix = adjustmentType === "IN" ? "STI" : "STO";
+            const voucherNumber = await nextDocumentNumber({
+              distributorId: req.auth.distributorId,
+              firmId: req.auth.firmId,
+              documentType: `STOCK_${adjustmentType}`,
+              series: prefix,
+              documentDate: businessDateIST(),
+              session,
+            });
+            reconciliationVoucherContexts.set(adjustmentType, {
+              voucherId: new mongoose.Types.ObjectId(),
+              voucherNo: `${prefix}-${voucherNumber}`,
+            });
+          }
+          const reconciliationVoucher = reconciliationVoucherContexts.get(adjustmentType);
+          const requestId = `PSR-${record._id}-${line.lineId}`;
+          candidateDrafts.push({
+            RequestId: requestId,
+            VoucherId: String(reconciliationVoucher.voucherId),
+            LineNo: candidateDrafts.length + 1,
+            VoucherNo: reconciliationVoucher.voucherNo,
+            VoucherDate: businessDateIST(),
+            AdjustmentType: adjustmentType,
+            GDCode: record.GDCode,
+            GodownName: record.GodownName,
+            CompanyCode: record.CompanyCode,
+            ProdCode: line.productCode,
+            ProductName: line.productName,
+            Unit: line.unit || "PCS",
+            Batch: line.batch || ".",
+            MRP: Number(line.mrp || 0),
+            PRate: reconciliationLineCost(line),
+            SRate: Number(line.salesRate || 0),
+            MfgDate: String(line.mfgDate || ""),
+            ExpiryDate: String(line.expDate || ""),
+            BoxPack: Number(line.boxPack || 1),
+            InBoxPack: Number(line.inboxPack || 1),
+            Qty: Number(line.adjustmentQuantity || 0),
+            FreeQty: 0,
+            TotalQty: Number(line.adjustmentQuantity || 0),
+            Narration: String(line.reason || req.body?.reason || "Physical stock reconciliation"),
+            Status: "PENDING",
+            SourceReconciliationId: String(record._id),
+            SourceReconciliationLineId: line.lineId,
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            firmName: String(req.auth.firmName || ""),
+          });
+        }
+        if (candidateDrafts.length) {
+          const requestIds = candidateDrafts.map(row => row.RequestId);
+          const priorDrafts = await StockAdjustment.find({
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            RequestId: { $in: requestIds },
+          }).session(session).lean();
+          const priorByRequestId = new Map(priorDrafts.map(row => [row.RequestId, row]));
+          const missingDrafts = candidateDrafts.filter(row => {
+            const prior = priorByRequestId.get(row.RequestId);
+            if (!prior) return true;
+            if (prior.Status === "PENDING" || prior.Status === "COMPLETED") {
+              drafts.push(prior);
+            }
+            return false;
+          });
+          if (missingDrafts.length) {
+            const createdDrafts = await StockAdjustment.insertMany(missingDrafts, { session, ordered: true });
+            drafts.push(...createdDrafts);
+          }
+        }
+        for (const [adjustmentType, context] of reconciliationVoucherContexts.entries()) {
+          const voucherDrafts = drafts.filter((draft) => draft.AdjustmentType === adjustmentType);
+          if (!voucherDrafts.length) continue;
+          await StockAdjustmentVoucher.create([{
+            _id: context.voucherId,
+            VoucherRequestId: `PSR-${record._id}-${adjustmentType}`,
+            VoucherNo: context.voucherNo,
+            VoucherDate: businessDateIST(),
+            AdjustmentType: adjustmentType,
+            GDCode: record.GDCode,
+            GodownName: record.GodownName,
+            CompanyCode: record.CompanyCode,
+            CompanyName: record.CompanyName,
+            Narration: String(req.body?.reason || record.Narration || "Physical stock reconciliation"),
+            SourceReconciliationId: String(record._id),
+            Status: "PENDING",
+            Lines: voucherDrafts.map((draft, index) => ({
+              LineNo: index + 1,
+              ProdCode: draft.ProdCode,
+              ProductName: draft.ProductName,
+              Unit: draft.Unit,
+              Batch: draft.Batch,
+              MRP: draft.MRP,
+              PRate: draft.PRate,
+              SRate: draft.SRate,
+              Qty: draft.Qty,
+              FreeQty: draft.FreeQty,
+              TotalQty: draft.TotalQty,
+            })),
+            TotalQty: voucherDrafts.reduce((sum, draft) => sum + Number(draft.Qty || 0), 0),
+            TotalFreeQty: 0,
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            firmName: String(req.auth.firmName || ""),
+            createdBy: req.auth.userId,
+          }], { session });
+        }
+        record.Status = drafts.length ? "Adjustment Draft Generated" : "Reviewed";
+        record.modifiedBy = req.auth.userId;
+        await record.save({ session });
+        result = { count: drafts.length, drafts: drafts.map(row => ({
+          _id: String(row._id), VoucherNo: row.VoucherNo, AdjustmentType: row.AdjustmentType,
+          ProdCode: row.ProdCode, Batch: row.Batch, MRP: row.MRP, TotalQty: row.TotalQty,
+        })) };
+      }, { writeConcern: { w: "majority" } });
+      res.json({ success: true, ...result });
+    } catch (error) {
+      res.status(error.statusCode || 500).json({ success: false, message: error.message || "Unable to generate adjustment drafts." });
+    } finally {
+      await session.endSession();
+    }
+  }
+);
+
+app.post(
+  "/api/stock/reconciliation/:id/post",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "STOCK_ADJUSTMENT", "add"),
+  async (req, res) => {
+    const session = await mongoose.startSession();
+    try {
+      let posted;
+      await session.withTransaction(async () => {
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+          throw Object.assign(new Error("Reconciliation not found."), { statusCode: 404 });
+        }
+        const record = await PhysicalStockReconciliation.findOne({
+          _id: req.params.id,
+          distributorId: req.auth.distributorId,
+          firmId: req.auth.firmId,
+        }).session(session);
+        if (!record) throw Object.assign(new Error("Reconciliation not found."), { statusCode: 404 });
+        if (record.Status === "Posted") {
+          posted = { replayed: true, count: 0 };
+          return;
+        }
+        if (record.Status === "Cancelled") throw Object.assign(new Error("Cancelled reconciliations cannot be posted."), { statusCode: 409 });
+
+        const reconciliationTotals = reconciliationTotalsWithValues(record.Lines || []);
+        const hasInventoryGain = reconciliationTotals.inventoryIncreaseValue > 0;
+        const hasInventoryLoss = reconciliationTotals.inventoryDecreaseValue > 0;
+        let accountingAccounts = null;
+        const reconciliationAccountingEnabled = String(process.env.RECONCILIATION_ACCOUNTING_POSTING_ENABLED || "").trim().toLowerCase() === "true";
+        const reconciliationAccountingPolicyApproved = String(process.env.RECONCILIATION_ACCOUNTING_POLICY_APPROVED || "").trim().toLowerCase() === "true";
+        if (reconciliationAccountingEnabled && reconciliationAccountingPolicyApproved && (hasInventoryGain || hasInventoryLoss)) {
+          accountingAccounts = await resolveReconciliationPostingAccounts({
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+          }, session);
+        }
+        const postedDrafts = [];
+        const reconciliationLineKeys = (record.Lines || [])
+          .filter(line => ["Stock In", "Stock Out"].includes(line.adjustmentType) && line.verificationStatus === "Stock Verified")
+          .map(line => ({
+            key: `${record.GDCode}\u0000${line.productCode}\u0000${line.batch || "."}\u0000${Number(line.mrp || 0)}`,
+            line,
+          }));
+        const reconciliationStockRows = reconciliationLineKeys.length
+          ? await Stock.find({
+              distributorId: req.auth.distributorId,
+              firmId: req.auth.firmId,
+              GDCode: record.GDCode,
+              ProdCode: { $in: [...new Set(reconciliationLineKeys.map(item => item.line.productCode))] },
+            }).session(session).lean()
+          : [];
+        const reconciliationStockByKey = new Map(reconciliationStockRows.map(row =>
+          [`${row.GDCode}\u0000${row.ProdCode}\u0000${row.Batch || "."}\u0000${Number(row.MRP || 0)}`, row],
+        ));
+        for (const { key, line } of reconciliationLineKeys) {
+          const currentStock = reconciliationStockByKey.get(key);
+          if (!currentStock || Number(currentStock.Qty || 0) !== Number(line.erpQuantity || 0) ||
+              reconciliationStockCost(currentStock) !== reconciliationLineCost(line)) {
+            throw Object.assign(new Error(`Stock quantity or batch PRate changed since the count for ${line.productCode}. Reload and recount this line.`), { statusCode: 409 });
+          }
+        }
+
+        const drafts = await StockAdjustment.find({
+          distributorId: req.auth.distributorId,
+          firmId: req.auth.firmId,
+          SourceReconciliationId: String(record._id),
+        }).session(session);
+        const pendingDrafts = drafts.filter(draft => draft.Status === "PENDING");
+        for (const draft of drafts) {
+          if (draft.Status === "COMPLETED") continue;
+          if (draft.Status !== "PENDING") throw Object.assign(new Error("An adjustment draft is no longer eligible for posting."), { statusCode: 409 });
+        }
+        if (pendingDrafts.length) {
+          const stockOperations = [];
+          const draftOperations = [];
+          const movementRows = [];
+          const auditEvents = [];
+          const runningBalance = new Map();
+          for (const draft of pendingDrafts) {
+            const key = `${draft.GDCode}\u0000${draft.ProdCode}\u0000${draft.Batch || "."}\u0000${Number(draft.MRP || 0)}`;
+            const stockRow = reconciliationStockByKey.get(key);
+            if (!stockRow) throw Object.assign(new Error(`The stock batch for ${draft.ProdCode} no longer exists.`), { statusCode: 409 });
+            const quantityDelta = isStockInAdjustment(draft.AdjustmentType) ? Number(draft.TotalQty || 0) : -Number(draft.TotalQty || 0);
+            if (quantityDelta < 0 && Number(stockRow.Qty || 0) < Math.abs(quantityDelta)) {
+              throw Object.assign(new Error(`Only ${Number(stockRow.Qty || 0)} saleable units are available in this batch.`), { statusCode: 409 });
+            }
+            const stockKey = {
+              distributorId: req.auth.distributorId,
+              firmId: req.auth.firmId,
+              GDCode: draft.GDCode,
+              ProdCode: draft.ProdCode,
+              Batch: draft.Batch || ".",
+              MRP: Number(draft.MRP || 0),
+            };
+            stockOperations.push({
+              updateOne: {
+                filter: quantityDelta < 0 ? { ...stockKey, Qty: { $gte: Math.abs(quantityDelta) }, IsLocked: { $ne: "Y" } } : { ...stockKey, IsLocked: { $ne: "Y" } },
+                update: {
+                  $inc: { Qty: quantityDelta },
+                  ...(quantityDelta > 0 ? { $setOnInsert: { ...stockKey, IsLocked: "N" } } : {}),
+                },
+              },
+            });
+            const beforeBalance = runningBalance.has(key) ? runningBalance.get(key) : Number(stockRow.Qty || 0);
+            const balanceAfter = beforeBalance + quantityDelta;
+            runningBalance.set(key, balanceAfter);
+            draftOperations.push({
+              updateOne: {
+                filter: { _id: draft._id, distributorId: req.auth.distributorId, firmId: req.auth.firmId, Status: "PENDING" },
+                update: { $set: { Status: "COMPLETED", BalanceAfter: balanceAfter } },
+              },
+            });
+            movementRows.push({
+              distributorId: req.auth.distributorId,
+              firmId: req.auth.firmId,
+              godown: draft.GDCode,
+              productCode: draft.ProdCode,
+              productName: draft.ProductName,
+              batch: draft.Batch || ".",
+              mrp: Number(draft.MRP || 0),
+              movementDate: draft.VoucherDate,
+              sourceType: "STOCK_ADJUSTMENT",
+              sourceId: String(draft._id),
+              documentNo: draft.VoucherNo,
+              quantityIn: quantityDelta > 0 ? Number(draft.TotalQty || 0) : 0,
+              quantityOut: quantityDelta < 0 ? Number(draft.TotalQty || 0) : 0,
+              userId: req.auth.userId,
+            });
+            const completedDraft = draft.toObject();
+            completedDraft.Status = "COMPLETED";
+            completedDraft.BalanceAfter = balanceAfter;
+            auditEvents.push(prepareAuditEvent(req, {
+              entityType: "STOCK_ADJUSTMENT",
+              entityId: String(draft._id),
+              action: "CREATE",
+              reason: `Physical Stock Reconciliation ${record.ReconciliationNo}`,
+              after: completedDraft,
+            }));
+            postedDrafts.push(draft);
+          }
+          await Stock.bulkWrite(stockOperations, { session, ordered: true });
+          await StockAdjustment.bulkWrite(draftOperations, { session, ordered: true });
+          if (movementRows.length) await StockMovement.insertMany(movementRows, { session, ordered: true });
+          await insertAuditEvents(auditEvents, session);
+        } else {
+          postedDrafts.push(...drafts.filter(draft => draft.Status === "COMPLETED"));
+        }
+        const stockInDraft = postedDrafts.find((draft) => draft.AdjustmentType === "IN");
+        const stockOutDraft = postedDrafts.find((draft) => draft.AdjustmentType === "OUT");
+        if (accountingAccounts && (reconciliationTotals.inventoryIncreaseValue > 0 || reconciliationTotals.inventoryDecreaseValue > 0)) {
+          const journalLines = [];
+          if (reconciliationTotals.inventoryIncreaseValue > 0) {
+            journalLines.push(
+              { accountCode: accountingAccounts.inventory, debit: reconciliationTotals.inventoryIncreaseValue, credit: 0, narration: `Physical stock reconciliation inventory gain ${record.ReconciliationNo}` },
+              { accountCode: accountingAccounts.gain, debit: 0, credit: reconciliationTotals.inventoryIncreaseValue, narration: `Physical stock reconciliation inventory gain ${record.ReconciliationNo}` },
+            );
+          }
+          if (reconciliationTotals.inventoryDecreaseValue > 0) {
+            journalLines.push(
+              { accountCode: accountingAccounts.loss, debit: reconciliationTotals.inventoryDecreaseValue, credit: 0, narration: `Physical stock reconciliation inventory loss ${record.ReconciliationNo}` },
+              { accountCode: accountingAccounts.inventory, debit: 0, credit: reconciliationTotals.inventoryDecreaseValue, narration: `Physical stock reconciliation inventory loss ${record.ReconciliationNo}` },
+            );
+          }
+          await postBalancedJournal({
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            sourceType: "PHYSICAL_STOCK_RECONCILIATION",
+            sourceId: String(record._id),
+            documentNo: record.ReconciliationNo,
+            documentDate: record.ReconciliationDate,
+            createdBy: req.auth.userId,
+            lines: journalLines,
+          }, session);
+        }
+        await StockAdjustmentVoucher.updateMany(
+          {
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            SourceReconciliationId: String(record._id),
+            Status: "PENDING",
+          },
+          { $set: { Status: "COMPLETED" } },
+          { session }
+        );
+        record.Status = "Posted";
+        record.ApprovedBy = req.auth.userId;
+        record.ApprovedAt = new Date();
+        record.StockInVoucherId = stockInDraft ? String(stockInDraft.VoucherId || "") : "";
+        record.StockOutVoucherId = stockOutDraft ? String(stockOutDraft.VoucherId || "") : "";
+        record.JournalSourceId = String(record._id);
+        record.modifiedBy = req.auth.userId;
+        await record.save({ session });
+        posted = { replayed: false, count: postedDrafts.length };
+      }, { writeConcern: { w: "majority" } });
+      res.json({ success: true, ...posted });
+    } catch (error) {
+      res.status(error.statusCode || 500).json({ success: false, message: error.message || "Unable to post reconciliation." });
+    } finally {
+      await session.endSession();
+    }
+  }
+);
+
+app.post(
+  "/api/stock/reconciliation/:id/cancel",
+  ensureConnection,
+  securityRouter.authorizeRequest("VOUCHERS", "STOCK_ADJUSTMENT", "delete"),
+  async (req, res) => {
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+          throw Object.assign(new Error("Reconciliation not found."), { statusCode: 404 });
+        }
+        const record = await PhysicalStockReconciliation.findOne({
+          _id: req.params.id,
+          distributorId: req.auth.distributorId,
+          firmId: req.auth.firmId,
+        }).session(session);
+        if (!record) throw Object.assign(new Error("Reconciliation not found."), { statusCode: 404 });
+        if (record.Status === "Reversed") {
+          return;
+        }
+        if (record.Status === "Posted") {
+          const drafts = await StockAdjustment.find({
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            SourceReconciliationId: String(record._id),
+            Status: "COMPLETED",
+          }).session(session);
+          for (const draft of drafts) {
+            const stockRow = await moveStockForAdjustment(draft, -1, session);
+            draft.Status = "CANCELLED";
+            draft.CancelledAt = new Date();
+            draft.CancelledBy = req.auth.userId;
+            draft.CancellationReason = "Reversed from posted physical stock reconciliation";
+            draft.BalanceAfter = Number(stockRow.Qty || 0);
+            await draft.save({ session });
+            await recordStockMovements({
+              distributorId: req.auth.distributorId,
+              firmId: req.auth.firmId,
+              godown: draft.GDCode,
+              items: [{ productCode: draft.ProdCode, productName: draft.ProductName, batch: draft.Batch, mrp: draft.MRP, quantity: draft.Qty, free: draft.FreeQty }],
+              movementDate: businessDateIST(),
+              sourceType: "STOCK_ADJUSTMENT_CANCEL",
+              sourceId: String(draft._id),
+              documentNo: draft.VoucherNo,
+              direction: isStockInAdjustment(draft.AdjustmentType) ? -1 : 1,
+              userId: req.auth.userId,
+              session,
+            });
+            await writeAuditEvent(req, {
+              entityType: "STOCK_ADJUSTMENT",
+              entityId: String(draft._id),
+              action: "CANCEL",
+              reason: `Physical Stock Reconciliation reversal ${record.ReconciliationNo}`,
+              before: draft.toObject(),
+            }, session);
+          }
+          await StockAdjustmentVoucher.updateMany({
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            SourceReconciliationId: String(record._id),
+            Status: "COMPLETED",
+          }, { $set: { Status: "CANCELLED", CancelledAt: new Date(), CancelledBy: req.auth.userId, CancellationReason: "Reversed from posted reconciliation" } }, { session });
+          await reverseSourceJournal({
+            distributorId: req.auth.distributorId,
+            firmId: req.auth.firmId,
+            sourceType: "PHYSICAL_STOCK_RECONCILIATION",
+            sourceId: String(record._id),
+            createdBy: req.auth.userId,
+            documentDate: businessDateIST(),
+            reason: `Reversal of physical stock reconciliation ${record.ReconciliationNo}`,
+            requirePostedJournal: false,
+          }, session);
+          record.Status = "Reversed";
+          record.modifiedBy = req.auth.userId;
+          await record.save({ session });
+          return;
+        }
+        record.Status = "Cancelled";
+        record.modifiedBy = req.auth.userId;
+        await StockAdjustment.updateMany({
+          distributorId: req.auth.distributorId,
+          firmId: req.auth.firmId,
+          SourceReconciliationId: String(record._id),
+          Status: "PENDING",
+        }, { $set: { Status: "CANCELLED", CancelledAt: new Date(), CancelledBy: req.auth.userId, CancellationReason: "Reconciliation cancelled" } }, { session });
+        await record.save({ session });
+      }, { writeConcern: { w: "majority" } });
+      res.json({ success: true, message: "Reconciliation cancellation or reversal completed." });
+    } catch (error) {
+      res.status(error.statusCode || 500).json({ success: false, message: error.message || "Unable to cancel reconciliation." });
     } finally {
       await session.endSession();
     }
@@ -17943,7 +20151,7 @@ app.post(
       await applyProductMasterTaxRates({ items: normalizedItems, distributorId, firmId, session: null });
       const quotationSetup = await loadFirmGeneralSetup({ distributorId, firmId });
       const canonicalQuotation = validateFinancialEnvelope(req.body, normalizedItems, { vatMode: quotationSetup?.vatOn });
-      const quotationNetAmount = Math.round(roundMoney(canonicalQuotation.NetAmount) + Number.EPSILON);
+      const quotationNetAmount = nearestWholeRupee(roundMoney(canonicalQuotation.NetAmount));
       const quotationRoundingAmount = roundMoney(quotationNetAmount - canonicalQuotation.NetAmount);
       normalizedItems.splice(0, normalizedItems.length, ...canonicalQuotation.items);
       Object.assign(req.body, canonicalQuotation, {
@@ -24123,6 +26331,13 @@ const saveLoadSettlement = (mode) => async (req, res) => {
 
       let receiptNumberFloor;
       const validatedHouseBanks = new Set();
+      const settlementLedgerCodes = new Map();
+      const settlementLedgerCode = async (bankCash) => {
+        if (!settlementLedgerCodes.has(bankCash)) {
+          settlementLedgerCodes.set(bankCash, await postingLedgerCode(req.auth, bankCash, session, { strict: req.body._desktopImport !== true }));
+        }
+        return settlementLedgerCodes.get(bankCash);
+      };
       const receiptProcessingStartedAt = timings && performance.now();
       const newReceiptItems = receiptItems.filter(item =>
         !(Number(previousSnapshotByBill.get(`${item.billSeries}|${item.billNo}`)?.receiptAmount || 0) > 0));
@@ -24264,7 +26479,10 @@ const saveLoadSettlement = (mode) => async (req, res) => {
         item.status = pending > 0 ? "Partial" : "Received";
         item.adjust = pending > 0 ? "N" : "Y";
         if (receiptNumberFloor === undefined) {
-          const lastReceipt = await Receipt.findOne({ distributorId, firmId })
+          // A number typed in another receipt series does not move this one.
+          const lastReceipt = await Receipt.findOne({ distributorId, firmId, $or: [
+            { manualNumber: { $ne: true } }, { receiptSeries: item.receiptSeries || "RC" },
+          ] })
             .sort({ rno: -1 }).select("rno").session(session).lean();
           receiptNumberFloor = Number(lastReceipt?.rno || 0);
         }
@@ -24296,6 +26514,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           partyId: invoice.PartyCode || item.partyCode || "",
           firmName,
           receiptDate: item.receiptDate || settlementDate,
+          financialYear: financialYearFor(item.receiptDate || settlementDate),
           receiptSeries: item.receiptSeries || "RC",
           rno: receiptNumber,
           billSeries: item.billSeries,
@@ -24369,7 +26588,7 @@ const saveLoadSettlement = (mode) => async (req, res) => {
           documentNo: String(receiptNumber), documentDate: item.receiptDate || settlementDate,
           createdBy: req.auth.userId,
           lines: [
-            { accountCode: item.bankCash, debit: item.receiptAmount, credit: 0, narration: item.receiptNarration || "Receipt" },
+            { accountCode: await settlementLedgerCode(item.bankCash), debit: item.receiptAmount, credit: 0, narration: item.receiptNarration || "Receipt" },
             { accountCode: invoice.PartyCode || item.partyCode || item.partyName, debit: 0, credit: item.receiptAmount, narration: item.receiptNarration || "Receipt" },
           ],
         });
@@ -25653,6 +27872,14 @@ app.get("/api/receipt/next-no", ensureConnection, authorizeReadFor(
       return res.status(400).json({ success: false, message: "Distributor/Firm required" });
     }
 
+    // A direct receipt is numbered per financial year and series.
+    if (req.query.receiptDate) {
+      const nextReceiptNo = await transactionRoutes.previewReceiptNumber(req.auth, {
+        receiptDate: String(req.query.receiptDate), series: String(req.query.series || ""),
+      });
+      return res.json({ success: true, nextReceiptNo });
+    }
+
     const lastReceipt = await Receipt.findOne({ distributorId, firmId })
       .sort({ rno: -1 })
       .select("rno")
@@ -25684,13 +27911,16 @@ app.get("/api/receipt/bill-balance", ensureConnection, authorizeReadFor(
       invoice.isActive !== false && invoice.IsBillCancelled !== true && !/^cancelled$/i.test(invoice.BillStatus || ""));
     if (!sale) return res.status(404).json({ success: false, message: "Sales bill not found." });
     const salesInvoiceId = String(sale._id);
-    const receipts = await Receipt.find({
+    const saved = await Receipt.find({
       distributorId, firmId, status: { $ne: "REVERSED" },
       receiptBills: { $elemMatch: { $or: [
         { salesInvoiceId },
         { salesInvoiceId: { $in: [null, ""] }, trnSeries: billSeries, trnNo: billNo },
       ] } },
     }).select("receiptBills").lean();
+    // A returned cheque no longer settles the bill.
+    const returned = new Set((await bouncedReceiptIds({ distributorId, firmId }, saved.map((receipt) => receipt._id))).map(String));
+    const receipts = saved.filter((receipt) => !returned.has(String(receipt._id)));
     const fromReceipts = receipts.reduce((sum, receipt) => sum + (receipt.receiptBills || []).reduce((total, bill) => {
       if (bill.openingTransactionId || bill.legacyUnmatched) return total;
       const matches = bill.salesInvoiceId
@@ -25770,6 +28000,15 @@ const cancelSalesBill = async ({ req, session, bill, reason, settlementLoad, set
       ? `Search for Receipt No. ${linkedReceipt.rno}${linkedReceipt.receiptSeries ? ` (series ${linkedReceipt.receiptSeries})` : ""}.`
       : "Search by customer name and check the bill allocations on the matching receipts.";
     throw Object.assign(new Error(`Cannot cancel Sales Bill ${bill.BillSeries}-${bill.BillNo}. A receipt is linked to it. Open Transactions → Receipt. ${receiptSearch} Reverse the linked receipt and retry cancellation.`), { statusCode: 409 });
+  }
+  // A Credit Note has its own stock and ledger entries, so cancelling the bill
+  // first would return its stock and credit its customer twice.
+  const linkedCreditNote = await mongoose.connection.collection("T_CreditNote_Header").findOne(
+    { distributorId, firmId, isActive: { $ne: false }, $or: [{ salesInvoiceId: bill._id }, { salesInvoiceId: null, BillSeries: bill.BillSeries, BillNo: bill.BillNo }] },
+    { session }
+  );
+  if (linkedCreditNote) {
+    throw Object.assign(new Error(`Cannot cancel Sales Bill ${bill.BillSeries}-${bill.BillNo}. Credit Note ${[linkedCreditNote.CreditNoteSeries, linkedCreditNote.CreditNoteNo].filter(Boolean).join("-")} is applied to it. Open Vouchers → Credit Note, cancel that credit note, then cancel the bill.`), { statusCode: 409 });
   }
   if (linkedSettlement) throw Object.assign(new Error("Settled bill cannot be cancelled directly"), { statusCode: 409 });
   if (linkedCollection || linkedPdc) throw Object.assign(new Error("Collection/PDC exists for this bill; reverse it before cancellation"), { statusCode: 409 });
@@ -27748,7 +29987,9 @@ app.post(
       if (!noteGodown) throw Object.assign(new Error("Invalid or inactive godown."), { statusCode: 400 });
       if (companyCode && !noteCompany) throw Object.assign(new Error("Invalid or inactive company."), { statusCode: 400 });
       await applyProductMasterTaxRates({ items, distributorId, firmId, session });
-      const calculatedDebit = validateFinancialEnvelope(req.body, items, { type: "purchase" });
+      const calculatedDebit = validateFinancialEnvelope(req.body, items, { type: "purchase", autoRounding: req.body._desktopImport !== true });
+      const debitRounding = req.body._desktopImport === true ? undefined : roundMoney(calculatedDebit.rounding || 0);
+
       items.splice(0, items.length, ...calculatedDebit.items.map((item) => ({
         ...item,
         GrossAmount: item.grossAmount,
@@ -27848,6 +30089,7 @@ app.post(
 
               amount:
                 calculatedDebit.netAmt,
+              ...(debitRounding === undefined ? {} : { RoundingAmount: debitRounding }),
 
               TotalQty:
                 items.reduce(
@@ -27888,10 +30130,14 @@ app.post(
         );
       const debitAmount = Number(created[0].NetAmount || created[0].amount || 0);
       const debitTax = Number(created[0].GSTAmount || 0);
+      const postedDebitRounding = roundMoney(Number(created[0].RoundingAmount || created[0].rounding || 0));
+      const debitRoundOffAccount = postedDebitRounding ? await resolveRoundOffAccount({ distributorId, firmId, session }) : null;
+      const debitNetBeforeRounding = roundMoney(debitAmount - postedDebitRounding);
       await postBalancedJournal({ distributorId, firmId, sourceType: "DEBIT_NOTE", sourceId: String(created[0]._id), documentNo: `${debitNoteSeries}${debitNoteNo}`, documentDate: String(created[0].VDate || ""), createdBy: req.auth.userId, lines: [
         { accountCode: String(created[0].SupplierCode || created[0].SupplierName || "SUNDRY_CREDITORS"), debit: debitAmount, credit: 0, narration: "Debit note" },
-        { accountCode: "PURCHASE_RETURN", debit: 0, credit: debitAmount - debitTax, narration: "Purchase return" },
+        { accountCode: "PURCHASE_RETURN", debit: 0, credit: debitNetBeforeRounding - debitTax, narration: "Purchase return" },
         ...(debitTax > 0 ? [{ accountCode: "INPUT_GST_REVERSAL", debit: 0, credit: debitTax, narration: "GST reversal" }] : []),
+        ...(postedDebitRounding > 0 ? [{ accountCode: debitRoundOffAccount, debit: 0, credit: postedDebitRounding, narration: "Debit note round off" }] : postedDebitRounding < 0 ? [{ accountCode: debitRoundOffAccount, debit: Math.abs(postedDebitRounding), credit: 0, narration: "Debit note round off" }] : []),
       ] }, session);
       await recordStockMovements({
         distributorId, firmId, godown: gdCode, items, movementDate: created[0].VDate,
@@ -28062,7 +30308,9 @@ app.put(
       if (!noteGodown) throw Object.assign(new Error("Invalid or inactive godown."), { statusCode: 400 });
       if (companyCode && !noteCompany) throw Object.assign(new Error("Invalid or inactive company."), { statusCode: 400 });
       await applyProductMasterTaxRates({ items: newItems, distributorId, firmId, session });
-      const calculatedDebit = validateFinancialEnvelope(req.body, newItems, { type: "purchase" });
+      const calculatedDebit = validateFinancialEnvelope(req.body, newItems, { type: "purchase", autoRounding: req.body._desktopImport !== true });
+      const postedDebitRounding = req.body._desktopImport === true ? undefined : roundMoney(calculatedDebit.rounding || 0);
+
       newItems.splice(0, newItems.length, ...calculatedDebit.items.map((item) => ({
         ...item, GrossAmount: item.grossAmount, TaxableValue: item.taxable,
         CGST: item.cgst, SGST: item.sgst, IGST: item.igst,
@@ -28183,6 +30431,7 @@ app.put(
 
               amount:
                 calculatedDebit.netAmt,
+              ...(debitRounding === undefined ? {} : { RoundingAmount: debitRounding }),
 
               TotalQty:
                 newItems.reduce(
@@ -28231,10 +30480,14 @@ app.put(
 
       await reverseSourceJournal({ distributorId, firmId, sourceType: "DEBIT_NOTE", sourceId: String(id), createdBy: req.auth.userId, documentDate: String(updated.VDate || ""), reason: "Debit note edited", requirePostedJournal: true }, session);
       const updatedTax = Number(updated.GSTAmount || 0);
+      const updatedDebitRounding = roundMoney(Number(updated.RoundingAmount || updated.rounding || 0));
+      const updatedDebitRoundOffAccount = updatedDebitRounding ? await resolveRoundOffAccount({ distributorId, firmId, session }) : null;
+      const updatedDebitNetBeforeRounding = roundMoney(Number(updated.NetAmount || 0) - updatedDebitRounding);
       await postBalancedJournal({ distributorId, firmId, sourceType: "DEBIT_NOTE", sourceId: String(id), documentNo: `${debitNoteSeries}${debitNoteNo}`, documentDate: String(updated.VDate || ""), createdBy: req.auth.userId, lines: [
         { accountCode: String(updated.SupplierCode || updated.SupplierName || "SUNDRY_CREDITORS"), debit: Number(updated.NetAmount || 0), credit: 0, narration: "Debit note edit" },
-        { accountCode: "PURCHASE_RETURN", debit: 0, credit: Number(updated.NetAmount || 0) - updatedTax, narration: "Purchase return" },
+        { accountCode: "PURCHASE_RETURN", debit: 0, credit: updatedDebitNetBeforeRounding - updatedTax, narration: "Purchase return" },
         ...(updatedTax > 0 ? [{ accountCode: "INPUT_GST_REVERSAL", debit: 0, credit: updatedTax, narration: "GST reversal" }] : []),
+        ...(updatedDebitRounding > 0 ? [{ accountCode: updatedDebitRoundOffAccount, debit: 0, credit: updatedDebitRounding, narration: "Debit note round off edit" }] : updatedDebitRounding < 0 ? [{ accountCode: updatedDebitRoundOffAccount, debit: Math.abs(updatedDebitRounding), credit: 0, narration: "Debit note round off edit" }] : []),
       ] }, session);
       await recordStockMovements({
         distributorId, firmId, godown: newGdCode, items: newItems, movementDate: updated.VDate,
@@ -29353,7 +31606,9 @@ app.post(
         assertReturnQuantity({ originalItems: salesBill.items || [], priorNotes, requestedItems: normalizedItems, billType: "sales" });
       }
 
-      const creditAmount = calculatedCredit.NetAmount;
+      const creditAmount = req.body._desktopImport === true
+        ? calculatedCredit.NetAmount
+        : wholeRupeeCreditNote(calculatedCredit.NetAmount, salesBill?.NetAmount);
       const grossAmount = calculatedCredit.GrossAmount;
       const taxableValue = calculatedCredit.TaxableValue;
       const cgstAmount = calculatedCredit.CGSTAmount;
@@ -29454,6 +31709,7 @@ app.post(
 
               amount:
                 creditAmount,
+              ...(req.body._desktopImport === true ? {} : { Rounding: roundMoney(creditAmount - calculatedCredit.NetAmount) }),
 
               items:
                 normalizedItems,
@@ -29564,10 +31820,15 @@ app.post(
           }
         );
       }
-      const creditBase = creditAmount - cgstAmount - sgstAmount - igstAmount;
+      const creditBase = roundMoney(creditAmount - roundMoney(cgstAmount + sgstAmount + igstAmount));
+      const creditRounding = roundMoney(Number(createdCreditNotes[0].Rounding || createdCreditNotes[0].RoundingAmount || creditAmount - calculatedCredit.NetAmount));
+      const creditRoundOffAccount = creditRounding ? await resolveRoundOffAccount({ distributorId, firmId, session }) : null;
+      const creditNetBeforeRounding = roundMoney(creditAmount - creditRounding);
+      const creditSalesBase = roundMoney(creditNetBeforeRounding - (cgstAmount + sgstAmount + igstAmount));
       await postBalancedJournal({ distributorId, firmId, sourceType: "CREDIT_NOTE", sourceId: String(createdCreditNotes[0]._id), documentNo: `${creditNoteSeries}${creditNoteNo}`, documentDate: String(createdCreditNotes[0].VDate || ""), createdBy: req.auth.userId, lines: [
-        { accountCode: "SALES_RETURN", debit: creditBase, credit: 0, narration: "Credit note" },
+        { accountCode: "SALES_RETURN", debit: creditSalesBase, credit: 0, narration: "Credit note" },
         ...((cgstAmount + sgstAmount + igstAmount) > 0 ? [{ accountCode: "OUTPUT_GST_REVERSAL", debit: cgstAmount + sgstAmount + igstAmount, credit: 0, narration: "GST reversal" }] : []),
+        ...(creditRounding > 0 ? [{ accountCode: creditRoundOffAccount, debit: creditRounding, credit: 0, narration: "Credit note round off" }] : creditRounding < 0 ? [{ accountCode: creditRoundOffAccount, debit: 0, credit: Math.abs(creditRounding), narration: "Credit note round off" }] : []),
         { accountCode: String(createdCreditNotes[0].PartyCode || createdCreditNotes[0].PartyName || "SUNDRY_DEBTORS"), debit: 0, credit: creditAmount, narration: "Credit note" },
       ] }, session);
       await recordStockMovements({
@@ -29939,6 +32200,10 @@ app.put(
           session,
         });
 
+      if (req.body._desktopImport !== true) {
+        newAmounts.creditAmount = wholeRupeeCreditNote(calculatedCredit.NetAmount, newSalesBill?.NetAmount);
+      }
+
       if (newBillNo > 0 && !newSalesBill) throw Object.assign(new Error("Original sales bill was not found in this firm."), { statusCode: 404 });
       if (newSalesBill && partyCode && String(newSalesBill.PartyCode || "") !== partyCode) {
         throw Object.assign(new Error("Credit-note customer does not match the original sales bill."), { statusCode: 400 });
@@ -30084,6 +32349,7 @@ app.put(
 
               amount:
                 newAmounts.creditAmount,
+              ...(req.body._desktopImport === true ? {} : { Rounding: roundMoney(newAmounts.creditAmount - calculatedCredit.NetAmount) }),
 
               GrossAmount:
                 newAmounts.grossAmount,
@@ -30141,9 +32407,14 @@ app.put(
 
       await reverseSourceJournal({ distributorId, firmId, sourceType: "CREDIT_NOTE", sourceId: String(id), createdBy: req.auth.userId, documentDate: String(updatedCreditNote.VDate || ""), reason: "Credit note edited", requirePostedJournal: true }, session);
       const updatedCreditTax = newAmounts.cgstAmount + newAmounts.sgstAmount + newAmounts.igstAmount;
+      const updatedCreditRounding = roundMoney(Number(updatedCreditNote.Rounding || updatedCreditNote.RoundingAmount || newAmounts.creditAmount - calculatedCredit.NetAmount));
+      const updatedCreditRoundOffAccount = updatedCreditRounding ? await resolveRoundOffAccount({ distributorId, firmId, session }) : null;
+      const updatedCreditNetBeforeRounding = roundMoney(newAmounts.creditAmount - updatedCreditRounding);
+      const updatedCreditSalesBase = roundMoney(updatedCreditNetBeforeRounding - updatedCreditTax);
       await postBalancedJournal({ distributorId, firmId, sourceType: "CREDIT_NOTE", sourceId: String(id), documentNo: `${creditNoteSeries}${creditNoteNo}`, documentDate: String(updatedCreditNote.VDate || ""), createdBy: req.auth.userId, lines: [
-        { accountCode: "SALES_RETURN", debit: newAmounts.creditAmount - updatedCreditTax, credit: 0, narration: "Credit note edit" },
+        { accountCode: "SALES_RETURN", debit: updatedCreditSalesBase, credit: 0, narration: "Credit note edit" },
         ...(updatedCreditTax > 0 ? [{ accountCode: "OUTPUT_GST_REVERSAL", debit: updatedCreditTax, credit: 0, narration: "GST reversal" }] : []),
+        ...(updatedCreditRounding > 0 ? [{ accountCode: updatedCreditRoundOffAccount, debit: updatedCreditRounding, credit: 0, narration: "Credit note round off edit" }] : updatedCreditRounding < 0 ? [{ accountCode: updatedCreditRoundOffAccount, debit: 0, credit: Math.abs(updatedCreditRounding), narration: "Credit note round off edit" }] : []),
         { accountCode: String(updatedCreditNote.PartyCode || updatedCreditNote.PartyName || "SUNDRY_DEBTORS"), debit: 0, credit: newAmounts.creditAmount, narration: "Credit note edit" },
       ] }, session);
       await recordStockMovements({
@@ -32404,7 +34675,7 @@ app.put(
           });
         }
         const normalizedQuotationOriginal = roundMoney(quotationOriginalNetAmount);
-        const quotationNetAmount = Math.round(normalizedQuotationOriginal + Number.EPSILON);
+        const quotationNetAmount = nearestWholeRupee(normalizedQuotationOriginal);
         const quotationRoundingAmount = roundMoney(
           quotationNetAmount - normalizedQuotationOriginal
         );
@@ -36602,6 +38873,83 @@ const stockStatusRows = async (tenantFilter, { godownCode = "", asOnDate = "", c
     };
   }).filter(Boolean);
 };
+
+app.get("/api/stock/reorder", ensureConnection, securityRouter.authorizeRequest("REPORTS", "STOCK_REPORT", "view"), async (req, res) => {
+  try {
+    const scope = { distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+    const companyCode = String(req.query.companyCode || "").trim();
+    const godownCode = String(req.query.godownCode || "").trim();
+    let company = null;
+    if (companyCode) {
+      company = await Company.findOne({ ...scope, isActive: { $ne: false }, companyCode }).lean();
+      if (!company) return res.status(400).json({ success: false, message: "Invalid Company." });
+    }
+    if (godownCode) {
+      const godown = await GodownModel.findOne({ ...scope, isActive: { $ne: false }, godownCode });
+      if (!godown) return res.status(400).json({ success: false, message: "Invalid Godown." });
+    }
+
+    const productFilter = companyCode
+      ? stockCompanyProductFilter(scope, company)
+      : { ...scope, isActive: { $ne: false } };
+    const products = (await Product.find(productFilter)
+      .select("productCode ProdCode productName ProdName basicUnit defaultUnit boxPack BoxPack inboxPack InBoxPack companyCode CompanyCode companyId companyName CompanyName Reorder_Level Min_Stock_Holding Rate_Per_Unit")
+      .sort({ productName: 1, ProdName: 1, productCode: 1 })
+      .lean()).filter(product => !companyCode || stockProductBelongsToCompany(product, company));
+
+    const stockFilter = { ...scope, ...(godownCode ? { GDCode: godownCode } : {}) };
+    const stockRows = await Stock.find(stockFilter)
+      .select("GDCode ProdCode Qty BoxPack InBoxPack Batch MRP")
+      .lean();
+    const stockByKey = new Map();
+    for (const stock of stockRows) {
+      const code = String(stock.ProdCode || "").trim().toUpperCase();
+      const key = `${code}\u0000${String(stock.GDCode || "").trim()}`;
+      stockByKey.set(key, (stockByKey.get(key) || 0) + stockReportNumber(stock.Qty));
+    }
+
+    const godowns = await GodownModel.find({ ...scope, isActive: { $ne: false } })
+      .select("godownCode gdCode godownName name")
+      .lean();
+    const godownRows = godownCode
+      ? godowns.filter(row => String(row.godownCode || row.gdCode || "") === godownCode)
+      : godowns;
+    const rows = [];
+    for (const product of products) {
+      const code = String(product.productCode || product.ProdCode || "").trim();
+      if (!code) continue;
+      const reorderLevel = stockReportNumber(product.Reorder_Level, 0);
+      const minimumHolding = stockReportNumber(product.Min_Stock_Holding, 0);
+      const targets = godownRows.length ? godownRows : [{ godownCode: "", godownName: "" }];
+      for (const godown of targets) {
+        const gdCode = String(godown.godownCode || godown.gdCode || "").trim();
+        const currentStock = gdCode
+          ? stockByKey.get(`${code.toUpperCase()}\u0000${gdCode}`) || 0
+          : stockRows.filter(row => String(row.ProdCode || "").trim().toUpperCase() === code.toUpperCase())
+              .reduce((sum, row) => sum + stockReportNumber(row.Qty), 0);
+        if (!reorderLevel && !minimumHolding && currentStock >= 0) continue;
+        const threshold = reorderLevel || minimumHolding;
+        rows.push({
+          productCode: code,
+          productName: String(product.productName || product.ProdName || ""),
+          unit: String(product.basicUnit || product.defaultUnit || "PCS"),
+          godownCode: gdCode,
+          godownName: String(godown.godownName || godown.name || gdCode),
+          companyCode: String(product.companyCode || product.CompanyCode || product.companyId || ""),
+          companyName: String(product.companyName || product.CompanyName || ""),
+          currentStock: Number(stockReportNumber(currentStock).toFixed(3)),
+          reorderLevel,
+          minimumHolding,
+          belowReorderLevel: threshold > 0 && currentStock < threshold,
+        });
+      }
+    }
+
+    res.json({ success: true, rows: rows.filter(row => row.reorderLevel > 0 || row.minimumHolding > 0) });
+  } catch (error) {
+    res.status(500).json({ success: false, message: "Unable to load reorder planning data." });
+  }
+});
 
 app.get("/api/reports/current-stock", ensureConnection, securityRouter.authorizeRequest("REPORTS", "STOCK_REPORT", "view"), async (req, res) => {
   try {

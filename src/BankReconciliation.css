@@ -6,8 +6,8 @@
 .br-heading-icon { width:46px; height:46px; color:#176ac9; background:#eaf3ff; }
 .bank-reconciliation h1 { color:#10294c; font-size:21px; line-height:1.25; margin:0; }
 .bank-reconciliation p { color:#657b98; font-size:13px; margin:5px 0 0; line-height:1.5; }
-.br-print { display:inline-flex; align-items:center; gap:7px; background:#fff; border:1px solid #b9d1ef; color:#1761b3; border-radius:6px; padding:10px 14px; font-weight:600; white-space:nowrap; cursor:pointer; }
-.br-print:disabled { color:#9baabd; background:#f8fafc; border-color:#e0e7f0; cursor:not-allowed; }
+.br-tool { display:inline-flex; align-items:center; gap:7px; background:#fff; border:1px solid #b9d1ef; color:#1761b3; border-radius:6px; padding:10px 14px; font-weight:600; white-space:nowrap; cursor:pointer; }
+.br-tool:disabled { color:#9baabd; background:#f8fafc; border-color:#e0e7f0; cursor:not-allowed; }
 .br-message { display:flex; gap:10px; align-items:flex-start; border-radius:7px; padding:13px 15px; margin-top:21px; font-size:13px; }
 .br-message svg { flex:none; margin-top:1px; }
 .br-message strong { display:block; font-size:13px; }
@@ -68,7 +68,7 @@
 .br-heading-icon { width:30px; height:30px; border-radius:6px; }
 .bank-reconciliation h1 { font-size:16px; }
 .br-heading-badge { padding:4px 9px; color:#1765c4; background:#edf4ff; border-radius:16px; font-size:11px; font-weight:600; }
-.br-print { padding:7px 10px; font-size:11px; }
+.br-tool { padding:7px 10px; font-size:11px; }
 .br-message { align-items:center; margin:8px 0; padding:7px 10px; font-size:11px; }
 .br-message strong { display:inline; font-size:11px; }
 .br-message p { display:inline; margin-left:6px; font-size:11px; }
@@ -226,7 +226,7 @@
 @media screen {
   .transaction-page .bank-reconciliation h1 { font-size: 16px; }
 
-  .transaction-page .bank-reconciliation .br-print {
+  .transaction-page .bank-reconciliation .br-tool {
     box-sizing: border-box;
     height: 32px;
     min-height: 32px;
@@ -300,3 +300,38 @@
     color: #dc2626;
   }
 }
+
+/* Working register: header buttons, live actions, selection, dialog. */
+.br-heading-actions { display:flex; gap:8px; }
+.bank-reconciliation .br-filters-wide { grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); }
+.bank-reconciliation .br-filters-wide > .br-search { grid-column:auto; min-width:0; }
+.br-done { display:flex; align-items:center; gap:8px; padding:8px 12px; margin:0 0 8px; border-radius:6px; font-size:12px; color:#0b6b3a; background:#eefaf3; border:1px solid #b9dfc7; }
+.br-done button { margin-left:auto; display:grid; place-items:center; border:0; background:transparent; color:inherit; cursor:pointer; }
+.transaction-page .bank-reconciliation .br-actions-live { align-items:center; flex-wrap:wrap; }
+.transaction-page .bank-reconciliation .br-actions-live button { height:32px; padding:0 12px; font-size:12px; font-weight:600; cursor:pointer; opacity:1; }
+.transaction-page .bank-reconciliation .br-actions-live button:first-child:not(:disabled) { opacity:1; background:#087d40; border-color:#087d40; color:#fff; }
+.transaction-page .bank-reconciliation .br-actions-live button:nth-child(2):not(:disabled) { opacity:1; background:#fff; border-color:#c6222a; color:#c6222a; }
+.transaction-page .bank-reconciliation .br-actions-live button:disabled { background:#f3f6fa; border-color:#d6e0ec; color:#7f90a6; cursor:not-allowed; }
+.br-actions-live > span { font-size:12px; color:#4b6483; }
+.bank-reconciliation td input[type="checkbox"],.bank-reconciliation th input[type="checkbox"] { width:15px !important; height:15px !important; min-height:0 !important; margin:0; vertical-align:middle; cursor:pointer; }
+.bank-reconciliation input[type="checkbox"]:disabled { cursor:not-allowed; }
+.transaction-page .bank-reconciliation table tbody tr.br-chosen td { background:#e8f2ff; }
+.transaction-page .bank-reconciliation .br-total-live span strong { color:#173b67 !important; }
+.br-dialog-backdrop { position:fixed; inset:0; z-index:4000; display:grid; place-items:center; padding:16px; background:rgba(16,41,76,.42); }
+.br-dialog { width:min(440px,100%); display:grid; gap:12px; padding:16px; background:#fff; border-radius:8px; box-shadow:0 18px 50px rgba(16,41,76,.28); }
+.br-dialog header,.br-dialog footer { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+.br-dialog footer { justify-content:flex-end; }
+.br-dialog h2 { margin:0; font-size:15px; color:#10294c; }
+.br-dialog header button { display:grid; place-items:center; width:28px; height:28px; padding:0; border:1px solid #cddbeb; border-radius:6px; background:#fff; color:#345477; cursor:pointer; }
+.br-dialog-summary { display:flex; flex-wrap:wrap; gap:6px 16px; font-size:12px; color:#4b6483; }
+.br-dialog label { display:grid; gap:5px; font-size:12px; font-weight:600; color:#263655; }
+.br-dialog label b { color:#c6222a; }
+.br-dialog input,.br-dialog textarea { width:100%; box-sizing:border-box; padding:6px 9px !important; border:1px solid #cbd9eb; border-radius:5px; font:inherit; font-weight:400; color:#172554; }
+.br-dialog input { height:34px; }
+.br-dialog .br-error { margin:0; }
+.br-dialog footer button { height:34px; padding:0 14px; border:1px solid #b9c9de; border-radius:6px; background:#fff; color:#345477; font-size:12px; font-weight:600; cursor:pointer; }
+.br-dialog footer .br-dialog-primary { background:#055bef; border-color:#055bef; color:#fff; }
+.br-dialog button:disabled { opacity:.6; cursor:not-allowed; }
+.br-dialog :is(input,textarea,button):focus-visible,.bank-reconciliation button:focus-visible { outline:2px solid #5391ff; outline-offset:1px; }
+.transaction-page .bank-reconciliation .br-row-actions button[aria-label^="View history"] { background:#fff; }
+.transaction-page .bank-reconciliation .br-tool:disabled { opacity:.5; }

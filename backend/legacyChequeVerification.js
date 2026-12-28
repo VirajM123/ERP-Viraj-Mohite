@@ -2,8 +2,17 @@ import mongoose from "mongoose";
 import { Journal } from "./accounting.js";
 import { ChequeInstrument, ChequeLifecycleEvent } from "./bankReconciliationModels.js";
 import { appendChequeEvent, chequeScope, createHeldChequeInstrument, findChequeBankAccount, isNonChequePayment, receiptHasCheque } from "./chequeReceiptLifecycle.js";
-import { businessDateIST } from "./businessDate.js";
+import { businessDateIST, financialYearFor } from "./businessDate.js";
 import { toPaise } from "./bankReconciliationRules.js";
+
+// Receipt numbers restart each financial year, so an old docket row without a
+// receipt link is not this receipt when its cheque date is in another year.
+const otherChequeYear = (receipt) => {
+  try {
+    const year = Number(financialYearFor(String(receipt.chequeDate).slice(0, 10)).slice(0, 4));
+    return { chequeDate: { $not: new RegExp(`^(?!${year}-(?:0[4-9]|1[0-2])-|${year + 1}-0[1-3]-)\\d{4}-\\d{2}-\\d{2}`) } };
+  } catch { return {}; }
+};
 
 const activeDocket = (receipt, scope) => ({
   ...scope,
@@ -11,7 +20,10 @@ const activeDocket = (receipt, scope) => ({
   documentStatus: { $ne: "CANCELLED" },
   $or: [
     { "cheques.receiptId": String(receipt._id) },
-    { cheques: { $elemMatch: { receiptNo: { $in: [receipt.rno, String(receipt.rno)] }, chequeNo: receipt.chequeNo } } },
+    { cheques: { $elemMatch: {
+      receiptId: { $in: [null, ""] }, receiptNo: { $in: [receipt.rno, String(receipt.rno)] }, chequeNo: receipt.chequeNo,
+      ...otherChequeYear(receipt),
+    } } },
   ],
 });
 

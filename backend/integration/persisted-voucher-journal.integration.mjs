@@ -22,7 +22,7 @@ try {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    req.auth = { ...scope, userId: "voucher-fixture", role: "DISTRIBUTOR_ADMIN" };
+    req.auth = { ...scope, id: "voucher-fixture", userId: "voucher-fixture", role: "DISTRIBUTOR_ADMIN" };
     next();
   });
   app.use(createTransactionRouter({ authorizeRequest: () => (_req, _res, next) => next() }));
@@ -31,8 +31,8 @@ try {
   const base = `http://127.0.0.1:${server.address().port}`;
 
   await db.collection("Mas_OtherAccount").insertMany([
-    { ...scope, accountCode: "CASH", accountName: "Cash", accountGroup: "CASH", isActive: true },
-    { ...scope, accountCode: "BANK", accountName: "Bank", accountGroup: "BANK", isActive: true },
+    { ...scope, accountCode: "CASH", accountName: "Cash", accountGroup: "CASH IN HAND", isActive: true },
+    { ...scope, accountCode: "BANK", accountName: "Bank", accountGroup: "BANK ACCOUNTS", isActive: true },
   ]);
   await db.collection("Mas_Account").insertOne({ ...scope, accountCode: "CUS-1", accountName: "Customer", isActive: true });
   await db.collection("Sys_DocumentCounter").insertMany([
@@ -40,12 +40,19 @@ try {
     { ...scope, documentType: "COLLECTION_VOUCHER", value: 0 },
   ]);
 
-  const request = async (method, route, body) => fetch(base + route, {
-    method, headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-  });
+  // As the Contra screen does: a new entry has its own request key and an edit the version it opened.
+  let sequence = 0;
+  const request = async (method, route, body) => {
+    const id = method === "PUT" && route.match(/^\/contra\/([a-f\d]{24})$/)?.[1];
+    const opened = id && await db.collection("T_Contra").findOne({ _id: new mongoose.Types.ObjectId(id) });
+    return fetch(base + route, {
+      method, headers: { "content-type": "application/json", "Idempotency-Key": `voucher-journal-${++sequence}-000000` },
+      body: JSON.stringify(opened ? { ...body, expectedUpdatedAt: opened.updatedAt } : body),
+    });
+  };
 
   const contraSave = await request("POST", "/contra", {
-    transactionDate: "2026-12-07", transactionType: "CASH DEPOSIT", amount: 1250,
+    transactionDate: "2026-12-07", transactionType: "CASH WITHDRAWAL", amount: 1250,
     narration: "Opening transfer", debitAccountCode: "CASH", creditAccountCode: "BANK",
   });
   const contraSaveBody = await contraSave.text();
@@ -56,7 +63,7 @@ try {
   assert.equal(await db.collection("Acc_Journal").countDocuments({ ...scope, sourceType: "CONTRA", sourceId: String(contra._id), status: "POSTED" }), 1);
 
   const contraEdit = await request("PUT", `/contra/${contra._id}`, {
-    transactionDate: "2026-12-07", transactionType: "CASH DEPOSIT", amount: 1500,
+    transactionDate: "2026-12-07", transactionType: "CASH WITHDRAWAL", amount: 1500,
     narration: "Corrected transfer", debitAccountCode: "CASH", creditAccountCode: "BANK",
   });
   assert.equal(contraEdit.status, 200, await contraEdit.text());
@@ -65,7 +72,7 @@ try {
 
   const contraCross = await request("PUT", `/contra/${contra._id}`, {
     distributorId: "OTHER-D", firmId: "OTHER-F", transactionDate: "2026-12-07",
-    transactionType: "CASH DEPOSIT", amount: 2000,
+    transactionType: "CASH WITHDRAWAL", amount: 2000,
     debitAccountCode: "CASH", creditAccountCode: "BANK",
   });
   assert.equal(contraCross.status, 403);
@@ -79,6 +86,7 @@ try {
   assert.equal(await db.collection("T_Contra").countDocuments({ ...scope, tranVNo: 2 }), 0);
   assert.equal(await db.collection("Acc_Journal").countDocuments({ ...scope, documentNo: "2", status: "POSTED" }), 0);
 
+  await db.collection("T_Sal_Header").insertOne({ ...scope, BillSeries: "S", BillNo: 10, BillDate: "2026-12-01", PartyCode: "CUS-1", PartyName: "Customer", NetAmount: 1000, receiptAllocated: 0, isActive: true, IsBillCancelled: false });
   const collectionSave = await request("POST", "/collection-voucher", {
     collectionDate: "2026-12-07", collectionType: "Bill wise", narration: "Customer collection",
     totalCollectionAmount: 800, totalCashCollection: 300, totalChequeCollection: 500, totalBills: 1,
@@ -90,7 +98,8 @@ try {
   const collection = (JSON.parse(collectionSaveBody)).data;
   assert.equal(collection.colVNo, 1);
   assert.equal(await db.collection("T_CollectionVoucher").countDocuments({ ...scope, _id: new mongoose.Types.ObjectId(collection._id) }), 1);
-  assert.equal(await db.collection("Acc_Journal").countDocuments({ ...scope, sourceType: "COLLECTION_VOUCHER", sourceId: String(collection._id), status: "POSTED" }), 1);
+  // The bills' receipts post the money; the voucher itself never does.
+  assert.equal(await db.collection("Acc_Journal").countDocuments({ ...scope, sourceType: "COLLECTION_VOUCHER" }), 0);
 
   const collectionEdit = await request("PUT", `/collection-voucher/${collection._id}`, {
     collectionDate: "2026-12-07", collectionType: "Bill wise", narration: "Corrected collection",
@@ -99,8 +108,7 @@ try {
     bills: [{ billSeries: "S", billNo: "10", partyCode: "CUS-1", collectionAmount: 900 }],
   });
   assert.equal(collectionEdit.status, 200, await collectionEdit.text());
-  assert.equal(await db.collection("Acc_Journal").countDocuments({ ...scope, sourceType: "COLLECTION_VOUCHER", sourceId: String(collection._id), status: "POSTED" }), 2);
-  assert.equal(await db.collection("Acc_Journal").countDocuments({ ...scope, sourceType: "COLLECTION_VOUCHER", sourceId: String(collection._id), status: "REVERSED" }), 1);
+  assert.equal(await db.collection("Acc_Journal").countDocuments({ ...scope, sourceType: "COLLECTION_VOUCHER" }), 0);
 
   const collectionCross = await request("PUT", `/collection-voucher/${collection._id}`, {
     distributorId: "OTHER-D", firmId: "OTHER-F", collectionDate: "2026-12-07",
@@ -132,7 +140,7 @@ try {
 
   console.log(JSON.stringify({
     contraSave: 201, contraEdit: 200, contraJournal: 1, contraCross: 403, contraRollback: 400,
-    collectionSave: 201, collectionEdit: 200, collectionJournal: 1, collectionCross: 403, collectionRollback: 400,
+    collectionSave: 201, collectionEdit: 200, collectionJournal: 0, collectionCross: 403, collectionRollback: 400,
   }));
 } finally {
   if (server) await new Promise(resolve => server.close(resolve));

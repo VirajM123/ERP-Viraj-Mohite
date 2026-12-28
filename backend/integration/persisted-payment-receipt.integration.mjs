@@ -290,6 +290,7 @@ try {
     method: "PUT",
     headers,
     body: JSON.stringify({
+      expectedUpdatedAt: upiReceiptResult.data.updatedAt,
       receiptDate: upiReceipt.receiptDate,
       rno: upiReceiptResult.data.rno,
       billSeries: "PR",

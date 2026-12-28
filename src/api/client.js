@@ -97,7 +97,12 @@ const requestUrl = (input) => new URL(
   window.location.href
 );
 
-const lookupCacheKey = (input) => requestUrl(input).toString();
+const lookupCacheKey = (input) => {
+  const url = requestUrl(input);
+  const distributorId = window.localStorage?.getItem("distributorId") || "";
+  const firmId = window.localStorage?.getItem("firmId") || "";
+  return JSON.stringify([distributorId, firmId, url.toString()]);
+};
 
 const getCachedLookupResponse = (key) => {
   const entry = lookupResponseCache.get(key);

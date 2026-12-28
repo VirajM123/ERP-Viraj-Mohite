@@ -57,6 +57,7 @@ test("clearance and unreconciliation post opposite balanced journals for PDC cle
   t.mock.method(BankReconciliationMatch, "findOne", () => q(matches[0]));
   t.mock.method(BankReconciliationMatch, "create", async rows => { const m = { ...rows[0], status: "ACTIVE", async save() {} }; matches.push(m); return [m]; });
   t.mock.method(ChequeLifecycleEvent, "create", async rows => rows);
+  t.mock.method(mongoose.connection, "collection", () => ({ find: () => ({ toArray: async () => [] }) }));
   t.mock.method(Journal, "findOne", () => q(journals.at(-1) || null));
   t.mock.method(Journal, "create", async rows => { const entry = { ...rows[0], _id: id(), status: "POSTED", async save() {} }; journals.push(entry); return [entry]; });
   const period = { configurationState: "CONFIGURED", policyVersion: 1, revision: 1, timezone: "Asia/Kolkata", coverageStart: "2026-11-01", coverageEnd: "2026-11-30", periods: [{ id: "2026-11", startDate: "2026-11-01", endDate: "2026-11-30", financialYear: "2026-27", status: "OPEN" }] };

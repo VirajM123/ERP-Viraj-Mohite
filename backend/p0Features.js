@@ -1,4 +1,5 @@
 import { missingCatalogSources, missingDashboardSources, missingStockMovementSources } from "./reportSources.js";
+import { createHash } from "node:crypto";
 import express from "express";
 import mongoose from "mongoose";
 import { Journal, postBalancedJournal, reverseSourceJournal, validateJournalEntryLines } from "./accounting.js";
@@ -6,8 +7,16 @@ import { AuditEvent, writeAuditEvent } from "./audit.js";
 import { nextDocumentNumber } from "./counters.js";
 import { openingOutstanding } from './openingBalances.js';
 import { businessDateIST } from "./businessDate.js";
+import { requireOpenVoucherPeriod, requireVoucherDate } from "./financialPeriods.js";
+import { assignVoucherNumber, firmVoucherNumbers, previewVoucherNumber } from "./voucherNumbering.js";
+import { requirePostingAccount } from "./postingAccounts.js";
+import { chartMappingFor, exactKey, loadLedgerIdentity, postingLedgerCode } from "./ledgerIdentity.js";
 import { ChartAccount, listChartAccounts, validateChartAccountMapping } from "./chartOfAccounts.js";
 import { registerAccountLedgerRoutes } from "./accountLedger.js";
+import { receiptVoucherSeries } from "./receiptIdentity.js";
+import { bouncedReceiptIds } from "./chequeBounceAllocation.js";
+import { requireCurrentVersion, requireRequestKey, requireVoucherId } from "./transactionGuards.js";
+import { contains, countWhen, dateRange, every, pagedList, searchAcross } from "./transactionLists.js";
 
 const stockMovementSchema = new mongoose.Schema({
   distributorId: { type: String, required: true }, firmId: { type: String, required: true },
@@ -22,14 +31,17 @@ export const StockMovement = mongoose.models.Inv_StockMovement || mongoose.model
 
 const journalVoucherSchema = new mongoose.Schema({
   distributorId: { type: String, required: true }, firmId: { type: String, required: true },
-  vDate: { type: String, required: true }, vNo: { type: Number, required: true }, narration: { type: String, default: "" },
+  vDate: { type: String, required: true }, vNo: { type: Number, required: true }, manualNumber: Boolean, narration: { type: String, default: "" },
   reference: { type: String, default: "" }, lines: { type: [mongoose.Schema.Types.Mixed], default: [] },
-  idempotencyKey: { type: String, default: "" }, status: { type: String, enum: ["POSTED", "REVERSED"], default: "POSTED" },
+  // "GST applicable" marks the voucher, as in the Desktop ERP. It posts no tax.
+  isGst: { type: String, enum: ["Y", "N"], default: "N" },
+  idempotencyKey: { type: String, default: "" }, payloadFingerprint: { type: String, default: "" }, status: { type: String, enum: ["POSTED", "REVERSED"], default: "POSTED" },
   reversedAt: Date, reversedBy: String, reversalReason: String, editHistory: { type: [mongoose.Schema.Types.Mixed], default: [] },
 }, { timestamps: true, collection: "T_JournalVoucher" });
 journalVoucherSchema.index({ distributorId: 1, firmId: 1, vNo: 1 }, { unique: true });
 journalVoucherSchema.index({ distributorId: 1, firmId: 1, idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: "string", $gt: "" } } });
 journalVoucherSchema.index({ distributorId: 1, firmId: 1, status: 1, vDate: -1, vNo: -1 });
+const gstMark = (value) => (/^y/i.test(String(value ?? "").trim()) ? "Y" : "N");
 const JournalVoucher = mongoose.models.T_JournalVoucher || mongoose.model("T_JournalVoucher", journalVoucherSchema);
 
 const tenant = (req, extra = {}) => ({ ...extra, distributorId: req.auth.distributorId, firmId: req.auth.firmId });
@@ -303,6 +315,19 @@ export const normalizeJournalLines = (body) => (body.lines || body.items || []).
 
 export const validateJournalLines = validateJournalEntryLines;
 
+// Cash and bank lines post to the Account Master code even when only the name was sent.
+// Every other line must name an account of this firm, unless the voucher
+// already posted to it or comes from an authorized import.
+const withLedgerCodes = async (req, lines, session, saved = []) => {
+  const imported = req.body._desktopImport === true;
+  const resolved = [];
+  for (const line of lines) {
+    const accountCode = await postingLedgerCode(req.auth, line.accountCode, session, { byCode: true, strict: !imported });
+    resolved.push({ ...line, accountCode: imported ? accountCode : await requirePostingAccount(req.auth, accountCode, session, { saved }) });
+  }
+  return resolved;
+};
+
 const dateMatch = (req, field = "documentDate") => {
   const condition = {};
   if (req.query.fromDate) condition.$gte = String(req.query.fromDate);
@@ -310,7 +335,7 @@ const dateMatch = (req, field = "documentDate") => {
   return Object.keys(condition).length ? { [field]: condition } : {};
 };
 
-export const financialRows = async (req, includeOpening = false) => {
+export const financialRows = async (req, includeOpening = false, identity = null) => {
   // Reversed transaction postings remain effective on their original dates.
   // OPENING_BALANCE is different: legacy edits supersede rows without emitting
   // reversal events. Retain its POSTED-only selection until that path is migrated.
@@ -321,16 +346,19 @@ export const financialRows = async (req, includeOpening = false) => {
     : dateMatch(req);
   const account = String(req.query.account || "").trim();
   const accountPattern = account ? new RegExp(account.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") : null;
+  // A bank or cash account found by its code or its older name shows its whole ledger.
+  const sameLedger = accountPattern && identity ? identity.keysMatching(accountPattern) : [];
+  const canonical = (code) => identity ? identity.canonical(code) : code;
   const journals = await Journal.find(tenant(req, { $or: [
     { status: "POSTED" },
     { status: "REVERSED", sourceType: { $ne: "OPENING_BALANCE" } },
-  ], ...filter, ...(accountPattern ? { "lines.accountCode": accountPattern } : {}) }),
+  ], ...filter, ...(accountPattern ? { "lines.accountCode": sameLedger.length ? { $in: [accountPattern, ...sameLedger.map(exactKey)] } : accountPattern } : {}) }),
   { documentDate: 1, documentNo: 1, sourceType: 1, lines: 1, createdAt: 1 })
     .sort({ documentDate: 1, createdAt: 1 }).lean();
   const rows = journals.flatMap((entry) => entry.lines.map((line) => ({
     date: entry.documentDate, documentNo: entry.documentNo || "", source: entry.sourceType,
-    accountCode: line.accountCode, narration: line.narration || "", debit: number(line.debit), credit: number(line.credit),
-  }))).filter((row) => !accountPattern || accountPattern.test(row.accountCode));
+    accountCode: canonical(line.accountCode), narration: line.narration || "", debit: number(line.debit), credit: number(line.credit),
+  }))).filter((row) => !accountPattern || accountPattern.test(row.accountCode) || sameLedger.includes(String(row.accountCode).toLowerCase()));
   if (!includeOpening || !req.query.fromDate) return rows;
   const fromDate = String(req.query.fromDate), balances = new Map(), movements = [];
   for (const row of rows) {
@@ -401,6 +429,22 @@ export default function createP0FeaturesRouter(securityRouter) {
     }
   });
 
+  // Money received from a customer in Receipt but not set against any bill yet.
+  // Settle Load and imported receipts follow their own rules and are left out.
+  const unallocatedReceipts = async (req) => {
+    const Receipt = mongoose.models.T_Receipt;
+    if (!Receipt) return [];
+    const receipts = await Receipt.find(tenant(req, {
+      status: { $ne: 'REVERSED' }, unadjustedAmount: { $gt: 0 }, receiptSource: { $ne: 'SETTLE_LOAD' }, idempotencyKey: { $not: /^desktop-/ },
+    })).select('partyId partyName receiptSeries billSeries rno receiptDate receiptAmount unadjustedAmount').lean();
+    const returned = new Set((await bouncedReceiptIds(req.auth, receipts.map((row) => row._id))).map(String));
+    return receipts.filter((row) => !returned.has(String(row._id))).map((row) => ({
+      accountCode: row.partyId, accountName: row.partyName, source: 'Unallocated Receipt', type: 'REC', series: receiptVoucherSeries(row), number: row.rno, date: row.receiptDate,
+      originalAmount: number(row.receiptAmount), broughtForward: '', allocated: Math.round((number(row.receiptAmount) - number(row.unadjustedAmount)) * 100) / 100,
+      debit: 0, credit: 0, unallocatedCredit: number(row.unadjustedAmount),
+    }));
+  };
+
   router.get('/reports/party-outstanding', securityRouter.authorizeRequest('REPORTS', 'OUTSTANDING_REPORT', 'view'), async (req, res) => {
     const account = String(req.query.account || '').trim();
     const accountPattern = account ? new RegExp(account.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), 'i') : null;
@@ -410,87 +454,170 @@ export default function createP0FeaturesRouter(securityRouter) {
         regex: accountPattern,
       } } }
       : {};
-    const [sales, purchases, openings] = await Promise.all([
+    const [sales, purchases, openings, unallocated] = await Promise.all([
       mongoose.models.T_Sal_Header.find(tenant(req, { ...activeSales, ...accountFilter('PartyCode', 'PartyName') }))
         .select("PartyCode PartyName BillSeries BillNo BillDate NetAmount BillAmount receiptAllocated").lean(),
       mongoose.models.T_Pur_Header.find(tenant(req, { isActive: { $ne: false }, ...accountFilter('supplierCode', 'supplierName') }))
         .select("supplierCode supplierName vouSer vouNo invoiceDate netAmt paymentAllocated").lean(),
       openingOutstanding(req),
+      unallocatedReceipts(req),
     ]);
     let rows = [
       ...sales.map(row => ({ accountCode: row.PartyCode, accountName: row.PartyName, source: 'Sales', type: 'SAL', series: row.BillSeries, number: row.BillNo, date: row.BillDate, originalAmount: salesAmount(row), broughtForward: '', allocated: number(row.receiptAllocated), debit: outstandingAfterAllocation(salesAmount(row), row.receiptAllocated), credit: 0 })),
       ...purchases.map(row => ({ accountCode: row.supplierCode, accountName: row.supplierName, source: 'Purchase', type: 'PUR', series: row.vouSer, number: row.vouNo, date: row.invoiceDate, originalAmount: number(row.netAmt), broughtForward: '', allocated: number(row.paymentAllocated), debit: 0, credit: Math.max(0, number(row.netAmt) - number(row.paymentAllocated)) })),
       ...openings.map(row => ({ accountCode: row.accountCode, accountName: row.accountName, source: 'Opening', type: row.transactionType, series: row.transactionSeries, number: row.transactionNo, date: row.date, originalAmount: row.originalAmount, broughtForward: row.balanceAmount, allocated: row.allocatedAmount, debit: row.balanceType === 'Dr' ? row.balanceAmount - row.allocatedAmount : 0, credit: row.balanceType === 'Cr' ? row.balanceAmount - row.allocatedAmount : 0 })),
     ].filter(row => row.debit > 0 || row.credit > 0);
+    rows.push(...unallocated);
     const accountSearch = account.toLowerCase();
     if (accountSearch) rows = rows.filter(row => `${row.accountCode} ${row.accountName}`.toLowerCase().includes(accountSearch));
     rows.sort((a, b) => String(a.accountName).localeCompare(String(b.accountName)) || String(a.date).localeCompare(String(b.date)));
-    res.json({ success: true, rows, summary: { debit: rows.reduce((sum, row) => sum + row.debit, 0), credit: rows.reduce((sum, row) => sum + row.credit, 0) } });
+    const summary = { debit: rows.reduce((sum, row) => sum + row.debit, 0), credit: rows.reduce((sum, row) => sum + row.credit, 0) };
+    // Shown beside the bill totals, never netted into them.
+    const unallocatedCredit = Math.round(rows.reduce((sum, row) => sum + (row.unallocatedCredit || 0), 0) * 100) / 100;
+    if (unallocatedCredit) Object.assign(summary, { unallocatedCredit, netReceivable: Math.round((summary.debit - unallocatedCredit) * 100) / 100 });
+    res.json({ success: true, rows, summary });
   });
 
   router.get("/journal-voucher/next-no", securityRouter.authorizeRequest("TRANSACTIONS", "JOURNAL_VOUCHER", "view"), async (req, res) => {
-    const last = await JournalVoucher.findOne(tenant(req)).sort({ vNo: -1 }).lean();
-    res.json({ success: true, nextNo: number(last?.vNo) + 1 });
+    const numbers = firmVoucherNumbers(JournalVoucher, "vNo", req.auth);
+    const nextNo = await previewVoucherNumber(req.auth, {
+      counter: { documentType: "JOURNAL_VOUCHER", documentDate: undefined }, takenFrom: numbers.takenFrom, minimumValue: await numbers.lastAutomatic(),
+    });
+    res.json({ success: true, nextNo });
   });
   router.get("/journal-voucher", securityRouter.authorizeRequest("TRANSACTIONS", "JOURNAL_VOUCHER", "view"), async (req, res) => {
     res.json({ success: true, data: await JournalVoucher.find(tenant(req, { status: "POSTED" })).sort({ vDate: -1, vNo: -1 }).lean() });
   });
+  // One page of the Journal Voucher list. GET /journal-voucher keeps answering with every voucher.
+  // Accounts a journal line may use, so the form does not depend on another screen having loaded them.
+  router.get("/journal-voucher/accounts", securityRouter.authorizeRequest("TRANSACTIONS", "JOURNAL_VOUCHER", "view"), async (req, res) => {
+    try {
+      const scope = tenant(req, { isActive: { $ne: false }, accountCode: { $nin: ["", null] } });
+      const rows = await Promise.all(["Mas_Account", "Mas_OtherAccount"].map((name) => mongoose.connection.collection(name)
+        .find(scope, { projection: { _id: 0, accountCode: 1, accountName: 1, accountGroup: 1 } }).toArray()));
+      const accounts = new Map();
+      for (const row of rows.flat()) if (!accounts.has(String(row.accountCode).trim())) accounts.set(String(row.accountCode).trim(), { accountCode: String(row.accountCode).trim(), accountName: row.accountName || "", accountGroup: row.accountGroup || "" });
+      res.json({ success: true, data: [...accounts.values()].sort((a, b) => a.accountName.localeCompare(b.accountName)) });
+    } catch (error) {
+      console.error("Journal account list error:", error);
+      res.status(500).json({ success: false, message: "The accounts could not be loaded." });
+    }
+  });
+  router.get("/journal-voucher/list", securityRouter.authorizeRequest("TRANSACTIONS", "JOURNAL_VOUCHER", "view"), async (req, res) => {
+    try {
+      const { query } = req, balance = String(query.balanceStatus || "").trim().toLowerCase(), voucherNo = String(query.voucherNo || "").trim();
+      const side = (field, older) => ({ $sum: { $map: { input: { $ifNull: ["$lines", []] }, as: "line", in: reportNumber({ $ifNull: [`$$line.${field}`, `$$line.${older}`] }) } } });
+      const result = await pagedList(JournalVoucher, {
+        query, sort: { vDate: -1, vNo: -1 },
+        match: tenant(req, every(
+          { status: String(query.status || "").toUpperCase() === "CANCELLED" ? "REVERSED" : "POSTED" }, dateRange("vDate", query), contains("narration", query.narration),
+        )),
+        set: [{ $set: { totalDr: side("debit", "drAmount"), totalCr: side("credit", "crAmount") } },
+          { $set: { balanceStatus: { $cond: [{ $lt: [{ $abs: { $subtract: ["$totalDr", "$totalCr"] } }, 0.01] }, "balanced", "unbalanced"] } } }],
+        after: [
+          voucherNo && searchAcross(voucherNo, ["$vNo"]), balance && { balanceStatus: balance },
+          searchAcross(query.search, ["$vNo", "$vDate", "$narration", "$totalDr", "$totalCr", "$balanceStatus"]),
+        ].filter(Boolean),
+        sums: { debit: { $sum: "$totalDr" }, credit: { $sum: "$totalCr" }, balanced: countWhen({ $eq: ["$balanceStatus", "balanced"] }), today: countWhen({ $eq: ["$vDate", businessDateIST()] }) },
+      });
+      res.json({ success: true, ...result });
+    } catch (error) {
+      console.error("Journal Voucher list error:", error);
+      res.status(500).json({ success: false, message: "The journal voucher list could not be loaded." });
+    }
+  });
   router.post("/journal-voucher", securityRouter.authorizeRequest("TRANSACTIONS", "JOURNAL_VOUCHER", "add"), async (req, res) => {
     const session = await mongoose.startSession();
+    const idempotencyKey = String(req.get("Idempotency-Key") || req.body?.idempotencyKey || "").trim();
+    let payloadFingerprint = "";
+    // The voucher this key saved earlier, when the content is the same.
+    const savedEarlier = async (session = null) => {
+      const existing = idempotencyKey ? await JournalVoucher.findOne(tenant(req, { idempotencyKey })).session(session) : null;
+      if (!existing) return null;
+      if (existing.payloadFingerprint && existing.payloadFingerprint !== payloadFingerprint || existing.manualNumber && number(req.body.vNo) !== existing.vNo) {
+        throw Object.assign(new Error("The Idempotency-Key was already used with a different journal voucher."), { statusCode: 409 });
+      }
+      if (existing.status === "REVERSED") throw Object.assign(new Error("This voucher was already saved and later cancelled. Open a new voucher to enter it again."), { statusCode: 409 });
+      return existing;
+    };
     try {
-      let saved;
+      let saved, replayed = false;
+      requireRequestKey(req);
       await session.withTransaction(async () => {
-        const lines = normalizeJournalLines(req.body); validateJournalLines(lines);
-        const idempotencyKey = String(req.get("Idempotency-Key") || req.body.idempotencyKey || "").trim();
-        if (idempotencyKey) {
-          const existing = await JournalVoucher.findOne(tenant(req, { idempotencyKey })).session(session);
-          if (existing) { saved = existing; return; }
-        }
-        const last = await JournalVoucher.findOne(tenant(req)).sort({ vNo: -1 }).session(session).lean();
+        const requested = normalizeJournalLines(req.body); validateJournalLines(requested);
+        payloadFingerprint = createHash("sha256").update(JSON.stringify([
+          String(req.body.vDate || ""), String(req.body.narration || req.body.narr || ""), String(req.body.reference || ""), gstMark(req.body.isGst),
+          requested.map((line) => [line.accountCode, line.accountName, line.debit, line.credit, line.narration]),
+        ])).digest("hex");
+        saved = await savedEarlier(session); replayed = Boolean(saved);
+        if (replayed) return;
+        requireVoucherDate(req.body.vDate);
+        await requireOpenVoucherPeriod(req, [String(req.body.vDate)], session, "journal voucher");
+        const lines = await withLedgerCodes(req, requested, session);
+        const numbers = firmVoucherNumbers(JournalVoucher, "vNo", req.auth, {}, session);
+        const counter = { documentType: "JOURNAL_VOUCHER", documentDate: req.body.vDate };
+        const minimumValue = await numbers.lastAutomatic();
         const importedVNo = number(req.body.vNo);
-        const vNo = req.body._desktopImport === true && importedVNo > 0
-          ? importedVNo
-          : await nextDocumentNumber({ distributorId: req.auth.distributorId, firmId: req.auth.firmId, documentType: "JOURNAL_VOUCHER", documentDate: req.body.vDate, session, minimumValue: number(last?.vNo) });
-        [saved] = await JournalVoucher.create([{ distributorId: req.auth.distributorId, firmId: req.auth.firmId, vDate: String(req.body.vDate), vNo, narration: String(req.body.narration || req.body.narr || ""), reference: String(req.body.reference || ""), lines, idempotencyKey }], { session });
+        const { number: vNo, manualNumber } = req.body._desktopImport === true
+          ? { number: importedVNo > 0 ? importedVNo : await nextDocumentNumber({ distributorId: req.auth.distributorId, firmId: req.auth.firmId, ...counter, session, minimumValue }) }
+          : await assignVoucherNumber(req.auth, { voucher: "journal voucher", value: req.body.vNo, counter, takenFrom: numbers.takenFrom, minimumValue, session });
+        [saved] = await JournalVoucher.create([{ distributorId: req.auth.distributorId, firmId: req.auth.firmId, vDate: String(req.body.vDate), vNo, manualNumber, narration: String(req.body.narration || req.body.narr || ""), reference: String(req.body.reference || ""), isGst: gstMark(req.body.isGst), lines, idempotencyKey, payloadFingerprint }], { session });
         await postBalancedJournal({ distributorId: req.auth.distributorId, firmId: req.auth.firmId, sourceType: "JOURNAL_VOUCHER", sourceId: String(saved._id), documentNo: String(vNo), documentDate: saved.vDate, createdBy: req.auth.userId, lines }, session);
         await writeAuditEvent(req, { entityType: "JOURNAL_VOUCHER", entityId: String(saved._id), action: "CREATE", after: saved.toObject() }, session);
       });
-      res.status(201).json({ success: true, data: saved });
-    } catch (error) { res.status(error.statusCode || (error.code === 11000 ? 409 : 500)).json({ success: false, message: error.message }); }
+      res.status(replayed ? 200 : 201).json({ success: true, ...(replayed ? { idempotent: true } : {}), data: saved });
+    } catch (caught) {
+      let error = caught;
+      // A repeated click that lost the race to the first one gets the saved voucher.
+      if (error.code === 11000) {
+        try {
+          const saved = await savedEarlier();
+          if (saved) return res.json({ success: true, idempotent: true, data: saved });
+        } catch (conflict) { error = conflict; }
+      }
+      res.status(error.statusCode || (error.code === 11000 ? 409 : 500)).json({ success: false, message: error.statusCode ? error.message : "The Journal Voucher could not be saved. Please try again." }); }
     finally { await session.endSession(); }
   });
   router.put("/journal-voucher/:id", securityRouter.authorizeRequest("TRANSACTIONS", "JOURNAL_VOUCHER", "edit"), async (req, res) => {
     const session = await mongoose.startSession();
     try {
       let saved;
+      requireVoucherId(req.params.id, "journal voucher");
       await session.withTransaction(async () => {
         const voucher = await JournalVoucher.findOne(tenant(req, { _id: req.params.id, status: "POSTED" })).session(session);
         if (!voucher) throw Object.assign(new Error("Journal Voucher not found."), { statusCode: 404 });
-        const before = voucher.toObject(), lines = normalizeJournalLines(req.body); validateJournalLines(lines);
-        await reverseSourceJournal({ distributorId: req.auth.distributorId, firmId: req.auth.firmId, sourceType: "JOURNAL_VOUCHER", sourceId: String(voucher._id), createdBy: req.auth.userId, documentDate: req.body.vDate || voucher.vDate, reason: req.body.reason || "Journal edit reversal", requirePostedJournal: true }, session);
+        requireCurrentVersion(req.body, voucher, "journal voucher");
+        const before = voucher.toObject(), requested = normalizeJournalLines(req.body); validateJournalLines(requested);
+        if (req.body.vDate) requireVoucherDate(req.body.vDate);
+        await requireOpenVoucherPeriod(req, [voucher.vDate, String(req.body.vDate || voucher.vDate)], session, "journal voucher");
+        const lines = await withLedgerCodes(req, requested, session, (voucher.lines || []).map((line) => line.accountCode));
+        await reverseSourceJournal({ distributorId: req.auth.distributorId, firmId: req.auth.firmId, sourceType: "JOURNAL_VOUCHER", sourceId: String(voucher._id), createdBy: req.auth.userId, documentDate: before.vDate, reason: req.body.reason || "Journal edit reversal", requirePostedJournal: true }, session);
         voucher.editHistory.push({ changedAt: new Date(), changedBy: req.auth.userId, reason: String(req.body.reason || "Corrected"), snapshot: before });
         voucher.vDate = String(req.body.vDate || voucher.vDate); voucher.narration = String(req.body.narration || req.body.narr || ""); voucher.reference = String(req.body.reference || ""); voucher.lines = lines;
+        if (req.body.isGst !== undefined) voucher.isGst = gstMark(req.body.isGst);
         saved = await voucher.save({ session });
         await postBalancedJournal({ distributorId: req.auth.distributorId, firmId: req.auth.firmId, sourceType: "JOURNAL_VOUCHER", sourceId: String(voucher._id), documentNo: String(voucher.vNo), documentDate: voucher.vDate, createdBy: req.auth.userId, lines }, session);
         await writeAuditEvent(req, { entityType: "JOURNAL_VOUCHER", entityId: String(voucher._id), action: "EDIT_REPOST", before, after: saved.toObject() }, session);
       });
       res.json({ success: true, data: saved });
-    } catch (error) { res.status(error.statusCode || 500).json({ success: false, message: error.message }); }
+    } catch (error) { res.status(error.statusCode || 500).json({ success: false, message: error.statusCode ? error.message : "The Journal Voucher could not be saved. Please try again." }); }
     finally { await session.endSession(); }
   });
   router.delete("/journal-voucher/:id", securityRouter.authorizeRequest("TRANSACTIONS", "JOURNAL_VOUCHER", "delete"), async (req, res) => {
     const session = await mongoose.startSession();
     try {
+      requireVoucherId(req.params.id, "journal voucher");
       await session.withTransaction(async () => {
         const voucher = await JournalVoucher.findOne(tenant(req, { _id: req.params.id, status: "POSTED" })).session(session);
         if (!voucher) throw Object.assign(new Error("Journal Voucher not found or already cancelled."), { statusCode: 404 });
+        await requireOpenVoucherPeriod(req, [voucher.vDate], session, "journal voucher");
         const before = voucher.toObject();
-        await reverseSourceJournal({ distributorId: req.auth.distributorId, firmId: req.auth.firmId, sourceType: "JOURNAL_VOUCHER", sourceId: String(voucher._id), createdBy: req.auth.userId, documentDate: voucher.vDate, reason: req.body.reason || "Journal cancellation", requirePostedJournal: true }, session);
-        voucher.status = "REVERSED"; voucher.reversedAt = new Date(); voucher.reversedBy = req.auth.userId; voucher.reversalReason = String(req.body.reason || "Cancelled"); await voucher.save({ session });
+        await reverseSourceJournal({ distributorId: req.auth.distributorId, firmId: req.auth.firmId, sourceType: "JOURNAL_VOUCHER", sourceId: String(voucher._id), createdBy: req.auth.userId, documentDate: voucher.vDate, reason: req.body?.reason || "Journal cancellation", requirePostedJournal: true }, session);
+        voucher.status = "REVERSED"; voucher.reversedAt = new Date(); voucher.reversedBy = req.auth.userId; voucher.reversalReason = String(req.body?.reason || "Cancelled"); await voucher.save({ session });
         await writeAuditEvent(req, { entityType: "JOURNAL_VOUCHER", entityId: String(voucher._id), action: "REVERSE", reason: voucher.reversalReason, before, after: voucher.toObject() }, session);
       });
       res.json({ success: true, message: "Journal Voucher cancelled and reversed." });
-    } catch (error) { res.status(error.statusCode || 500).json({ success: false, message: error.message }); }
+    } catch (error) { res.status(error.statusCode || 500).json({ success: false, message: error.statusCode ? error.message : "The Journal Voucher could not be saved. Please try again." }); }
     finally { await session.endSession(); }
   });
 
@@ -538,21 +665,20 @@ export default function createP0FeaturesRouter(securityRouter) {
       const reportFromDate = ["trial-balance", "balance-sheet"].includes(report) ? "" : String(req.query.fromDate || "");
       const dateError = reportDateRangeError(reportFromDate, String(req.query.toDate || ""));
       if (dateError) return res.status(400).json({ success: false, message: dateError });
+      const chartAccounts = await ChartAccount.find(tenant(req)).lean();
+      const identity = await loadLedgerIdentity(req.auth, chartAccounts);
       let rows;
       if (["trial-balance", "balance-sheet"].includes(report)) {
         const query = { ...req.query, fromDate: "" };
-        rows = await financialRows({ auth: req.auth, query });
+        rows = await financialRows({ auth: req.auth, query }, false, identity);
       } else {
-        rows = await financialRows(req, ["general-ledger", "party-ledger"].includes(report));
+        rows = await financialRows(req, ["general-ledger", "party-ledger"].includes(report), identity);
       }
-      const account = String(req.query.account || "").trim().toLowerCase();
-      if (account) rows = rows.filter((row) => String(row.accountCode || "").toLowerCase().includes(account));
 
       let accountMappings = new Map();
       if (classifiedReports.includes(report)) {
         const codes = [...new Set(rows.map((row) => row.accountCode))];
-        const mappings = await ChartAccount.find(tenant(req, { accountCode: { $in: codes } })).lean();
-        accountMappings = new Map(mappings.map((mapping) => [mapping.accountCode, mapping]));
+        accountMappings = new Map(codes.map((code) => [code, chartMappingFor(identity, chartAccounts, code)]).filter(([, mapping]) => mapping));
         const unmappedAccounts = codes.filter((code) => !accountMappings.has(code));
         if (unmappedAccounts.length) {
           return res.status(409).json({
@@ -772,9 +898,9 @@ export default function createP0FeaturesRouter(securityRouter) {
           ...scope, isActive: { $ne: false }, ...dateQuery("receiptDate"),
         }).sort({ receiptDate: 1, rno: 1 }).lean() : [];
         return respond(receipts.filter((receipt) =>
-          matchesText([receipt.partyId, receipt.partyName, receipt.receiptSeries, receipt.rno], accountFilter)
+          matchesText([receipt.partyId, receipt.partyName, receiptVoucherSeries(receipt), receipt.rno], accountFilter)
         ).map((receipt) => ({
-          Date: receipt.receiptDate || "", Receipt: [receipt.receiptSeries, receipt.rno].filter(Boolean).join("-"),
+          Date: receipt.receiptDate || "", Receipt: [receiptVoucherSeries(receipt), receipt.rno].filter(Boolean).join("-"),
           Customer: receipt.partyName || "", Amount: number(receipt.receiptAmount),
           Mode: receipt.bankCashName || receipt.bankCash || "", ChequeNo: receipt.chequeNo || "",
           ChequeDate: receipt.chequeDate || "", Load: [receipt.loadSeries, receipt.loadNo].filter(Boolean).join("-"),
@@ -807,20 +933,20 @@ export default function createP0FeaturesRouter(securityRouter) {
         }).sort({ receiptDate: 1, rno: 1 }).lean() : [];
         const rows = [];
         receipts.filter((receipt) =>
-          matchesText([receipt.partyId, receipt.partyName, receipt.receiptSeries, receipt.rno], accountFilter)
+          matchesText([receipt.partyId, receipt.partyName, receiptVoucherSeries(receipt), receipt.rno], accountFilter)
         ).forEach((receipt) => {
           const allocations = Array.isArray(receipt.receiptBills) ? receipt.receiptBills : [];
           const applied = allocations.reduce((sum, item) =>
             sum + (number(item.appliedAmount) || number(item.nowAdjust)) + number(item.discAmt), 0);
           allocations.forEach((item) => rows.push({
-            Date: receipt.receiptDate || "", Receipt: [receipt.receiptSeries, receipt.rno].filter(Boolean).join("-"),
+            Date: receipt.receiptDate || "", Receipt: [receiptVoucherSeries(receipt), receipt.rno].filter(Boolean).join("-"),
             Customer: receipt.partyName || "", Bill: [item.trnSeries, item.trnNo].filter(Boolean).join("-"),
             BillDate: item.trnDate || "", Applied: number(item.appliedAmount) || number(item.nowAdjust),
             Discount: number(item.discAmt), Unallocated: 0, AllocationStatus: "Allocated",
           }));
           const unallocated = Math.max(0, number(receipt.receiptAmount) - applied);
           if (unallocated > 0) rows.push({
-            Date: receipt.receiptDate || "", Receipt: [receipt.receiptSeries, receipt.rno].filter(Boolean).join("-"),
+            Date: receipt.receiptDate || "", Receipt: [receiptVoucherSeries(receipt), receipt.rno].filter(Boolean).join("-"),
             Customer: receipt.partyName || "", Bill: "", Applied: 0, Discount: 0,
             Unallocated: unallocated, AllocationStatus: "Unallocated",
           });
@@ -942,7 +1068,7 @@ export default function createP0FeaturesRouter(securityRouter) {
           ],
         }).lean() : null;
         const accountCode = text(exactAccount?.accountCode || accountSearch);
-        const ledgerRows = (await financialRows({ auth: req.auth, query: { ...req.query, account: accountCode } }, true))
+        const ledgerRows = (await financialRows({ auth: req.auth, query: { ...req.query, account: accountCode } }, true, await loadLedgerIdentity(req.auth)))
           .filter((row) => text(row.accountCode).toLowerCase() === accountCode.toLowerCase())
           .sort((a, b) => String(a.date).localeCompare(String(b.date)));
         let runningBalance = 0;

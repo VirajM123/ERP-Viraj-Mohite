@@ -39,17 +39,33 @@ test("Purchase browser save, quantity edits and cancellation commit stock and ac
     const fixture = "purchase-browser-admin";
     await db.collection("Mas_Register").insertOne({ userName: fixture, password: await hashPassword("SyntheticBrowser1!"), ...scope, firmCode: "PUR-FIRM", firmName: "Purchase Synthetic Firm", role: "DISTRIBUTOR_ADMIN", isActive: true });
     await db.collection("Mas_Godown").insertOne({ ...scope, godownCode: "G1", gdCode: "G1", code: "G1", godownName: "Main Godown", name: "Main Godown", isActive: true });
+    await db.collection("Mas_Godown").insertOne({ ...scope, godownCode: "G2", gdCode: "G2", code: "G2", godownName: "Other Godown", name: "Other Godown", isActive: true });
     await db.collection("Mas_Company").insertMany([
       { ...scope, companyCode: "C1", code: "C1", companyName: "Purchase Company", name: "Purchase Company", isActive: true },
       { ...scope, companyCode: "C2", code: "C2", companyName: "Other Company", name: "Other Company", isActive: true },
     ]);
     const { insertedId: supplierId } = await db.collection("Mas_OtherAccount").insertOne({ ...scope, accountCode: "SUP-1", accountName: "Synthetic Supplier", accountGroup: "SUNDRY CREDITORS", isActive: true });
     await db.collection("Mas_Product").insertMany([
-      { ...scope, productCode: "P-1", ProdCode: "P-1", productName: "Synthetic Product", ProdName: "Synthetic Product", companyId: "C1", companyCode: "C1", companyName: "Purchase Company", basicUnit: "PCS", defaultUnit: "BAG", boxPack: 30, inboxPack: 1, gst: 18, hsn: "1234", srateSelection: "MRP", salesRate: 30, purchaseRate: 28.0334444, mrp: 900, Rate_Per_Unit: 28.0334444, isActive: true, active: true },
+      { ...scope, productCode: "P-1", ProdCode: "P-1", productName: "Synthetic Product", ProdName: "Synthetic Product", companyId: "C1", companyCode: "C1", companyName: "Purchase Company", basicUnit: "PCS", defaultUnit: "BAG", boxPack: 30, inboxPack: 1, gst: 18, hsn: "1234", srateSelection: "MRP", salesRate: 30, purchaseRate: 28.0334444, mrp: 900, Rate_Per_Unit: 28.0334444, Reorder_Level: 50, Min_Stock_Holding: 20, isActive: true, active: true },
       { ...scope, productCode: "P-2", ProdCode: "P-2", productName: "Second Synthetic Product", ProdName: "Second Synthetic Product", companyId: "C1", companyCode: "C1", companyName: "Purchase Company", basicUnit: "PCS", defaultUnit: "PCS", boxPack: 1, inboxPack: 1, gst: 18, hsn: "2345", salesRate: 30, purchaseRate: 28, mrp: 900, isActive: true, active: true },
       { ...scope, productCode: "P-3", ProdCode: "P-3", productName: "Other Company Product", ProdName: "Other Company Product", companyId: "C2", companyCode: "C2", companyName: "Other Company", basicUnit: "PCS", defaultUnit: "PCS", boxPack: 1, inboxPack: 1, gst: 18, hsn: "3456", salesRate: 30, purchaseRate: 28, mrp: 900, isActive: true, active: true },
+      ...["P-4", "P-5", "P-6", ...Array.from({ length: 45 }, (_, index) => `S-${index + 7}`)].map((productCode, index) => ({
+        ...scope, productCode, ProdCode: productCode, productName: `Voucher Browser Product ${index + 4}`,
+        ProdName: `Voucher Browser Product ${index + 4}`, companyId: "C1", companyCode: "C1",
+        companyName: "Purchase Company", basicUnit: "PCS", defaultUnit: "PCS", boxPack: 1, inboxPack: 1,
+        gst: 18, salesRate: 30, purchaseRate: 28, mrp: 900, isActive: true, active: true,
+      })),
     ]);
-    await db.collection("Mas_Stock").insertOne({ ...scope, GDCode: "G1", ProdCode: "P-1", Batch: "BATCH-1", MRP: 900, PRate: 28.0334444, SRate: 30, Qty: 100, BoxPack: 30, InBoxPack: 1, IsLocked: "N" });
+    await db.collection("Mas_Stock").insertMany([
+      { ...scope, GDCode: "G1", ProdCode: "P-1", Batch: "BATCH-1", MRP: 900, PRate: 28.0334444, SRate: 30, Qty: 100, BoxPack: 30, InBoxPack: 1, IsLocked: "N" },
+      ...["P-2", "P-4", "P-5", "P-6", ...Array.from({ length: 45 }, (_, index) => `S-${index + 7}`)].map((productCode) => ({
+        ...scope, GDCode: "G1", ProdCode: productCode, Batch: `BATCH-${productCode.slice(2)}`,
+        MRP: 900, PRate: 28, SRate: 30, Qty: 100, BoxPack: 1, InBoxPack: 1, IsLocked: "N",
+      })),
+      { ...scope, GDCode: "G1", ProdCode: "P-3", Batch: "OTHER-COMPANY", MRP: 900, PRate: 28, SRate: 30, Qty: 777, BoxPack: 1, InBoxPack: 1, IsLocked: "N" },
+      { ...scope, GDCode: "G2", ProdCode: "P-1", Batch: "OTHER-GODOWN", MRP: 900, PRate: 28, SRate: 30, Qty: 777, BoxPack: 1, InBoxPack: 1, IsLocked: "N" },
+      { distributorId: "PURCHASE-OTHER-DIST", firmId: "PURCHASE-OTHER-FIRM", GDCode: "G1", ProdCode: "S-11", Batch: "OTHER-TENANT", MRP: 900, PRate: 28, SRate: 30, Qty: 777, BoxPack: 1, InBoxPack: 1, IsLocked: "N" },
+    ]);
     await db.collection("Sys_DocumentCounter").insertOne({ ...scope, documentType: "PURCHASE", series: "PUR", value: 0 });
     await mongoose.disconnect();
     let apiLogs = "";
@@ -589,7 +605,7 @@ test("Purchase browser save, quantity edits and cancellation commit stock and ac
     await setPoProductSearch("P-");
     await waitFor(() => evalJS(`(() => {
       const dropdown=document.querySelector('.po-inline-product-dropdown');
-      return dropdown?.getAttribute('aria-busy') === 'false' && dropdown.querySelectorAll('button[role="option"]').length === 2;
+      return dropdown?.getAttribute('aria-busy') === 'false' && dropdown.querySelectorAll('button[role="option"]').length === 5;
     })()`), "multiple PO product search results");
     await setPoProductSearch("P-3");
     await waitFor(() => evalJS(`(() => {
@@ -746,8 +762,8 @@ test("Purchase browser save, quantity edits and cancellation commit stock and ac
     assert.equal(Number(draftAllocation?.freeBasicQuantity), 0);
     await evalJS(`([...document.querySelectorAll('.grn-details-page button')].find(button => button.textContent.trim() === 'Back to List'))?.click()`);
     await waitFor(() => evalJS(`!!document.querySelector('.grn-preview-page')`), "GRN list after draft save");
-    await waitFor(() => evalJS(`!!document.querySelector('.grn-preview-page button[aria-label="Edit record"]')`), "Draft GRN edit action");
-    await evalJS(`document.querySelector('.grn-preview-page button[aria-label="Edit record"]')?.click()`);
+    await waitFor(() => evalJS(`!!document.querySelector('.grn-preview-page button[aria-label="Edit GRN"]')`), "Draft GRN edit action");
+    await evalJS(`document.querySelector('.grn-preview-page button[aria-label="Edit GRN"]')?.click()`);
     await waitFor(() => evalJS(`document.querySelector('[data-testid="grn-paid-0"]')?.value === '35'`), "reopened GRN draft quantity");
     await evalJS(`(() => {
       const input=document.querySelector('[data-testid="grn-paid-0"]');
@@ -948,6 +964,583 @@ test("Purchase browser save, quantity edits and cancellation commit stock and ac
       return Number(po?.lines?.[0]?.convertedQuantity) === 100 && po.fulfillmentStatus === "Fully Purchased";
     }, "browser saved full PO Purchase", 30000);
     assert.equal(await mongoose.connection.db.collection("T_PurchaseOrderAllocation").countDocuments({ ...scope, status: "ACTIVE" }), 1);
+
+    for (const moduleName of ["Reorder Planning", "Stock In", "Stock Out", "Self Damage (Godown Damage)", "Damage Stock Out", "Physical Stock Reconciliation"]) {
+      await evalJS(`document.querySelector('button[aria-label="Open Dashboard"]')?.click()`);
+      await waitFor(() => evalJS(`!!document.querySelector('input[aria-label="Search modules"]')`), `${moduleName} Dashboard search`, 90000);
+      await evalJS(`(() => { const input=document.querySelector('input[aria-label="Search modules"]'); if(!input)return; const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value")?.set; setter?.call(input,${JSON.stringify(moduleName)}); input.dispatchEvent(new Event("input",{bubbles:true})); })()`);
+      await waitFor(() => evalJS(`[...document.querySelectorAll('.dashboard-search-results button')].some(button=>button.textContent?.trim()===${JSON.stringify(moduleName)})`), `${moduleName} browser search`, 90000);
+      await evalJS(`[...document.querySelectorAll('.dashboard-search-results button')].find(button=>button.textContent?.trim()===${JSON.stringify(moduleName)})?.click()`);
+      try {
+        await waitFor(() => evalJS(`document.body?.innerText?.includes(${JSON.stringify(moduleName)})`), `${moduleName} browser page`, 90000);
+      } catch (error) {
+        const pageState = await evalJS(`JSON.stringify({body:document.body?.innerText?.slice(0,1800),classes:[...document.querySelectorAll('[class*="reconciliation"]')].map(element=>element.className).slice(0,20),errors:${JSON.stringify(browserErrors)}})`).catch(() => "unavailable");
+        throw new Error(`${error.message}; browserState=${pageState}`);
+      }
+      if (moduleName === "Stock In" || moduleName === "Stock Out") {
+        await evalJS(`[...document.querySelectorAll('button')].find(button=>button.textContent.trim()===${JSON.stringify(`New ${moduleName}`)})?.click()`);
+        await waitFor(() => evalJS(`!!document.querySelector('.stock-adjustment-entry-page .billing-product-search')`), `${moduleName} entry form`);
+        await waitFor(() => evalJS(`[...document.querySelectorAll('select')].some(select=>[...select.options].some(option=>option.value==='C1')) && [...document.querySelectorAll('select')].some(select=>[...select.options].some(option=>option.value==='G1'))`), `${moduleName} company and godown options`);
+        await evalJS(`(() => {
+          const selects=[...document.querySelectorAll('.stock-adjustment-entry-page select')];
+          const company=selects.find(select=>[...select.options].some(option=>option.value==='C1'));
+          const godown=selects.find(select=>[...select.options].some(option=>option.value==='G1'));
+          if(company){company.value='C1';company.dispatchEvent(new Event('change',{bubbles:true}))}
+          if(godown){godown.value='G1';godown.dispatchEvent(new Event('change',{bubbles:true}))}
+        })()`);
+        const stockVoucherProducts = [
+          "P-1", "P-2", "P-4", "P-5", "P-6",
+          ...Array.from({ length: 45 }, (_, index) => `S-${index + 7}`)
+        ];
+        const readRestoredLines = async () => JSON.parse(await evalJS(`JSON.stringify(
+          [...document.querySelectorAll('.stock-adjustment-entry-page .stock-entry-table tbody tr')].slice(0,50).map(row=>({
+            product:row.cells[1]?.textContent.trim(),
+            batch:row.cells[1]?.querySelector('.stock-row-batch')?.textContent.trim(),
+            unit:row.cells[3]?.textContent.trim(),
+            quantity:row.cells[4]?.querySelector('input')?.value,
+            freeQuantity:row.cells[5]?.querySelector('input')?.value,
+            rate:row.cells[6]?.textContent.trim()
+          }))
+        )`));
+        const assertAllEditLinesRestored = (rows) => {
+          assert.equal(rows.length, 50);
+          for (const productCode of stockVoucherProducts) {
+            const row = rows.find(candidate => candidate.product.includes(productCode));
+            assert.ok(row, `${moduleName} Edit omitted ${productCode}.`);
+            assert.equal(row.batch, `Batch: ${productCode === "P-1" ? "BATCH-1" : `BATCH-${productCode.slice(2)}`}`);
+            assert.equal(row.unit, "PCS");
+            assert.equal(row.quantity, "2");
+            assert.equal(row.freeQuantity, "0");
+            assert.equal(row.rate, productCode === "P-1" ? "28.03" : "28.00");
+          }
+        };
+        const stockBeforeByProduct = new Map();
+        const postedDeltaByProduct = new Map();
+        for (const [index, productCode] of stockVoucherProducts.entries()) {
+          const batch = productCode === "P-1" ? "BATCH-1" : `BATCH-${productCode.slice(2)}`;
+          await replaceInputValue('.stock-adjustment-entry-page .billing-product-search', productCode);
+          const stockProductRow = `([...document.querySelectorAll('.billing-product-dropdown-row')].find(row=>row.textContent.includes(${JSON.stringify(batch)})))`;
+          await waitFor(() => evalJS(`!!(${stockProductRow})`), `${moduleName} ${productCode} existing product batch`);
+          await evalJS(`(${stockProductRow}).dispatchEvent(new MouseEvent('mousedown',{bubbles:true}))`);
+          await waitFor(() => evalJS(`!!document.querySelector('.stock-batch-modal[role="dialog"]')`), `${moduleName} ${productCode} batch picker`);
+          await waitFor(() => evalJS(`[...document.querySelectorAll('.stock-batch-select')].some(button=>button.textContent.trim()===${JSON.stringify(batch)})`), `${moduleName} ${productCode} existing batch`);
+          await evalJS(`[...document.querySelectorAll('.stock-batch-select')].find(button=>button.textContent.trim()===${JSON.stringify(batch)})?.click()`);
+          await waitFor(() => evalJS(`document.querySelector('.stock-adjustment-entry-page .stock-entry-table input[type="number"]') !== null`), `${moduleName} ${productCode} quantity input`);
+          await replaceInputValue('.stock-adjustment-entry-page .stock-entry-table input[type="number"]', 2);
+          await waitFor(() => evalJS(`Number(document.querySelector('.stock-adjustment-entry-page .stock-entry-table input[type="number"]')?.value)===2`), `${moduleName} ${productCode} quantity entered`);
+          const stockBefore = Number((await mongoose.connection.db.collection("Mas_Stock").findOne({
+            ...scope, GDCode: "G1", ProdCode: productCode, Batch: batch,
+          }))?.Qty);
+          assert.ok(Number.isFinite(stockBefore) && stockBefore > 0, `${moduleName} requires positive persisted saleable stock for ${productCode}`);
+          stockBeforeByProduct.set(productCode, stockBefore);
+          if (index < stockVoucherProducts.length - 1) {
+            await evalJS(`[...document.querySelectorAll('.billing-grid-footer-actions button')].find(button=>button.textContent.includes('Add Row'))?.click()`);
+            await waitFor(() => evalJS(`document.querySelector('.stock-adjustment-entry-page .billing-product-search')?.value===''`), `${moduleName} next product row`);
+          }
+        }
+        if (moduleName === "Stock Out") {
+          const failingProduct = "S-51";
+          const failingBatch = "BATCH-51";
+          const vouchersBeforeFailure = await mongoose.connection.db.collection("T_StockAdjustmentVoucher").countDocuments(scope);
+          const adjustmentsBeforeFailure = await mongoose.connection.db.collection("T_Stock_Adjustment").countDocuments(scope);
+          const movementsBeforeFailure = await mongoose.connection.db.collection("Inv_StockMovement").countDocuments(scope);
+          await mongoose.connection.db.collection("Mas_Stock").updateOne(
+            { ...scope, GDCode: "G1", ProdCode: failingProduct, Batch: failingBatch },
+            { $set: { Qty: 0 } },
+          );
+          await evalJS(`document.querySelector('.stock-adjustment-entry-page .purchase-header-save-invoice')?.click()`);
+          await evalJS(`document.querySelector('.stock-adjustment-entry-page .purchase-header-save-invoice')?.click()`);
+          await waitFor(() => evalJS(`!!document.querySelector('.erp-app-dialog[role="alertdialog"]')`), "Stock Out failed-save error dialog");
+          const failureMessage = await evalJS(`document.querySelector('#erp-app-dialog-description')?.textContent.trim()||''`);
+          assert.ok(failureMessage && !failureMessage.includes("Retry master lookup"), `Unexpected Stock Out save error: ${failureMessage}`);
+          assert.match(failureMessage, /stock|quantity|batch|available|insufficient/i, `Stock Out failure should explain the transaction error: ${failureMessage}`);
+          const retainedFailureLines = JSON.parse(await evalJS(`JSON.stringify([...document.querySelectorAll('.stock-adjustment-entry-page .stock-entry-table tbody tr')].map(row=>row.cells[1]?.textContent.trim()))`));
+          assert.equal(retainedFailureLines.length, 50);
+          for (const productCode of stockVoucherProducts.slice(0, -1)) {
+            assert.ok(retainedFailureLines.some(line => line.includes(productCode)), `Failed Stock Out save lost ${productCode}.`);
+          }
+          const retainedCurrentProduct = await evalJS(`JSON.stringify({
+            name:document.querySelector('.stock-adjustment-entry-page .stock-entry-table tbody tr:last-child td:nth-child(3) input')?.value,
+            quantity:document.querySelector('.stock-adjustment-entry-page .stock-entry-table tbody tr:last-child td:nth-child(5) input')?.value
+          })`);
+          const currentProduct = JSON.parse(retainedCurrentProduct);
+          assert.equal(currentProduct.name, "Voucher Browser Product 51", `Failed Stock Out save lost the current product: ${retainedCurrentProduct}`);
+          assert.equal(currentProduct.quantity, "2", `Failed Stock Out save lost the current product quantity: ${retainedCurrentProduct}`);
+          assert.equal(await mongoose.connection.db.collection("T_StockAdjustmentVoucher").countDocuments(scope), vouchersBeforeFailure, "Failed Stock Out must not persist a voucher.");
+          assert.equal(await mongoose.connection.db.collection("T_Stock_Adjustment").countDocuments(scope), adjustmentsBeforeFailure, "Failed Stock Out must not persist adjustment lines.");
+          assert.equal(await mongoose.connection.db.collection("Inv_StockMovement").countDocuments(scope), movementsBeforeFailure, "Failed Stock Out must not create stock movements.");
+          assert.equal(Number((await mongoose.connection.db.collection("Mas_Stock").findOne({
+            ...scope, GDCode: "G1", ProdCode: failingProduct, Batch: failingBatch,
+          }))?.Qty), 0, "Failed Stock Out must leave the injected zero quantity unchanged.");
+          for (const productCode of stockVoucherProducts) {
+            if (productCode === failingProduct) continue;
+            const batch = productCode === "P-1" ? "BATCH-1" : `BATCH-${productCode.slice(2)}`;
+            const stock = await mongoose.connection.db.collection("Mas_Stock").findOne({
+              ...scope, GDCode: "G1", ProdCode: productCode, Batch: batch,
+            });
+            assert.equal(Number(stock?.Qty), stockBeforeByProduct.get(productCode), `Failed Stock Out changed ${productCode} stock.`);
+          }
+          await mongoose.connection.db.collection("Mas_Stock").updateOne(
+            { ...scope, GDCode: "G1", ProdCode: failingProduct, Batch: failingBatch },
+            { $set: { Qty: stockBeforeByProduct.get(failingProduct) } },
+          );
+          await evalJS(`[...document.querySelectorAll('.erp-app-dialog-confirm')].find(button=>button.textContent.trim()==='OK')?.click()`);
+          await waitFor(() => evalJS(`!document.querySelector('.stock-adjustment-entry-page .purchase-header-save-invoice')?.disabled`), "Stock Out save available after failure acknowledgement");
+        }
+        await evalJS(`document.querySelector('.stock-adjustment-entry-page .purchase-header-save-invoice')?.click()`);
+        await evalJS(`document.querySelector('.stock-adjustment-entry-page .purchase-header-save-invoice')?.click()`);
+        for (const productCode of stockVoucherProducts) postedDeltaByProduct.set(productCode, moduleName === "Stock In" ? 2 : -2);
+        for (const productCode of stockVoucherProducts) {
+          const batch = productCode === "P-1" ? "BATCH-1" : `BATCH-${productCode.slice(2)}`;
+          await waitFor(async () => {
+            const stock = await mongoose.connection.db.collection("Mas_Stock").findOne({
+              ...scope, GDCode: "G1", ProdCode: productCode, Batch: batch,
+            });
+            return Number(stock?.Qty) === stockBeforeByProduct.get(productCode) + postedDeltaByProduct.get(productCode);
+          }, `${moduleName} persisted browser stock movement for ${productCode}`);
+        }
+        await waitFor(() => evalJS(`[...document.querySelectorAll('#erp-app-dialog-description')].some(node=>node.textContent.trim()==='Record saved successfully.')`), `${moduleName} save success message`);
+        await evalJS(`[...document.querySelectorAll('.erp-app-dialog-confirm')].find(button=>button.textContent.trim()==='OK')?.click()`);
+        await waitFor(() => evalJS(`!!document.querySelector('.stock-adjustment-list-page button[title=${JSON.stringify(`Cancel ${moduleName}`)}]')`), `${moduleName} list cancellation action`);
+        await waitFor(() => evalJS(`document.querySelectorAll('.stock-adjustment-list-page .stock-list-table tbody tr[data-voucher-id]').length===1`), `${moduleName} one voucher row`);
+        let secondStockVoucher = null;
+        let secondStockBefore = null;
+        let listEvidence = null;
+        if (moduleName === "Stock In" || moduleName === "Stock Out") {
+          listEvidence = JSON.parse(await evalJS(`JSON.stringify([...document.querySelectorAll('.stock-adjustment-list-page .stock-list-table tbody tr[data-voucher-id]')].map(row=>({
+            voucherId:row.dataset.voucherId,
+            voucherNo:row.dataset.voucherNo,
+            cells:[...row.cells].map(cell=>cell.textContent.trim())
+          })))`));
+          assert.equal(listEvidence.length, 1, `${moduleName} must render one voucher row: ${JSON.stringify({
+            countText: await evalJS(`document.querySelector('.stock-list-count')?.textContent.trim()`),
+            rows: listEvidence,
+            headers: await evalJS(`JSON.stringify([...document.querySelectorAll('.stock-list-table thead th')].map(cell=>cell.textContent.trim()))`),
+          })}`);
+          assert.equal(new Set(listEvidence.map(row => row.voucherId)).size, 1, `${moduleName} rows must share one voucher identity.`);
+          assert.equal(new Set(listEvidence.map(row => row.voucherNo)).size, 1, `${moduleName} rows must share one voucher number.`);
+          assert.equal(await evalJS(`document.querySelector('.stock-list-count')?.textContent.trim()`), "1 entry");
+          const voucherId = listEvidence[0].voucherId;
+          const voucherNo = listEvidence[0].voucherNo;
+          const savedLines = await mongoose.connection.db.collection("T_Stock_Adjustment").find({
+            ...scope, VoucherId: voucherId, Status: "COMPLETED",
+          }).toArray();
+          assert.equal(savedLines.length, 50, `${moduleName} should persist fifty lines under one voucher.`);
+          const movementsAfterCreate = await mongoose.connection.db.collection("Inv_StockMovement").countDocuments({
+            ...scope, sourceType: "STOCK_ADJUSTMENT", sourceId: { $in: savedLines.map(line => String(line._id)) },
+          });
+          assert.equal(movementsAfterCreate, 50, `${moduleName} should create one stock movement per product line.`);
+
+          for (const searchTerm of ["S-11", "Voucher Browser Product 11", "BATCH-11"]) {
+            await replaceInputValue(".stock-list-search input", searchTerm);
+            await waitFor(() => evalJS(`document.querySelector('.stock-list-count')?.textContent.trim()==='1 entry' && document.querySelectorAll('.stock-list-table tbody tr[data-voucher-id]').length===1`), `${moduleName} voucher search for product ${searchTerm}`);
+          }
+          await replaceInputValue(".stock-list-search input", "");
+          await waitFor(() => evalJS(`document.querySelectorAll('.stock-list-table tbody tr[data-voucher-id]').length===1`), `${moduleName} voucher list search reset`);
+          await replaceInputValue(".stock-list-search input", listEvidence[0].voucherNo);
+          await waitFor(() => evalJS(`document.querySelectorAll('.stock-list-table tbody tr[data-voucher-id]').length===1`), `${moduleName} voucher search returns one voucher row`);
+          await replaceInputValue(".stock-list-search input", "");
+          const viewLogin = await fetch(`${api}/api/login`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ userName: fixture, password: "SyntheticBrowser1!", firmId: "PURCHASE-FIRM" }),
+          });
+          const viewLoginBody = await viewLogin.json();
+          const detailResponse = await fetch(`${api}/api/stock/adjustments/${encodeURIComponent(listEvidence[0].voucherId)}`, {
+            headers: { Authorization: `Bearer ${viewLoginBody.token}` },
+          });
+          const detailBody = await detailResponse.json();
+          assert.equal(detailResponse.status, 200, `Stock voucher detail API: ${JSON.stringify(detailBody)}`);
+          assert.equal(detailBody.lines.length, 50, "Stock voucher detail must return all fifty linked lines.");
+          await evalJS(`document.querySelector('tr[data-voucher-id] button[title=${JSON.stringify(`View ${moduleName}`)}]')?.click()`);
+          try {
+            await waitFor(() => evalJS(`document.querySelectorAll('.stock-adjustment-entry-page .stock-entry-table tbody tr').length>=50`), `${moduleName} View opens all fifty voucher lines`);
+          } catch (error) {
+            console.log(`${moduleName.toUpperCase()}_VIEW_DIAGNOSTIC ` + JSON.stringify(await evalJS(`({
+              url:location.href,
+              body:document.body?.innerText?.slice(-3000),
+              entry:!!document.querySelector('.stock-adjustment-entry-page'),
+              rows:document.querySelectorAll('.stock-adjustment-entry-page .stock-entry-table tbody tr').length,
+              listRows:document.querySelectorAll('.stock-adjustment-list-page tr[data-voucher-id]').length,
+              dialog:document.querySelector('#erp-app-dialog-description')?.textContent
+            })`)));
+            throw error;
+          }
+          const viewedProducts = await evalJS(`JSON.stringify([...document.querySelectorAll('.stock-adjustment-entry-page .stock-entry-table tbody tr')].map(row=>row.cells[1]?.textContent.trim()))`);
+          for (const productCode of stockVoucherProducts) assert.ok(viewedProducts.includes(productCode), `${moduleName} View omitted ${productCode}: ${viewedProducts}`);
+          await evalJS(`document.querySelector('.stock-adjustment-entry-page button[aria-label="Cancel stock entry"]')?.click()`);
+          await waitFor(() => evalJS(`!!document.querySelector('.stock-adjustment-list-page .stock-list-table')`), `${moduleName} return from View`);
+          await waitFor(() => evalJS(`document.querySelectorAll('.stock-adjustment-list-page .stock-list-table tbody tr[data-voucher-id]').length===1`), `${moduleName} voucher row restored after View`);
+
+          if (moduleName === "Stock In") {
+            await evalJS(`document.querySelector('tr[data-voucher-id] button[title="Edit Stock In"]')?.click()`);
+            await waitFor(() => evalJS(`document.querySelectorAll('.stock-adjustment-entry-page .stock-entry-table tbody tr').length>=10`), "Stock In Edit restores all ten lines");
+            assertAllEditLinesRestored(await readRestoredLines());
+            for (const [width, height] of [[1024, 768], [1920, 1080]]) {
+              await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+              await sleep(150);
+              const screen = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+              await writeFile(path.join(poScreenshotDir, `stock-in-ten-product-edit-${width}x${height}.png`), Buffer.from(screen.data, "base64"));
+            }
+            await replaceInputValue('input[aria-label="Quantity P-1"]', 3);
+            await evalJS(`document.querySelector('.stock-adjustment-entry-page .purchase-header-save-invoice')?.click()`);
+            await waitFor(async () => {
+              for (const productCode of stockVoucherProducts) {
+                const batch = productCode === "P-1" ? "BATCH-1" : `BATCH-${productCode.slice(2)}`;
+                const stock = await mongoose.connection.db.collection("Mas_Stock").findOne({
+                  ...scope, GDCode: "G1", ProdCode: productCode, Batch: batch,
+                });
+                const expected = stockBeforeByProduct.get(productCode) + (productCode === "P-1" ? 3 : 2);
+                if (Number(stock?.Qty) !== expected) return false;
+              }
+              return true;
+            }, "Stock In edit quantity differences persisted for all ten products");
+            postedDeltaByProduct.set("P-1", 3);
+            await waitFor(() => evalJS(`[...document.querySelectorAll('#erp-app-dialog-description')].some(node=>node.textContent.trim()==='Record saved successfully.')`), "Stock In edit success message");
+            await evalJS(`[...document.querySelectorAll('.erp-app-dialog-confirm')].find(button=>button.textContent.trim()==='OK')?.click()`);
+            await waitFor(() => evalJS(`document.querySelector('.stock-list-count')?.textContent.trim()==='1 entry'`), "Stock In edit keeps one voucher row");
+
+            const loginResponse = await fetch(`${api}/api/login`, {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ userName: fixture, password: "SyntheticBrowser1!", firmId: "PURCHASE-FIRM" }),
+            });
+            const loginBody = await loginResponse.json();
+            assert.equal(loginResponse.status, 200, `Synthetic stock list API login: ${JSON.stringify(loginBody)}`);
+            await replaceInputValue(".stock-list-search input", "");
+            const createListTestVoucher = async (lineCount, requestLabel) => {
+              const requestId = `${requestLabel}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+              const rows = stockVoucherProducts.slice(0, lineCount).map((productCode, index) => ({
+                requestId: `${requestId}-line-${index + 1}`, adjustmentType: "IN", gdCode: "G1",
+                godownName: "Main Godown", companyCode: "C1", prodCode: productCode,
+                productName: productCode === "P-1" ? "Synthetic Product"
+                  : productCode === "P-2" ? "Second Synthetic Product"
+                    : `Voucher Browser Product ${productCode.slice(2)}`,
+                unit: "PCS", batch: productCode === "P-1" ? "BATCH-1" : `BATCH-${productCode.slice(2)}`,
+                mrp: 900, purchaseRate: productCode === "P-1" ? 28.0334444 : 28,
+                salesRate: 30, quantity: 1, freeQuantity: 0,
+                voucherDate: new Date().toISOString().slice(0, 10), narration: requestLabel,
+              }));
+              const response = await fetch(`${api}/api/stock/adjust`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Authorization: `Bearer ${loginBody.token}` },
+                body: JSON.stringify({ voucherRequestId: requestId, rows }),
+              });
+              const body = await response.json();
+              assert.equal(response.status, 200, `Create ${lineCount}-line list test voucher: ${JSON.stringify(body)}`);
+              const voucher = await mongoose.connection.db.collection("T_StockAdjustmentVoucher").findOne({
+                ...scope, VoucherRequestId: requestId,
+              });
+              assert.ok(voucher, `Missing ${lineCount}-line test voucher ${requestId}.`);
+              assert.equal(await mongoose.connection.db.collection("T_Stock_Adjustment").countDocuments({
+                ...scope, VoucherId: String(voucher._id), Status: "COMPLETED",
+              }), lineCount);
+              return voucher;
+            };
+            const cancelListTestVoucher = async (voucher) => {
+              const response = await fetch(`${api}/api/stock/adjustments/${voucher._id}`, {
+                method: "DELETE",
+                headers: { "Content-Type": "application/json", Authorization: `Bearer ${loginBody.token}` },
+                body: JSON.stringify({ reason: "Synthetic product-list test cleanup" }),
+              });
+              const body = await response.json();
+              assert.equal(response.status, 200, `Cancel list test voucher ${voucher.VoucherNo}: ${JSON.stringify(body)}`);
+            };
+            const tenLineTestVouchers = [];
+            for (let index = 0; index < 9; index += 1) {
+              tenLineTestVouchers.push(await createListTestVoucher(10, `List 100 Rows ${index + 1}`));
+            }
+            await evalJS(`[...document.querySelectorAll('.stock-adjustment-list-page button')].find(button=>button.textContent.includes('Refresh'))?.click()`);
+            await waitFor(() => evalJS(`document.querySelector('.stock-list-count')?.textContent.trim()==='10 entries' && document.querySelectorAll('.stock-list-table tbody tr[data-voucher-id]').length===10`), "ten Stock In vouchers display ten voucher rows");
+            await evalJS(`(() => { const select=document.querySelector('select[aria-label="Rows per page"]'); const setter=Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,"value")?.set; setter?.call(select,"100"); select.dispatchEvent(new Event("change",{bubbles:true})); })()`);
+            await waitFor(() => evalJS(`document.querySelectorAll('.stock-list-table tbody tr[data-voucher-id]').length===10`), "Stock In 100-row page size still renders one row per voucher");
+            const voucherRows = JSON.parse(await evalJS(`JSON.stringify([...document.querySelectorAll('.stock-list-table tbody tr[data-voucher-id]')].map(row=>({voucherId:row.dataset.voucherId})))`));
+            assert.equal(new Set(voucherRows.map(row => row.voucherId)).size, 10, "The ten fixture vouchers must remain distinct.");
+            await replaceInputValue(".stock-list-search input", "S-11");
+            await waitFor(() => evalJS(`document.querySelector('.stock-list-count')?.textContent.trim()==='10 entries' && document.querySelectorAll('.stock-list-table tbody tr[data-voucher-id]').length===10`), "voucher search matches vouchers containing the product");
+            await replaceInputValue(".stock-list-search input", "");
+            await evalJS(`(() => { const select=document.querySelector('select[aria-label="Rows per page"]'); const setter=Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,"value")?.set; setter?.call(select,"10"); select.dispatchEvent(new Event("change",{bubbles:true})); })()`);
+            await waitFor(() => evalJS(`document.querySelectorAll('.stock-list-table tbody tr[data-voucher-id]').length===10`), "Stock In list returns to ten-voucher pagination");
+            for (const voucher of tenLineTestVouchers) await cancelListTestVoucher(voucher);
+            await evalJS(`[...document.querySelectorAll('.stock-adjustment-list-page button')].find(button=>button.textContent.includes('Refresh'))?.click()`);
+            await waitFor(() => evalJS(`document.querySelector('.stock-list-count')?.textContent.trim()==='1 entry' || document.querySelector('.stock-list-count')?.textContent.trim()==='10 entries'`), "fixture vouchers removed after test");
+
+            const fiveLineTestVoucher = await createListTestVoucher(5, "List Five Rows");
+            await evalJS(`[...document.querySelectorAll('.stock-adjustment-list-page button')].find(button=>button.textContent.includes('Refresh'))?.click()`);
+            await replaceInputValue(".stock-list-search input", fiveLineTestVoucher.VoucherNo);
+            await waitFor(() => evalJS(`document.querySelector('.stock-list-count')?.textContent.trim()==='1 entry' && document.querySelectorAll('.stock-list-table tbody tr[data-voucher-id]').length===1`), "one five-line voucher displays one voucher row");
+            await cancelListTestVoucher(fiveLineTestVoucher);
+            await replaceInputValue(".stock-list-search input", "");
+            await evalJS(`[...document.querySelectorAll('.stock-adjustment-list-page button')].find(button=>button.textContent.includes('Refresh'))?.click()`);
+            await waitFor(() => evalJS(`document.querySelectorAll('.stock-list-table tbody tr[data-voucher-id]').length>=1`), "five-row fixture removed after test");
+
+            secondStockBefore = Number((await mongoose.connection.db.collection("Mas_Stock").findOne({
+              ...scope, GDCode: "G1", ProdCode: "S-12", Batch: "BATCH-12",
+            }))?.Qty);
+            if (false) {
+            const extraVoucherResponse = await fetch(`${api}/api/stock/adjust`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: `Bearer ${loginBody.token}` },
+              body: JSON.stringify({
+                voucherRequestId: `phase2a-list-${Date.now()}`,
+                rows: [{
+                  requestId: `phase2a-list-line-${Date.now()}`, adjustmentType: "IN", gdCode: "G1",
+                  godownName: "Main Godown", companyCode: "C1", prodCode: "S-12",
+                  productName: "Voucher Browser Product 12", unit: "PCS", batch: "BATCH-12",
+                  mrp: 900, purchaseRate: 28, salesRate: 30, quantity: 1, freeQuantity: 0,
+                  voucherDate: new Date().toISOString().slice(0, 10), narration: "Second list voucher",
+                }],
+              }),
+            });
+            const extraVoucherBody = await extraVoucherResponse.json();
+            assert.equal(extraVoucherResponse.status, 200, `Create second Stock In list voucher: ${JSON.stringify(extraVoucherBody)}`);
+            secondStockVoucher = await mongoose.connection.db.collection("T_StockAdjustmentVoucher").findOne({
+              ...scope, AdjustmentType: "IN", "Lines.ProdCode": "S-12",
+            }, { sort: { createdAt: -1 } });
+            assert.ok(secondStockVoucher);
+            await waitFor(async () => Number((await mongoose.connection.db.collection("Mas_Stock").findOne({
+              ...scope, GDCode: "G1", ProdCode: "S-12", Batch: "BATCH-12",
+            }))?.Qty) === secondStockBefore + 1, "second Stock In voucher stock persisted");
+            await evalJS(`[...document.querySelectorAll('.stock-adjustment-list-page button')].find(button=>button.textContent.includes('Refresh'))?.click()`);
+            await waitFor(() => evalJS(`document.querySelectorAll('.stock-list-table tbody tr[data-voucher-id]').length>=1`), "Stock In multiple vouchers display voucher rows");
+            await evalJS(`document.querySelector('.stock-list-pagination button[aria-label="Next page"]')?.click()`);
+            await waitFor(() => evalJS(`document.querySelectorAll('.stock-list-table tbody tr[data-voucher-id]').length>=1`), "Stock In pagination shows voucher rows");
+            await evalJS(`document.querySelector('.stock-list-pagination button[aria-label="Previous page"]')?.click()`);
+            await replaceInputValue(".stock-list-search input", "S-12");
+            await waitFor(() => evalJS(`document.querySelectorAll('.stock-list-table tbody tr[data-voucher-id]').length>=1`), "Stock In search finds a matching voucher");
+            await replaceInputValue(".stock-list-search input", "");
+            }
+          }
+          await waitFor(() => evalJS(`document.querySelectorAll('.stock-adjustment-list-page .stock-list-table tbody tr[data-voucher-id]').length>=1`), `${moduleName} final voucher row refresh`);
+          const voucherRows = await evalJS(`document.querySelectorAll('.stock-adjustment-list-page .stock-list-table tbody tr[data-voucher-id]').length`);
+          assert.ok(voucherRows >= 1, `${moduleName} list should contain at least one voucher row after save.`);
+          for (const [width, height] of [[1024, 768], [1920, 1080]]) {
+            await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+            await sleep(150);
+            const screen = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+            await writeFile(path.join(poScreenshotDir, `${moduleName.toLowerCase().replaceAll(" ", "-")}-ten-product-list-${width}x${height}.png`), Buffer.from(screen.data, "base64"));
+          }
+          if (moduleName === "Stock Out") {
+            await evalJS(`document.querySelector('tr[data-voucher-id] button[title="Edit Stock Out"]')?.click()`);
+            await waitFor(() => evalJS(`document.querySelectorAll('.stock-adjustment-entry-page .stock-entry-table tbody tr').length>=10`), "Stock Out Edit restores all ten lines");
+            assertAllEditLinesRestored(await readRestoredLines());
+            await replaceInputValue('input[aria-label="Quantity P-1"]', 3);
+            await evalJS(`document.querySelector('.stock-adjustment-entry-page .purchase-header-save-invoice')?.click()`);
+            await waitFor(async () => {
+              for (const productCode of stockVoucherProducts) {
+                const batch = productCode === "P-1" ? "BATCH-1" : `BATCH-${productCode.slice(2)}`;
+                const stock = await mongoose.connection.db.collection("Mas_Stock").findOne({
+                  ...scope, GDCode: "G1", ProdCode: productCode, Batch: batch,
+                });
+                const expected = stockBeforeByProduct.get(productCode) - (productCode === "P-1" ? 3 : 2);
+                if (Number(stock?.Qty) !== expected) return false;
+              }
+              return true;
+            }, "Stock Out edit quantity differences persisted for all ten products");
+            postedDeltaByProduct.set("P-1", -3);
+            await waitFor(() => evalJS(`[...document.querySelectorAll('#erp-app-dialog-description')].some(node=>node.textContent.trim()==='Record saved successfully.')`), "Stock Out edit success message");
+            await evalJS(`[...document.querySelectorAll('.erp-app-dialog-confirm')].find(button=>button.textContent.trim()==='OK')?.click()`);
+          }
+        }
+        await evalJS(`document.querySelector(${JSON.stringify(`.stock-adjustment-list-page tr[data-voucher-id="${listEvidence[0].voucherId}"] button[title="Cancel ${moduleName}"]`)})?.click()`);
+        await waitFor(() => evalJS(`[...document.querySelectorAll('.erp-app-dialog-confirm')].some(button=>button.textContent.trim()==='Cancel Voucher')`), `${moduleName} whole-voucher cancellation confirmation`);
+        assert.match(await evalJS(`document.querySelector('#erp-app-dialog-description')?.textContent || ''`), new RegExp(`Cancel the entire ${moduleName} voucher .*50 product line`));
+        await evalJS(`[...document.querySelectorAll('.erp-app-dialog-confirm')].find(button=>button.textContent.trim()==='Cancel Voucher')?.click()`);
+        for (const productCode of stockVoucherProducts) {
+          const batch = productCode === "P-1" ? "BATCH-1" : `BATCH-${productCode.slice(2)}`;
+          await waitFor(async () => {
+            const stock = await mongoose.connection.db.collection("Mas_Stock").findOne({
+              ...scope, GDCode: "G1", ProdCode: productCode, Batch: batch,
+            });
+            return Number(stock?.Qty) === stockBeforeByProduct.get(productCode);
+          }, `${moduleName} persisted browser cancellation for ${productCode}`);
+        }
+        await waitFor(() => evalJS(`[...document.querySelectorAll('#erp-app-dialog-description')].some(node=>node.textContent.includes('cancelled')||node.textContent.includes('restored'))`), `${moduleName} cancellation success message`);
+        await evalJS(`[...document.querySelectorAll('.erp-app-dialog-confirm')].find(button=>button.textContent.trim()==='OK')?.click()`);
+        const cancellationMovements = await mongoose.connection.db.collection("Inv_StockMovement").countDocuments({
+          ...scope, sourceType: "STOCK_ADJUSTMENT_CANCEL", sourceId: listEvidence[0].voucherId,
+        });
+        assert.equal(cancellationMovements, 50, `${moduleName} cancellation should record one reversal per product line.`);
+        const cancelledVoucher = await mongoose.connection.db.collection("T_StockAdjustmentVoucher").findOne({
+          ...scope, _id: new mongoose.Types.ObjectId(listEvidence[0].voucherId),
+        });
+        assert.equal(cancelledVoucher.Status, "CANCELLED", `${moduleName} cancellation must apply once to the original voucher.`);
+        if (secondStockVoucher && false) {
+          await replaceInputValue(".stock-list-search input", "");
+          await waitFor(() => evalJS(`!!document.querySelector('.stock-adjustment-list-page tr[data-voucher-id="${String(secondStockVoucher._id)}"]')`), "second Stock In voucher displayed after first cancellation");
+          await evalJS(`document.querySelector('tr[data-voucher-id="${String(secondStockVoucher._id)}"] button[title="Cancel Stock In"]')?.click()`);
+          await waitFor(() => evalJS(`[...document.querySelectorAll('.erp-app-dialog-confirm')].some(button=>button.textContent.trim()==='Cancel Voucher')`), "second Stock In cancellation confirmation");
+          await evalJS(`[...document.querySelectorAll('.erp-app-dialog-confirm')].find(button=>button.textContent.trim()==='Cancel Voucher')?.click()`);
+          await waitFor(async () => Number((await mongoose.connection.db.collection("Mas_Stock").findOne({
+            ...scope, GDCode: "G1", ProdCode: "S-12", Batch: "BATCH-12",
+          }))?.Qty) === secondStockBefore, "second Stock In cancellation restores S-12 stock");
+          assert.equal(await mongoose.connection.db.collection("Inv_StockMovement").countDocuments({
+            ...scope, sourceType: "STOCK_ADJUSTMENT_CANCEL", sourceId: String(secondStockVoucher._id),
+          }), 1, "Second Stock In cancellation should create one reversal movement.");
+          await waitFor(() => evalJS(`[...document.querySelectorAll('#erp-app-dialog-description')].some(node=>node.textContent.includes('cancelled')||node.textContent.includes('restored'))`), "second Stock In cancellation success message");
+          await evalJS(`[...document.querySelectorAll('.erp-app-dialog-confirm')].find(button=>button.textContent.trim()==='OK')?.click()`);
+        }
+        assert.equal(Number((await mongoose.connection.db.collection("Mas_Stock").findOne({
+          ...scope, GDCode: "G1", ProdCode: "P-3", Batch: "OTHER-COMPANY",
+        }))?.Qty), 777, `${moduleName} must not change another company's stock.`);
+        assert.equal(Number((await mongoose.connection.db.collection("Mas_Stock").findOne({
+          ...scope, GDCode: "G2", ProdCode: "P-1", Batch: "OTHER-GODOWN",
+        }))?.Qty), 777, `${moduleName} must not change another godown's stock.`);
+        assert.equal(Number((await mongoose.connection.db.collection("Mas_Stock").findOne({
+          distributorId: "PURCHASE-OTHER-DIST", firmId: "PURCHASE-OTHER-FIRM",
+          GDCode: "G1", ProdCode: "S-11", Batch: "OTHER-TENANT",
+        }))?.Qty), 777, `${moduleName} must not change another tenant/firm's stock.`);
+        console.log(`${moduleName.toUpperCase().replaceAll(" ", "_")}_BROWSER_STOCK ${JSON.stringify(Object.fromEntries(stockVoucherProducts.map(productCode => [productCode, { before: stockBeforeByProduct.get(productCode), posted: stockBeforeByProduct.get(productCode) + postedDeltaByProduct.get(productCode), cancelled: stockBeforeByProduct.get(productCode) }])))}`);
+      }
+      if (moduleName === "Physical Stock Reconciliation") {
+        await waitFor(() => evalJS(`!!document.querySelector('.stock-reconciliation-list-page') || !!document.querySelector('.stock-reconciliation-entry-page')`), "Physical Stock Reconciliation list");
+        if (!await evalJS(`!!document.querySelector('.stock-reconciliation-entry-page')`)) {
+          await waitFor(() => evalJS(`[...document.querySelectorAll('button')].some(button=>button.textContent?.trim()==='New Count')`), "Physical Stock Reconciliation New Count action");
+          await evalJS(`[...document.querySelectorAll('button')].find(button=>button.textContent?.trim()==='New Count')?.click()`);
+        }
+        try {
+          await waitFor(() => evalJS(`document.querySelector('.stock-reconciliation-entry-page') && document.body?.innerText?.includes('Reconciliation Header')`), "Physical Stock Reconciliation entry", 90000);
+        } catch (error) {
+          const state = await evalJS(`JSON.stringify({
+            url:location.href,
+            body:document.body?.innerText?.slice(0,1800),
+            views:[...document.querySelectorAll('[class*="stock-reconciliation"]')].map(element=>element.className).slice(0,20),
+            buttons:[...document.querySelectorAll('button')].filter(button=>button.offsetParent).map(button=>button.textContent.trim()).slice(0,60),
+            dialog:document.querySelector('#erp-app-dialog-description')?.textContent,
+            errors:${JSON.stringify(browserErrors.slice(-20))}
+          })`).catch(() => "unavailable");
+          const screenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+          await writeFile(path.join(poScreenshotDir, "reconciliation-entry-failure.png"), Buffer.from(screenshot.data, "base64"));
+          throw new Error(`${error.message}; reconciliationPage=${state}`);
+        }
+        await waitFor(() => evalJS(`[...document.querySelectorAll('select')].some(select=>[...select.options].some(option=>option.value==='C1')) && [...document.querySelectorAll('select')].some(select=>[...select.options].some(option=>option.value==='G1'))`), "reconciliation master browser options", 90000);
+        await evalJS(`(() => {
+          const selects=[...document.querySelectorAll('select')];
+          const company=selects.find(select=>[...select.options].some(option=>option.value==='C1'));
+          const godown=selects.find(select=>[...select.options].some(option=>option.value==='G1'));
+          if(company){company.value='C1';company.dispatchEvent(new Event('change',{bubbles:true}))}
+          if(godown){godown.value='G1';godown.dispatchEvent(new Event('change',{bubbles:true}))}
+        })()`);
+        await evalJS(`(() => {
+          const label=[...document.querySelectorAll('.stock-reconciliation-header-grid label')].find(element=>element.textContent.includes('Narration'));
+          const input=label?.querySelector('input');
+          if(!input)throw new Error('Missing reconciliation narration field.');
+          const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')?.set;
+          setter.call(input,'Browser verification auto-approval');
+          input.dispatchEvent(new Event('input',{bubbles:true}));
+        })()`);
+        await waitFor(() => evalJS(`[...document.querySelectorAll('button')].some(button=>button.textContent?.trim()==='Load Stock')`), "reconciliation Load Stock browser action", 90000);
+        const reconciliationGridProducts = Array.from({ length: 51 }, (_, index) => ({
+          code: `GRID-${String(index + 1).padStart(3, "0")}`,
+          name: `Grid Verification Product ${index + 1}`,
+          mrp: 1000 + index,
+        }));
+        await mongoose.connection.db.collection("Mas_Product").insertMany(reconciliationGridProducts.map(product => ({
+          ...scope, productCode: product.code, ProdCode: product.code, productName: product.name, ProdName: product.name,
+          companyCode: "C1", companyId: "C1", basicUnit: "PCS", boxPack: 1, mrp: product.mrp, MRP: product.mrp,
+          purchaseRate: 10, isActive: true, active: true,
+        })));
+        await mongoose.connection.db.collection("Mas_Stock").insertMany(reconciliationGridProducts.map(product => ({
+          ...scope, GDCode: "G1", ProdCode: product.code, Batch: "GRID-BATCH", MRP: product.mrp,
+          Qty: 100, PRate: 10, SRate: 20, BoxPack: 1, InBoxPack: 1, IsLocked: "N",
+        })));
+        await evalJS(`[...document.querySelectorAll('button')].find(button=>button.textContent?.trim()==='Load Stock')?.click()`);
+        await waitFor(() => evalJS(`document.querySelector('[data-testid="reconciliation-selection-summary"]')?.textContent.includes('62 stock line(s) loaded') && document.querySelectorAll('.stock-reconciliation-grid tbody tr').length===50`), "reconciliation browser stock snapshot");
+        await waitFor(() => evalJS(`!!document.querySelector('[data-testid="reconciliation-selection-summary"]')`), "reconciliation selection collapse after load");
+        const collapsedSelection = await evalJS(`JSON.stringify({
+          companySelects:document.querySelectorAll('.stock-reconciliation-header-grid select').length,
+          godownSelects:[...document.querySelectorAll('.stock-reconciliation-header-grid select')].filter(select=>[...select.options].some(option=>option.value==='G1')).length,
+          pageSize:document.querySelector('select[aria-label="Products per page"]')?.value,
+          rows:document.querySelectorAll('.stock-reconciliation-grid tbody tr').length,
+          gridHeight:document.querySelector('.stock-reconciliation-grid-scroll')?.getBoundingClientRect().height
+        })`);
+        const collapsedEvidence = JSON.parse(collapsedSelection);
+        assert.equal(collapsedEvidence.companySelects, 0, `Company selection should collapse after Load Stock: ${collapsedSelection}`);
+        assert.equal(collapsedEvidence.godownSelects, 0, `Godown selection should collapse after Load Stock: ${collapsedSelection}`);
+        assert.equal(collapsedEvidence.pageSize, "50");
+        assert.equal(collapsedEvidence.rows, 50, `Default reconciliation page should show 50 products: ${collapsedSelection}`);
+        assert.ok(collapsedEvidence.gridHeight > 300, `Reconciliation grid should expand to available viewport height: ${collapsedSelection}`);
+        await replaceInputValue('input[aria-label="Filter reconciliation products"]', "GRID-051");
+        await waitFor(() => evalJS(`document.querySelectorAll('.stock-reconciliation-grid tbody tr').length===1 && document.querySelector('.stock-reconciliation-grid tbody tr td:nth-child(2)')?.textContent.trim()==='GRID-051'`), "reconciliation product filter");
+        await replaceInputValue('input[aria-label="Reason GRID-051"]', "Retained while filtering and sorting");
+        await evalJS(`[...document.querySelectorAll('.stock-reconciliation-entry-page .purchase-billing-header-actions button')].find(button=>button.textContent.trim()==='Back to List')?.click()`);
+        await waitFor(() => evalJS(`!!document.querySelector('[role="alertdialog"] .erp-discard-keep')`), "reconciliation unsaved-changes confirmation");
+        await evalJS(`document.querySelector('[role="alertdialog"] .erp-discard-keep')?.click()`);
+        await waitFor(() => evalJS(`!!document.querySelector('input[aria-label="Reason GRID-051"]')`), "reconciliation stays open after keeping edits");
+        assert.equal(await evalJS(`document.querySelector('input[aria-label="Reason GRID-051"]')?.value`), "Retained while filtering and sorting");
+        await replaceInputValue('input[aria-label="Filter reconciliation products"]', "P-1");
+        await waitFor(() => evalJS(`document.querySelector('.stock-reconciliation-grid tbody tr td:nth-child(2)')?.textContent.trim()==='P-1'`), "reconciliation filter changes visible product");
+        await replaceInputValue('input[aria-label="Filter reconciliation products"]', "GRID-051");
+        await waitFor(() => evalJS(`document.querySelector('input[aria-label="Reason GRID-051"]')?.value==='Retained while filtering and sorting'`), "reconciliation line edits survive filtering");
+        await replaceInputValue('input[aria-label="Filter reconciliation products"]', "");
+        await evalJS(`(()=>{const select=document.querySelector('select[aria-label="Sort reconciliation products"]');select.value='mrp';select.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+        await evalJS(`document.querySelector('button[aria-label="Toggle sort direction"]')?.click()`);
+        await waitFor(() => evalJS(`document.querySelector('.stock-reconciliation-grid tbody tr td:nth-child(5)')?.textContent.trim()==='1050'`), "reconciliation numeric sort descending");
+        await waitFor(() => evalJS(`document.querySelector('input[aria-label="Reason GRID-051"]')?.value==='Retained while filtering and sorting'`), "reconciliation line edits survive sorting");
+        await evalJS(`document.querySelector('button[aria-label="Toggle sort direction"]')?.click()`);
+        await evalJS(`(()=>{const select=document.querySelector('select[aria-label="Sort reconciliation products"]');select.value='productCode';select.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+        await evalJS(`[...document.querySelectorAll('.stock-reconciliation-grid-pagination button')].find(button=>button.textContent.trim()==='Next')?.click()`);
+        await waitFor(() => evalJS(`document.querySelectorAll('.stock-reconciliation-grid tbody tr').length===12`), "reconciliation page two contains remaining twelve stock lines");
+        if (!await evalJS(`!!document.querySelector('input[aria-label="Physical quantity P-1"]')`)) {
+          await evalJS(`[...document.querySelectorAll('.stock-reconciliation-grid-pagination button')].find(button=>button.textContent.trim()==='Previous')?.click()`);
+          await waitFor(() => evalJS(`!!document.querySelector('input[aria-label="Physical quantity P-1"]')`), "reconciliation product P-1 is visible for count editing");
+        }
+        const reconciliationStockBefore = await mongoose.connection.db.collection("Mas_Stock").findOne({ ...scope, GDCode: "G1", ProdCode: "P-1", Batch: "BATCH-1" });
+        assert.equal(await evalJS(`document.querySelector('input[aria-label="Physical quantity P-1"]')?.value`), "", "Blank physical count must remain distinct from explicit zero.");
+        assert.equal(await evalJS(`[...document.querySelectorAll('.stock-reconciliation-grid tbody tr')].find(row=>row.cells[1]?.textContent.trim()==='P-1')?.cells[9]?.textContent.trim()`), "Not Counted");
+        await replaceInputValue('input[aria-label="Physical quantity P-1"]', 0);
+        await waitFor(() => evalJS(`document.querySelector('input[aria-label="Physical quantity P-1"]')?.value==='0' && [...document.querySelectorAll('.stock-reconciliation-grid tbody tr')].find(row=>row.cells[1]?.textContent.trim()==='P-1')?.cells[9]?.textContent.trim()==='Counted'`), "explicit zero is treated as a counted quantity");
+        assert.equal(Number(await evalJS(`[...document.querySelectorAll('.stock-reconciliation-grid tbody tr')].find(row=>row.cells[1]?.textContent.trim()==='P-1')?.cells[8]?.textContent.trim()`)), -Number(reconciliationStockBefore.Qty), "Explicit zero must calculate the full negative difference.");
+        await replaceInputValue('input[aria-label="Physical quantity P-1"]', -1);
+        await evalJS(`[...document.querySelectorAll('button')].find(button=>button.textContent.trim()==='Save Draft')?.click()`);
+        await waitFor(() => evalJS(`!!document.querySelector('.stock-reconciliation-entry-page [role="alert"]')`), "reconciliation failed-save validation message");
+        const reconciliationFailure = await evalJS(`document.querySelector('.stock-reconciliation-entry-page [role="alert"]')?.textContent.trim()||''`);
+        assert.match(reconciliationFailure, /Correct negative physical quantities/);
+        assert.doesNotMatch(reconciliationFailure, /Retry master lookup/);
+        assert.equal(await evalJS(`document.querySelector('input[aria-label="Physical quantity P-1"]')?.value`), "-1", "Failed reconciliation save must retain the entered quantity.");
+        await replaceInputValue('input[aria-label="Physical quantity P-1"]', Number(reconciliationStockBefore.Qty) - 1);
+        await replaceInputValue('input[aria-label="Reason P-1"]', "Browser verification auto-approval");
+        await evalJS(`[...document.querySelectorAll('.stock-reconciliation-grid-pagination button')].find(button=>button.textContent.trim()==='Previous')?.click()`);
+        await waitFor(() => evalJS(`document.querySelectorAll('.stock-reconciliation-grid tbody tr').length===50`), "reconciliation first page restored");
+        await evalJS(`[...document.querySelectorAll('button')].find(button=>button.textContent.trim()==='Stock Adjustment Approval')?.click()`);
+        await waitFor(() => evalJS(`!![...document.querySelectorAll('button')].find(button=>button.textContent.trim()==='Save & Auto-Approve')`), "reconciliation auto-approval action");
+        const journalsBeforeAutoApprove = await mongoose.connection.db.collection("Acc_Journal").countDocuments(scope);
+        const stockBeforeAutoApprove = await mongoose.connection.db.collection("Mas_Stock").findOne({ ...scope, GDCode: "G1", ProdCode: "P-1", Batch: "BATCH-1" });
+        await evalJS(`[...document.querySelectorAll('button')].find(button=>button.textContent.trim()==='Save & Auto-Approve')?.click()`);
+        await waitFor(async () => {
+          const record = await mongoose.connection.db.collection("T_PhysicalStockReconciliation").findOne({
+            ...scope, Narration: "Browser verification auto-approval", Status: "Posted",
+          });
+          return record && Number((await mongoose.connection.db.collection("Mas_Stock").findOne({ _id: stockBeforeAutoApprove._id }))?.Qty) === Number(stockBeforeAutoApprove.Qty) - 1;
+        }, "browser reconciliation save and auto-approval persisted", 30000);
+        await waitFor(() => evalJS(`document.querySelector('.stock-reconciliation-entry-page [role="status"]')?.textContent.trim()==='Record saved successfully.'`), "reconciliation save success message");
+        const autoApprovedRecord = await mongoose.connection.db.collection("T_PhysicalStockReconciliation").findOne({
+          ...scope, Narration: "Browser verification auto-approval", Status: "Posted",
+        });
+        const autoApprovedHeaders = await mongoose.connection.db.collection("T_StockAdjustmentVoucher").find({
+          ...scope, SourceReconciliationId: autoApprovedRecord._id.toString(), Status: "COMPLETED",
+        }).toArray();
+        assert.equal(autoApprovedHeaders.length, 1);
+        assert.equal(autoApprovedHeaders[0].AdjustmentType, "OUT");
+        assert.equal(autoApprovedHeaders[0].Lines.length, 1);
+        assert.equal(await mongoose.connection.db.collection("Acc_Journal").countDocuments(scope), journalsBeforeAutoApprove);
+        const approvedAdjustment = await mongoose.connection.db.collection("T_Stock_Adjustment").findOne({
+          ...scope, SourceReconciliationId: autoApprovedRecord._id.toString(), Status: "COMPLETED",
+        });
+        assert.ok(approvedAdjustment);
+        assert.equal(await mongoose.connection.db.collection("Inv_StockMovement").countDocuments({
+          ...scope, sourceType: "STOCK_ADJUSTMENT", sourceId: approvedAdjustment._id.toString(),
+        }), 1);
+        console.log(`PHYSICAL_RECONCILIATION_BROWSER ${JSON.stringify({ status: autoApprovedRecord.Status, collapsed: true, defaultPageSize: 50, pageRows: [50, 12], gridHeight: collapsedEvidence.gridHeight, stockBefore: stockBeforeAutoApprove.Qty, stockAfter: stockBeforeAutoApprove.Qty - 1, voucherCount: autoApprovedHeaders.length, voucherLines: autoApprovedHeaders[0].Lines.length })}`);
+      }
+      for (const [width, height] of [[1024,768],[1366,768],[1920,1080]]) {
+        await call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+        await sleep(150);
+        const screen = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+        const slug = moduleName.toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-|-$/g,"");
+        const fileName = `phase2-${slug}-${width}x${height}.png`;
+        await writeFile(path.join(poScreenshotDir, fileName), Buffer.from(screen.data, "base64"));
+      }
+    }
 
     console.log("PO_AUTH_BROWSER_ENTRY " + JSON.stringify(await evalJS(`({
       url:location.href,

@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import { ChequeInstrument, ChequeLifecycleEvent } from "./bankReconciliationModels.js";
 import { businessDateIST } from "./businessDate.js";
+import { receiptVoucherSeries } from "./receiptIdentity.js";
 
 const clean = value => String(value ?? "").trim();
 const modeKey = value => clean(value).toUpperCase().replace(/[\s_-]+/g, "_");
@@ -30,7 +31,7 @@ export const chequeScope = ({ distributorId, firmId, userId }) => {
   return { distributorId, firmId };
 };
 
-export const receiptChequeLabel = receipt => `Receipt ${receipt.receiptSeries || "RC"}-${receipt.rno}, cheque ${receipt.chequeNo}`;
+export const receiptChequeLabel = receipt => `Receipt ${receiptVoucherSeries(receipt) || "RC"}-${receipt.rno}, cheque ${receipt.chequeNo}`;
 
 export const findChequeBankAccount = async (auth, bankKey, session) => {
   const scope = chequeScope(auth);

@@ -154,6 +154,11 @@ test("remaining transaction lists render and navigate consistently in one browse
       await db.collection(collection).insertOne({ ...fields, _id: id(), ...changes });
     };
     await addVisualRow("T_Receipt", records.receipt, { rno: 902, billNo: "102", chequeNo: "MATRIX-CHQ-3" });
+    // Bank Reconciliation lists the posted entries of the bank ledger.
+    await db.collection("Acc_Journal").insertMany([1, 2].map((number) => ({
+      ...scope, sourceType: "JOURNAL_VOUCHER", sourceId: `matrix-bank-${number}`, postingVersion: 1, documentNo: String(number), documentDate: "2026-12-07",
+      status: "POSTED", reversalOf: null, createdBy: "matrix", createdAt: new Date(), lines: [{ accountCode: "BANK", debit: 10 * number, credit: 0 }, { accountCode: "CASH", debit: 0, credit: 10 * number }],
+    })));
     await addVisualRow("T_ChequeBounce", records.chequeBounce, { trnNo: 902, chqBounceNo: "CB-902", chequeNo: "MATRIX-CHQ-4" });
     await addVisualRow("T_PDCDocket", records.pdc, { docVNo: 902, cheques: [{ ...((await db.collection("T_PDCDocket").findOne({ _id: records.pdc })).cheques[0]), chequeNo: "MATRIX-CHQ-3", receiptNo: 902 }] });
     await addVisualRow("T_JournalVoucher", records.journal, { vNo: 902, reference: "MATRIX-JV-2", narration: "Synthetic visual duplicate" });
@@ -330,7 +335,7 @@ test("remaining transaction lists render and navigate consistently in one browse
       { menu: "Cheque Bounce", title: "Cheque Bounce List", file: "cheque-bounce-list", editMarker: "MATRIX-CHQ-" },
       { menu: "PDC Docket", title: "PDC Docket List", file: "pdc-docket-list", editMarker: "MATRIX-CHQ-" },
       { menu: "Journal Voucher", title: "Journal Voucher List", file: "journal-voucher-list", editMarker: "Synthetic visual" },
-      { menu: "Contra", title: "Bank Deposit / Withdrawal", file: "contra-list", editMarker: "Synthetic visual" },
+      { menu: "Contra", title: "Contra Voucher List", file: "contra-list", editMarker: "Synthetic visual" },
       { menu: "Payment", title: "Payment List", file: "payment-list", editMarker: "Synthetic visual" },
       { menu: "Collection Voucher", title: "Collection Voucher List", file: "collection-voucher-list", editMarker: "Synthetic visual" },
       { menu: "Bank Reconciliation / Unreconciliation", title: "Bank Reconciliation / Unreconciliation", file: "bank-reconciliation-list", noPlus: true },
@@ -415,6 +420,22 @@ test("remaining transaction lists render and navigate consistently in one browse
             await sleep(250);
             const save = await evalJS(`(() => { const button=${visibleSaveButton}; if(!button)return null; const computed=getComputedStyle(button); return {color:computed.color,background:computed.backgroundColor,height:computed.height,className:button.className,text:button.textContent.trim()}; })()`);
             if (save) { saveColor = save.color; saveBackground = save.background; saveHeight = save.height; saveClass = save.className; }
+            if (module.menu === "Payment") {
+              const entryScreenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+              await writeFile(path.join(evidenceDir, "payment-entry-before.png"), Buffer.from(entryScreenshot.data, "base64"));
+              for (const viewport of [
+                { width: 1366, height: 768, name: "1366x768" },
+                { width: 1600, height: 900, name: "1600x900" },
+                { width: 1024, height: 768, name: "1024x768" },
+                { width: 768, height: 900, name: "768x900" },
+              ]) {
+                await call("Emulation.setDeviceMetricsOverride", { width: viewport.width, height: viewport.height, deviceScaleFactor: 1, mobile: false });
+                await sleep(250);
+                const responsiveScreenshot = await call("Page.captureScreenshot", { format: "png", fromSurface: true });
+                await writeFile(path.join(evidenceDir, `payment-entry-${viewport.name}.png`), Buffer.from(responsiveScreenshot.data, "base64"));
+              }
+              await call("Emulation.setDeviceMetricsOverride", { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false });
+            }
             await selectList(module.menu, module.title);
             staleModeCleared = await evalJS(`(() => { const root=[...document.querySelectorAll('.erp-transaction-list-page,.bank-reconciliation')].find(element=>element.getClientRects().length && element.innerText.includes(${JSON.stringify(module.title)})); return Boolean(root) && !${hasVisibleSave}; })()`) ? "PASS" : "FAIL";
           } catch (error) {

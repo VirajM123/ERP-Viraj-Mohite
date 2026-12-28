@@ -6458,7 +6458,7 @@ const Report = ({
                 <button type="button" className="party-export-print" onClick={() => window.print()}><Printer size={15} /> Print</button>
               </div>
             </div>
-            {p0Summary && <div style={{ display: "flex", gap: 24, padding: "10px 4px" }}><strong>Total Debit: ₹{Number(p0Summary.debit || 0).toLocaleString("en-IN")}</strong><strong>Total Credit: ₹{Number(p0Summary.credit || 0).toLocaleString("en-IN")}</strong></div>}
+            {p0Summary && <div style={{ display: "flex", gap: 24, padding: "10px 4px" }}><strong>Total Debit: ₹{Number(p0Summary.debit || 0).toLocaleString("en-IN")}</strong><strong>Total Credit: ₹{Number(p0Summary.credit || 0).toLocaleString("en-IN")}</strong>{p0Summary.unallocatedCredit > 0 && <><strong>Unallocated Customer Credit: ₹{Number(p0Summary.unallocatedCredit).toLocaleString("en-IN")}</strong><strong>Net Receivable: ₹{Number(p0Summary.netReceivable || 0).toLocaleString("en-IN")}</strong></>}</div>}
             <div className="party-report-grid-container p0-report-table-wrap"><table className="party-report-table" style={{ width: "100%", minWidth: Math.max(900, p0Columns.length * 130) }}>
               <thead><tr>{p0ColumnDefinitions.map((column) => <th key={column.key}>{column.label}</th>)}</tr></thead>
               <tbody>{resultRows(p0Rows).map((row, index) => <tr key={row._id || index}>{p0Columns.map((column) => <td key={column}>{typeof row[column] === "object" ? JSON.stringify(row[column]) : String(row[column] ?? "")}</td>)}</tr>)}</tbody>

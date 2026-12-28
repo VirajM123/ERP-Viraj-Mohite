@@ -299,6 +299,12 @@ const DEFAULT_OPERATION_GROUPS = [
                 module: "TRANSACTIONS",
                 operation: "BANK_RECONCILIATION",
             },
+            {
+                id: "transaction-collection-reconciliation",
+                name: "Collection Reconciliation",
+                module: "TRANSACTIONS",
+                operation: "COLLECTION_RECONCILIATION",
+            },
         ],
     },
     {
@@ -2687,8 +2693,8 @@ export const secureFetch = async (
     window.location.reload();
   }
 
-  // Permission denied
-  if (response.status === 403) {
+  // Permission denied. A caller that shows the server's message itself opts out.
+  if (response.status === 403 && options.callerShowsDenied !== true) {
     const result = await response.clone().json();
 
     alert(result.message || "Permission denied.");

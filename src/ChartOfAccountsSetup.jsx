@@ -20,6 +20,9 @@ const POSTING_ROLES = [
   ["BANK", "Bank"],
   ["BANK_CHARGES", "Bank charges"],
   ["PDC_CLEARING", "PDC clearing"],
+  ["INVENTORY", "Inventory asset"],
+  ["INVENTORY_GAIN", "Inventory adjustment gain"],
+  ["INVENTORY_LOSS", "Inventory adjustment loss"],
 ];
 
 export default function ChartOfAccountsSetup({ onClose }) {

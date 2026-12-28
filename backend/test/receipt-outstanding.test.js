@@ -5,13 +5,14 @@ import vm from 'node:vm';
 
 const source = fs.readFileSync(new URL('../../src/Transaction.jsx', import.meta.url), 'utf8');
 const start = source.indexOf('  const clean = (v) =>');
-const end = source.indexOf('  const pendingPurchaseBills =', start);
+const end = source.indexOf('  // =========================', start);
 const collectionPendingStart = source.indexOf('  const getCollectionPendingBills = () => {');
 const collectionPendingEnd = source.indexOf('\n  const getUniqueSalesmen =', collectionPendingStart);
 
 function outstanding(receipts) {
   const context = {
     state: { receipts }, openingReceiptBills: [],
+    roundPaymentAmount: (value) => Math.round((Number(value) || 0) * 100) / 100,
     receiptSalesBills: [{ BillSeries: '2627/', BillNo: 11, BillDate: '2026-11-23', NetAmount: 1000, PartyName: 'Supplier' }],
   };
   vm.runInNewContext(source.slice(start, end) + '\nthis.result = pendingBills;', context);

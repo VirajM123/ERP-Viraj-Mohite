@@ -17,7 +17,7 @@ const desktopTransactionImports = {
   DesktopReceipt: { label: "Desktop Receipt", endpoint: "/transaction/receipt", nested: "receiptBills", identity: ["billSeries", "rno"], required: ["billSeries", "rno", "partyId", "receiptBills"] },
   DesktopContra: { label: "Desktop Contra", endpoint: "/transaction/contra", required: ["transactionDate", "tranVNo"] },
   DesktopPDC: { label: "Desktop PDC", endpoint: "/transaction/pdc-docket", nested: "cheques", identity: ["docSeries", "docVNo"], required: ["docSeries", "docVNo"] },
-  DesktopJournalVoucher: { label: "Desktop Journal Voucher", endpoint: "/api/p0/journal-voucher", nested: "lines", identity: ["vDate", "vNo"], required: ["vDate", "vNo", "lines"] },
+  DesktopJournalVoucher: { label: "Desktop Journal Voucher", endpoint: "/p0/journal-voucher", nested: "lines", identity: ["vDate", "vNo"], required: ["vDate", "vNo", "lines"] },
   DesktopCollectionVoucher: { label: "Desktop Collection Voucher", endpoint: "/transaction/collection-voucher", nested: "bills", identity: ["collectionDate", "colVNo"], required: ["collectionDate", "colVNo", "bills"] },
 };
 const transactionColumns = ["Entry Type", "Document Date", "Series", "Number", "Party", "Amount", "ERP Payload JSON", "Distributor ID", "Firm ID"];
@@ -161,10 +161,13 @@ export default function ImportData({ onClose }) {
         const prepared = rows.map((row, index) => ({ index, payload: transactionPayload(row) }));
         const waves = conflictFreeWaves(prepared, entryType);
         let firstFailure = null;
+        const grantResponse = await fetch(`${API_URL}/desktop-import/grant`, { method: "POST", headers: sessionHeaders(true), body: JSON.stringify({ entryType }) });
+        const grantResult = await grantResponse.json().catch(() => ({}));
+        if (!grantResponse.ok || !grantResult.grant) throw new Error(grantResult.message || "The import could not be started.");
         for (const wave of waves) {
           await Promise.all(wave.map(async ({ index, payload }) => {
           payload.distributorId = localStorage.getItem("distributorId") || ""; payload.firmId = localStorage.getItem("firmId") || ""; payload.firmName = localStorage.getItem("firmName") || ""; payload._desktopImport = true;
-          const headers = sessionHeaders(true); headers["Idempotency-Key"] = transactionImportKey(entryType, payload, index);
+          const headers = sessionHeaders(true); headers["Idempotency-Key"] = transactionImportKey(entryType, payload, index); headers["X-Desktop-Import-Grant"] = grantResult.grant;
           const response = await fetch(`${API_URL}${transactionImport.endpoint}`, { method: "POST", headers, body: JSON.stringify(payload) });
           const result = await response.json().catch(() => ({}));
           if (!response.ok) { states[index] = { row: index + 2, status: "Error", message: result.message || "Transaction import failed" }; firstFailure ||= { index, message: states[index].message }; return; }

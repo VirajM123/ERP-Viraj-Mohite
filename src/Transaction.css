@@ -2,7 +2,7 @@
 .transaction-page {
   padding: 20px;
   background: #f8fafc;
-  min-height: 100vh;
+  min-height: 100%;
 }
 
 .master-section {
@@ -9939,6 +9939,37 @@ background:#f3f4f6;
     );
   }
 }
+
+@media (max-width: 768px) {
+  .transaction-page .payment-premium-list-page {
+    height: auto;
+    min-height: calc(100vh - 86px);
+    overflow: visible;
+  }
+
+  .transaction-page .payment-premium-heading,
+  .transaction-page .payment-list-toolbar,
+  .transaction-page .payment-pagination-footer {
+    flex-wrap: wrap;
+  }
+
+  .transaction-page .payment-search-box {
+    width: 100%;
+  }
+
+  .transaction-page .payment-filter-panel {
+    grid-template-columns: 1fr;
+  }
+
+  .transaction-page .payment-filter-actions {
+    justify-content: flex-end;
+  }
+
+  .transaction-page .payment-table-card {
+    height: auto;
+    min-height: 320px;
+  }
+}
 /* =========================================================
    PDC DOCKET LIST — PURCHASE STYLE
    ========================================================= */
@@ -13396,4 +13427,42 @@ background:#f3f4f6;
     margin: 6px !important;
     padding: 8px !important;
   }
+}
+
+/* Voucher status, notices and view mode of the Transaction screens */
+.transaction-page .transaction-status-badge { display: inline-block; padding: 3px 9px; border: 1px solid #afe3ca; border-radius: 12px; background: #eaf9f1; color: #12704a; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.transaction-page .transaction-status-badge.cancelled { border-color: #f1c5c9; background: #fff0f1; color: #b3222b; }
+.transaction-page .transaction-status-badge.pending { border-color: #f0d49a; background: #fff7e3; color: #8a5600; }
+.transaction-page .receipt-party-code { color: #51647e; font-weight: 500; }
+.transaction-page :is(.receipt-allocation-notice, .collection-pending-notice) { margin: 6px 12px; padding: 7px 12px; border: 1px solid #f0d49a; border-radius: 6px; background: #fff7e3; color: #7a4d00; font-size: 12px; }
+.transaction-page :is(.receipt-allocation-notice, .journal-account-message, .list-retry-cell) button,
+.transaction-page .list-retry-button { margin: 0 6px; padding: 2px 9px; border: 1px solid #a9c4ee; border-radius: 5px; background: #fff; color: #174ea6; font-size: 12px; cursor: pointer; }
+.transaction-page .journal-account-message { padding: 8px 10px; color: #475569; font-size: 12px; }
+.transaction-page .cheque-bounce-choice { grid-column: 1 / -1; padding: 8px 12px; border: 1px solid #c9d9f0; border-radius: 6px; background: #f7faff; color: #1f3a5f; font-size: 12px; overflow-x: auto; }
+.transaction-page .cheque-bounce-choice p { margin: 0; }
+.transaction-page .cheque-bounce-choice table { width: 100%; margin-top: 6px; border-collapse: collapse; }
+.transaction-page .cheque-bounce-choice :is(th, td) { padding: 4px 8px; border-bottom: 1px solid #dfe8f5; text-align: left; white-space: nowrap; }
+.transaction-page .cheque-bounce-choice .amount-cell { text-align: right; }
+.transaction-page .cheque-bounce-choice button,
+.transaction-page .pdc-docket-present-button { padding: 3px 10px; border: 1px solid #a9c4ee; border-radius: 5px; background: #fff; color: #174ea6; font-size: 12px; cursor: pointer; }
+.transaction-page .cheque-bounce-choice button:disabled { border-color: #d5dbe4; color: #8593a6; cursor: not-allowed; }
+.transaction-page.transaction-page.transaction-page tbody td button.pdc-docket-present-button { flex: 0 0 auto !important; width: auto !important; min-width: 0 !important; max-width: none !important; padding: 0 6px !important; }
+.transaction-page .pdc-docket-locked { color: #64748b; font-size: 11px; cursor: help; }
+/* A voucher opened with View offers no saving, adding or choosing. */
+.transaction-page.transaction-page.transaction-page.is-form-read-only [data-erp-editable-form][data-erp-editable-form] :is(
+  .receipt-save-main-btn, .cheque-bounce-save-btn, .pdc-save-header-btn, .contra-save-header-btn, .voucher-primary-button,
+  .payment-add-row-button, .journal-add-row-top-btn, .journal-add-row-bottom-btn, .pdc-load-btn, .collection-select-btn
+) { display: none !important; }
+
+/* Print List: only the list goes on paper. The bill print styles hide every other page. */
+@media print {
+  body:has(.transaction-page .erp-transaction-list-page):not(:has(dialog[open], #print-load-content, .bill-print-paper)) .erp-transaction-list-page, body:has(.transaction-page .erp-transaction-list-page):not(:has(dialog[open], #print-load-content, .bill-print-paper)) .erp-transaction-list-page * { visibility: visible !important; }
+  body:has(.transaction-page .erp-transaction-list-page):not(:has(dialog[open], #print-load-content, .bill-print-paper)) :is(.sidebar, .top-nav, aside, header, .dashboard-container > nav) { display: none !important; }
+  body:has(.transaction-page .erp-transaction-list-page):not(:has(dialog[open], #print-load-content, .bill-print-paper)), body:has(.transaction-page .erp-transaction-list-page):not(:has(dialog[open], #print-load-content, .bill-print-paper)) :is(#root, .dashboard-container, .main-content, .content-body, .transaction-page, .erp-transaction-list-page, .erp-transaction-list-page > div:last-child, .erp-transaction-list-page [class*="table-scroll"]) { display: block !important; position: static !important; width: 100% !important; max-width: none !important; height: auto !important; min-height: 0 !important; max-height: none !important; overflow: visible !important; margin: 0 !important; padding: 0 !important; border: 0 !important; box-shadow: none !important; background: #fff !important; }
+  body:has(.transaction-page .erp-transaction-list-page):not(:has(dialog[open], #print-load-content, .bill-print-paper)) .erp-transaction-list-page :is(button, input, select, [class*="toolbar"], [class*="summary-grid"], [class*="pagination"], [class*="filter"], [class*="footer"]) { display: none !important; }
+  body:has(.transaction-page .erp-transaction-list-page):not(:has(dialog[open], #print-load-content, .bill-print-paper)) .erp-transaction-list-page table { width: 100% !important; min-width: 0 !important; table-layout: auto !important; border-collapse: collapse !important; }
+  body:has(.transaction-page .erp-transaction-list-page):not(:has(dialog[open], #print-load-content, .bill-print-paper)) .erp-transaction-list-page :is(th, td) { position: static !important; width: auto !important; min-width: 0 !important; max-width: none !important; height: auto !important; padding: 2px 3px !important; border: 1px solid #94a3b8 !important; background: #fff !important; color: #000 !important; font-size: 8px !important; white-space: normal !important; overflow: visible !important; overflow-wrap: anywhere; box-shadow: none !important; }
+  body:has(.transaction-page .erp-transaction-list-page):not(:has(dialog[open], #print-load-content, .bill-print-paper)) .erp-transaction-list-page tr > :last-child:not([colspan]) { display: none !important; }
+  body:has(.transaction-page .erp-transaction-list-page):not(:has(dialog[open], #print-load-content, .bill-print-paper)) .erp-transaction-list-page thead { display: table-header-group !important; }
+  body:has(.transaction-page .erp-transaction-list-page):not(:has(dialog[open], #print-load-content, .bill-print-paper)) .erp-transaction-list-page .transaction-status-badge { padding: 0 !important; border: 0 !important; background: none !important; color: #000 !important; font-size: 8px !important; }
 }

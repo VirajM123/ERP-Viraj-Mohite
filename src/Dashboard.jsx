@@ -3,6 +3,7 @@ import React, { lazy, Suspense, useState, useRef, useEffect, useCallback } from 
 import { isBoxLikeSalesUnit, salesBillingHeaderError, salesLineQuantities } from "../shared/salesBillingRules.js";
 import { convertTransactionRate, purchaseUnitFactor } from "../shared/purchaseUnits.js";
 import { calculatePurchaseFinancials } from "../backend/financialValidation.js";
+import { nearestWholeRupee, roundMoney, wholeRupeeRounding } from "../shared/moneyRounding.js";
 import { salesLoadStatus } from "../shared/salesLoadStatus.js";
 import { createPortal } from "react-dom";
 import './Dashboard.css';
@@ -70,7 +71,6 @@ const PRINT_LOAD_ROWS_PER_PAGE = 30;
 const resolveSalesInvoicePrintOriginalNetAmount = ({
   savedOriginalNetAmount,
   calculatedNetAmount,
-  creditNoteAmount = 0,
 }) => {
   const savedAmount = Number(savedOriginalNetAmount);
   const hasSavedAmount = savedOriginalNetAmount !== null &&
@@ -81,9 +81,9 @@ const resolveSalesInvoicePrintOriginalNetAmount = ({
     ? savedAmount
     : Number(calculatedNetAmount);
   const roundedAmount = Number.isFinite(calculatedAmount)
-    ? Math.round((calculatedAmount + Number.EPSILON) * 100) / 100
+    ? roundMoney(calculatedAmount)
     : 0;
-  return hasSavedAmount || Number(creditNoteAmount) > 0 ? roundedAmount : Math.round(roundedAmount);
+  return nearestWholeRupee(roundedAmount);
 };
 
 const resolveSalesInvoicePrintNetAmount = ({
@@ -101,14 +101,13 @@ const resolveSalesInvoicePrintNetAmount = ({
     ? savedAmount
     : Number(calculatedNetAmount);
   const amount = Number.isFinite(calculatedAmount)
-    ? Math.round((calculatedAmount + Number.EPSILON) * 100) / 100
+    ? roundMoney(calculatedAmount)
     : 0;
   const creditNote = Number(creditNoteAmount);
-  if (hasSavedAmount) return amount;
   if (Number.isFinite(creditNote) && creditNote > 0) {
-    return Math.round((Math.max(0, amount - creditNote) + Number.EPSILON) * 100) / 100;
+    return nearestWholeRupee(hasSavedAmount ? amount : Math.max(0, amount - creditNote));
   }
-  return Math.round(amount);
+  return nearestWholeRupee(amount);
 };
 
 const resolveSalesInvoicePrintRoundingAmount = ({
@@ -1638,7 +1637,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     setFeaturePreviewView(view);
     setActiveMenu(menuKey);
     setActiveSubMenu(item);
-    setOpenFormFor(null);
+    setOpenFormFor(view === "entry" ? item : null);
     setExpandedNavMenu(null);
     setSidebarCollapsed(true);
     setShowDashboard(false);
@@ -4282,7 +4281,6 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     const netAmount = resolveSalesInvoicePrintOriginalNetAmount({
       savedOriginalNetAmount: readBillValue(["OriginalNetAmount", "originalNetAmount"], null),
       calculatedNetAmount,
-      creditNoteAmount,
     });
     const payableAmount = resolveSalesInvoicePrintNetAmount({
       savedNetAmount: readBillValue(["NetAmount", "netAmount", "NetAmt", "netAmt"], null),
@@ -4292,9 +4290,16 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     const roundingAmount = resolveSalesInvoicePrintRoundingAmount({
       calculatedNetAmount,
       payableAmount,
-      savedRoundingAmount,
+      // With a credit note, the round-off is the one of the original bill.
+      savedRoundingAmount: Math.abs(netAmount - calculatedNetAmount) < 1
+        ? Math.round((netAmount - calculatedNetAmount) * 100) / 100
+        : savedRoundingAmount,
       creditNoteAmount,
     });
+    // Older credit notes were saved with paise; print the whole-rupee difference.
+    const printedCreditNoteAmount = creditNoteAmount > 0 && Math.abs(netAmount - payableAmount - creditNoteAmount) <= 1
+      ? netAmount - payableAmount
+      : Math.round(creditNoteAmount);
     const goodsReturnAmount = safeNumber(
       readBillValue(
         [
@@ -4742,7 +4747,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
         <section class="r2-items"><table><colgroup><col style="width:4%"><col style="width:26%"><col style="width:9%"><col style="width:8%"><col style="width:5%"><col style="width:5%"><col style="width:8%"><col style="width:10%"><col style="width:6%"><col style="width:9%"><col style="width:10%"></colgroup><thead><tr><th>Sr No</th><th>Product Name</th><th>HSN<br>Code</th><th>MRP</th><th>Qty</th><th>Free</th><th>Rate</th><th>Taxable</th><th>GST<br>%</th><th>GST<br>Amt</th><th>Net<br>Amount</th></tr></thead><tbody>${reportTwoItemRows}</tbody></table></section>
         <section class="r2-bottom">${showTaxSummary ? `<div class="r2-tax"><table><thead><tr><th colspan="2">** CGST **</th><th colspan="2">** SGST **</th><th></th></tr><tr><th>TAX %</th><th>TAX Amt</th><th>TAX%</th><th>Tax Amt</th><th>Taxable Amt</th></tr></thead><tbody>${reportTwoTaxRows}</tbody></table></div>` : ""}
           <div class="r2-adjustments">${goodsReturn ? `<div>Goods Return <b>:</b><span>${money(goodsReturnAmount)}</span></div>` : ""}${damageReturn ? `<div>Damage Return <b>:</b><span>${money(damageReturnAmount)}</span></div>` : ""}<div>Spl Disc <b>:</b><span>${money(starDiscountAmount)}</span></div>${showScheme ? `<div>Sch <b>:</b><span>${money(schemeAmount)}</span></div>` : ""}<div>Sec Sch / Display <b>:</b><span>${money(displayAmount)}</span></div><div>Other Disc <b>:</b><span>${money(couponAmount)}</span></div><div>CD <b>:</b><span>${money(cashDiscountAmount)}</span></div><div>Total Units (pcs) <b>:</b><span>${qty(totalItemQuantity)}</span></div><div>Round Off <b>:</b><span>${money(roundingAmount)}</span></div></div>
-          <div class="r2-totals"><div>Gross Amt <b>:</b><strong>${money(grossAmount)}</strong></div><div>Discount Amt <b>:</b><span>${money(totalSchemeCash + totalCnStarDis)}</span></div><div>Total Tax <b>:</b><span>${money(cgstAmount + sgstAmount + igstAmount)}</span></div><div>Credit Note Amt <b>:</b><span>${money(creditNoteAmount)}</span></div><div><strong>Net Amt</strong> <b>:</b><strong>${money(netAmount)}</strong></div><div>Program Payout <b>:</b><span>0.00</span></div><div>TCS Amt <b>:</b><span>${money(tcsAmount)}</span></div><div><strong>Receivable Amt</strong> <b>:</b><strong>${money(payableAmount)}</strong></div></div></section>
+          <div class="r2-totals"><div>Gross Amt <b>:</b><strong>${money(grossAmount)}</strong></div><div>Discount Amt <b>:</b><span>${money(totalSchemeCash + totalCnStarDis)}</span></div><div>Total Tax <b>:</b><span>${money(cgstAmount + sgstAmount + igstAmount)}</span></div><div>Credit Note Amt <b>:</b><span>${money(printedCreditNoteAmount)}</span></div><div><strong>Net Amt</strong> <b>:</b><strong>${money(netAmount)}</strong></div><div>Program Payout <b>:</b><span>0.00</span></div><div>TCS Amt <b>:</b><span>${money(tcsAmount)}</span></div><div><strong>Receivable Amt</strong> <b>:</b><strong>${money(payableAmount)}</strong></div></div></section>
         <footer class="r2-footer">
           <div>Amt in Words : &nbsp;&nbsp; ${text(amountInWords, "Zero Only")}</div>
           ${showBankDetails && (bankName || bankAccountName || bankAccountNo || bankIfsc || bankQrCode) ? `<div class="r2-bank"><b>Bank:</b> ${text(bankName)} &nbsp; <b>A/C:</b> ${text(bankAccountNo)} &nbsp; <b>IFSC:</b> ${text(bankIfsc)} ${bankQrCode ? `<img class="payment-qr" src="${escapeInvoiceHtml(bankQrCode)}" alt="Payment QR code" style="width:18mm;height:18mm;vertical-align:middle">` : ""}</div>` : ""}
@@ -4822,6 +4827,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
             <div><span>Total Discount</span><b>${money(totalSchemeCash + totalCnStarDis)}</b></div>
             <div><span>Total GST</span><b>${money(cgstAmount + sgstAmount + igstAmount)}</b></div>
             <div><span>Cess Amount</span><b>0.00</b></div>
+            <div><span>Round Off</span><b>${money(roundingAmount)}</b></div>
             <div class="r3-net"><strong>Net Payable</strong><strong>${money(payableAmount)}</strong></div>
             <p>FOR &nbsp;&nbsp;&nbsp; ${text(firmName)}</p>
           </div>
@@ -8565,9 +8571,24 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
   const [isInvoiceSalesmanFirstSelection, setIsInvoiceSalesmanFirstSelection] = useState(false);
 
   const [isSettleAdjustMode, setIsSettleAdjustMode] = useState(false);
+  // The open Transaction entry says here whether it has unsaved changes.
+  const transactionExitGuardRef = useRef(null);
+  const leaveTransactionEntry = (open) => {
+    const guard = transactionExitGuardRef.current;
+    if (guard?.unsaved && activeMenu === "transactions" && activeSubMenu === activeTransactionMenu) guard.leave(open);
+    else open();
+  };
+  const discardDialogOpenRef = useRef(false);
+  useEffect(() => {
+    const noteDialog = (event) => { if (event.key === "Escape") discardDialogOpenRef.current = Boolean(document.querySelector(".erp-discard-dialog")); };
+    window.addEventListener("keydown", noteDialog, true);
+    return () => window.removeEventListener("keydown", noteDialog, true);
+  }, []);
   useEffect(() => {
     const returnToDashboard = (event) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      // Escape in the transaction entry's own warning keeps the entry open.
+      if (discardDialogOpenRef.current && transactionExitGuardRef.current?.unsaved) return;
       if (showDashboard && !activeMenu && !activeSubMenu && !openFormFor && !expandedNavMenu) return;
       const restoreDashboard = () => {
         setShowDashboard(true);
@@ -8589,7 +8610,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       if (openFormFor) {
         closeForm();
       }
-      restoreDashboard();
+      leaveTransactionEntry(restoreDashboard);
     };
     window.addEventListener("keydown", returnToDashboard);
     return () => window.removeEventListener("keydown", returnToDashboard);
@@ -9302,8 +9323,9 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
   */
   const invoiceNetBeforeCreditNote =
     Number(invoiceSummary.creditNote || 0) > 0
-      ? invoiceRound(Number(invoiceSummary.originalNet || 0))
-      : Math.round(invoiceRound(Number(invoiceSummary.originalNet || 0)));
+      ? invoiceRound(nearestWholeRupee(invoiceRound(Math.max(0, Number(invoiceSummary.originalNet || 0) - Number(invoiceSummary.creditNote || 0)))) +
+        Number(invoiceSummary.creditNote || 0))
+      : nearestWholeRupee(invoiceRound(Number(invoiceSummary.originalNet || 0)));
 
   /*
   * Final payable after Credit Note.
@@ -9311,7 +9333,7 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
   const invoiceNetPayable =
     Number(invoiceSummary.creditNote || 0) > 0
       ? invoiceRound(Math.max(0, invoiceNetBeforeCreditNote - Number(invoiceSummary.creditNote || 0)))
-      : Math.round(invoiceRound(Math.max(0, invoiceNetBeforeCreditNote)));
+      : nearestWholeRupee(invoiceRound(Math.max(0, invoiceNetBeforeCreditNote)));
 
 
   /* =========================================================
@@ -12746,7 +12768,9 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
       totalCancelAmt
     });
   };
-  const loadSettleLoadBySeriesNo = async (series, no, { resetForm = false } = {}) => {
+  // True while a typed load series or number has not been searched yet.
+  const settleLoadLookupPending = useRef(false);
+  const loadSettleLoadBySeriesNo = async (series, no, { resetForm = false, isStale = () => false } = {}) => {
     try {
       const { distributorId, firmId } = getFirmSession();
 
@@ -12764,6 +12788,8 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
       const res = await secureFetch(`${API_URL}/settle-load?${params.toString()}`);
       const result = await res.json();
+      // Another number was typed meanwhile; this answer is no longer wanted.
+      if (isStale()) return false;
 
       if (!res.ok || !result.success) {
         setSettleLoadData(null);
@@ -12892,19 +12918,26 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
     setSettleLoadFormData(updatedForm);
 
-    if (name === "loadSeries" || name === "loadNo") {
-      const series = String(updatedForm.loadSeries || "").trim();
-      const no = String(updatedForm.loadNo || "").trim();
-
-      if (no) {
-        loadSettleLoadBySeriesNo(series, no);
-      } else {
-        setSettleLoadData(null);
-        setSettleLoadItems([]);
-        setOriginalSettleLoadItems([]);
-        calculateSettleLoadSummary([]);
-      }
+    if ((name === "loadSeries" || name === "loadNo") && settleLoadFormData[name] !== cleanValue) {
+      // The load is searched once the number is complete, never while it is typed.
+      settleLoadLookupPending.current = true;
+      setSettleLoadData(null);
+      setSettleLoadItems([]);
+      setOriginalSettleLoadItems([]);
+      calculateSettleLoadSummary([]);
     }
+  };
+  const searchTypedSettleLoad = () => {
+    const series = String(settleLoadFormData.loadSeries || "").trim();
+    const no = String(settleLoadFormData.loadNo || "").trim();
+    if (isFormReadOnly || !settleLoadLookupPending.current) return;
+    settleLoadLookupPending.current = false;
+    if (no) loadSettleLoadBySeriesNo(series, no, { isStale: () => settleLoadLookupPending.current });
+  };
+  const handleSettleLoadLookupKeyDown = (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    searchTypedSettleLoad();
   };
   const getSettleItemStatus = (item = {}) => {
     const originalBillAmount = Number(
@@ -20180,6 +20213,20 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
   ]
 
   const navigateTransaction = (item, openNew = false) => {
+    const guard = transactionExitGuardRef.current;
+    if (!guard?.unsaved) return openTransactionScreen(item, openNew);
+    // Shows the unsaved entry again before asking whether to discard it.
+    setFeaturePreviewKey(null);
+    setExpandedNavMenu(null);
+    setShowDashboard(false);
+    setActiveMenu("transactions");
+    setActiveSubMenu(activeTransactionMenu);
+    guard.leave(() => openTransactionScreen(item, openNew));
+  };
+  const openTransactionScreen = (item, openNew) => {
+    // Another screen drawn above the transactions is closed first.
+    setFeaturePreviewKey(null);
+    setFeaturePreviewView("entry");
     setTransactionWorkspaceOpened(true);
     setSidebarCollapsed(true);
     setExpandedNavMenu(null);
@@ -29219,11 +29266,6 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       const diBc3 =
         Number(formData.diBc3 || 0);
 
-      const rounding =
-        Number(
-          formData.rounding || 0
-        );
-
       const tcbPercent =
         Number(
           formData.tcbPercent || 0
@@ -29246,6 +29288,9 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       const afterDiBc3 =
         qbtAmt - diBc3;
 
+      let rounding =
+        wholeRupeeRounding(afterDiBc3, formData.rounding);
+
       const netAmt =
         afterDiBc3 + rounding;
 
@@ -29255,7 +29300,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         activeItems.some((item) => formData.poId ? purchaseUsesPoUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit) : purchaseUsesUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit)) &&
         activeItems.every((item) => !item.grossAmountManuallyEdited && Number(item.purRate || 0) > 0)) {
         try {
-          authoritativePreview = calculatePurchaseFinancials({ ...formData, isIgst: isIgstPurchase ? "Y" : "N" },
+          authoritativePreview = calculatePurchaseFinancials({ ...formData, autoRounding: true, isIgst: isIgstPurchase ? "Y" : "N" },
             activeItems.map((item) => ({
               ...item,
               purchaseUnitBasis: (formData.poId ? purchaseUsesPoUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit) : purchaseUsesUnitBasis(item.unitId ?? item.unit, item.purchaseBasicUnit))
@@ -29266,6 +29311,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         }
       }
       if (authoritativePreview) {
+        rounding = authoritativePreview.rounding;
         const calculatedByItem = new Map(activeItems.map((item, index) => [item, authoritativePreview.items[index]]));
         for (const [index, item] of items.entries()) {
           const calculated = calculatedByItem.get(item);
@@ -30928,7 +30974,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         }));
 
       if (linkedPurchase && !editingPurchaseId && validItems.some((item) => !item.selectedBatch)) {
-        alert("Confirm the actual inventory batch for every linked product in Batch Details before saving.");
+        alert("Confirm the received batch in Batch Details for every linked product before saving.");
         return;
       }
 
@@ -30988,6 +31034,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       const purchaseData = {
         ...purchaseFormData,
         ...(!editingPurchaseId ? { purchaseUnitVersion: 1 } : {}),
+        autoRounding: true,
         distributorId,
         firmId,
         firmName,
@@ -34071,6 +34118,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         rounding:
           Number(
             creditNote.RoundingAmount ||
+            creditNote.Rounding ||
             0
           ),
 
@@ -35330,6 +35378,37 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         [name]: cleanValue,
       };
 
+      if (name === "salesman") {
+        const selectedSalesman = salesmen.find((salesman) =>
+          [
+            salesman.salesmanCode,
+            salesman.code,
+            salesman.salesmanName,
+            salesman.name,
+          ].some((candidate) =>
+            String(candidate || "").trim().toLowerCase() ===
+            String(cleanValue || "").trim().toLowerCase()
+          )
+        );
+        updatedForm = {
+          ...updatedForm,
+          salesman:
+            selectedSalesman?.salesmanCode ||
+            selectedSalesman?.code ||
+            selectedSalesman?.salesmanName ||
+            selectedSalesman?.name ||
+            cleanValue,
+          salesmanCode:
+            selectedSalesman?.salesmanCode ||
+            selectedSalesman?.code ||
+            "",
+          salesmanName:
+            selectedSalesman?.salesmanName ||
+            selectedSalesman?.name ||
+            "",
+        };
+      }
+
       /*
       * COMPANY CHANGE
       */
@@ -35405,11 +35484,6 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       setCreditProductDropdownIndex(-1);
 
       /*
-      * Clear products belonging to the previous company.
-      */
-      setCreditNoteItems([]);
-      calcCreditNoteSummary([]);
-      /*
       * Credit Note voucher number.
       */
       if (name === "creditNoteSeries") {
@@ -35435,6 +35509,8 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
           );
         } else {
           setCreditBillLoadMessage("");
+          setCreditNoteItems([]);
+          calcCreditNoteSummary([]);
         }
       }
     };
@@ -35979,9 +36055,6 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       const coupon =
         creditNumber(previous.coupon);
 
-      const rounding =
-        creditNumber(previous.rounding);
-
       const tcsPercent =
         creditNumber(previous.tcsPercent);
 
@@ -35990,15 +36063,17 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         tcsPercent /
         100;
 
-      const netAmount =
+      const exactNetAmount =
         totals.taxableAmt +
         totals.gstAmt +
         totals.cessAmt +
         tcsAmount +
         addLess -
         display -
-        coupon +
-        rounding;
+        coupon;
+
+      const rounding = wholeRupeeRounding(exactNetAmount);
+      const netAmount = exactNetAmount + rounding;
 
       return {
         ...previous,
@@ -36019,6 +36094,7 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         cessAmt: totals.cessAmt.toFixed(2),
 
         tcsAmt: tcsAmount.toFixed(2),
+        rounding: rounding.toFixed(2),
         netAmt: netAmount.toFixed(2),
       };
     });
@@ -37872,6 +37948,46 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
           bill.salesman ??
           ""
         ).trim();
+        const billSalesmanValues = [salesmanCode, salesmanName]
+          .map((value) => String(value || "").trim().toLowerCase())
+          .filter(Boolean);
+        const matchedSalesman = salesmen.find((salesman) =>
+          [
+            salesman.salesmanCode,
+            salesman.code,
+            salesman.salesmanName,
+            salesman.name,
+          ].some((candidate) =>
+            billSalesmanValues.includes(String(candidate || "").trim().toLowerCase())
+          )
+        );
+        const originalSalesmanCode = String(
+          currentForm.salesmanCode ||
+          bill.salesmanCode ||
+          bill.SalesmanCode ||
+          ""
+        ).trim();
+        const originalSalesmanName = String(
+          currentForm.salesmanName ||
+          bill.salesmanName ||
+          bill.SalesmanName ||
+          bill.salesman ||
+          bill.Salesman ||
+          ""
+        ).trim();
+        const resolvedSalesmanCode = String(
+          matchedSalesman?.salesmanCode || matchedSalesman?.code || salesmanCode || originalSalesmanCode
+        ).trim();
+        const resolvedSalesmanName = String(
+          matchedSalesman?.salesmanName || matchedSalesman?.name || salesmanName || originalSalesmanName
+        ).trim();
+        const resolvedSalesmanValue =
+          matchedSalesman?.salesmanCode ||
+          matchedSalesman?.code ||
+          matchedSalesman?.salesmanName ||
+          matchedSalesman?.name ||
+          resolvedSalesmanCode ||
+          resolvedSalesmanName;
 
         const godownCode = String(
           bill.GDCode ??
@@ -38271,8 +38387,9 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
 
           godown: godownCode,
 
-          salesman: salesmanName,
-          salesmanCode,
+          salesman: resolvedSalesmanValue,
+          salesmanCode: resolvedSalesmanCode,
+          salesmanName: resolvedSalesmanName,
 
           tinNo: String(
             bill.TinNo ??
@@ -38348,7 +38465,9 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
               minimumFractionDigits: 2,
               maximumFractionDigits: 2,
             }
-          )} outstanding`
+          )} outstanding${!matchedSalesman && (originalSalesmanCode || originalSalesmanName)
+            ? ` — Warning: original salesman ${originalSalesmanName || originalSalesmanCode} is inactive or missing.`
+            : ""}`
         );
       } catch (error) {
         if (error.name === "AbortError") {
@@ -38367,8 +38486,41 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         setCreditBillLoading(false);
       }
     },
-    [creditNoteFormData, products, companies]
+    [creditNoteFormData, products, companies, salesmen]
   );
+
+  useEffect(() => {
+    if (openFormFor !== "Credit Note" || !salesmen.length) return;
+    const code = String(
+      creditNoteFormData.salesmanCode ||
+      creditNoteFormData.salesman ||
+      ""
+    ).trim();
+    const name = String(creditNoteFormData.salesmanName || "").trim();
+    if (!code && !name) return;
+    const matches = salesmen.find((salesman) =>
+      [salesman.salesmanCode, salesman.code, salesman.salesmanName, salesman.name]
+        .some((candidate) =>
+          [code, name].some((selected) =>
+            selected && String(candidate || "").trim().toLowerCase() === selected.toLowerCase()
+          )
+        )
+    );
+    if (!matches) return;
+    const resolvedCode = String(matches.salesmanCode || matches.code || "").trim();
+    const resolvedName = String(matches.salesmanName || matches.name || "").trim();
+    if (
+      String(creditNoteFormData.salesmanCode || "") === resolvedCode &&
+      String(creditNoteFormData.salesmanName || "") === resolvedName &&
+      String(creditNoteFormData.salesman || "") === (resolvedCode || resolvedName)
+    ) return;
+    setCreditNoteFormData((previous) => ({
+      ...previous,
+      salesman: resolvedCode || resolvedName,
+      salesmanCode: resolvedCode,
+      salesmanName: resolvedName,
+    }));
+  }, [salesmen, openFormFor, creditNoteFormData.salesman, creditNoteFormData.salesmanCode, creditNoteFormData.salesmanName]);
 
 
   /*
@@ -39611,18 +39763,20 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
     });
     const tcsPercent = parseFloat(debitNoteSummary.tcsPercent) || 0;
     const tcsAmt = invoiceRound(taxableAmt * tcsPercent / 100);
-    const netAmt = invoiceRound(
+    const exactNetAmt = invoiceRound(
       taxableAmt + gstAmt + cessAmt + tcsAmt +
       (parseFloat(debitNoteSummary.beforeVatAddAmt) || 0) -
-      (parseFloat(debitNoteSummary.afterVatDiscAmt) || 0) +
-      (parseFloat(debitNoteSummary.rounding) || 0)
+      (parseFloat(debitNoteSummary.afterVatDiscAmt) || 0)
     );
+    const rounding = wholeRupeeRounding(exactNetAmt);
+    const netAmt = invoiceRound(exactNetAmt + rounding);
     setDebitNoteSummary({
       ...debitNoteSummary,
       grossAmt,
       gstAmt,
       beforeVatDiscAmt: taxableAmt,
       afterVatDiscAmt: taxableAmt,
+      rounding: rounding.toFixed(2),
       netAmt: netAmt.toFixed(2),
       tcsAmt: tcsAmt.toFixed(2)
     });
@@ -43993,13 +44147,14 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
         row.accountName ??
         "",
 
-      billAmount:
+      billAmount: Math.round(Number(
         row.billAmount ??
         row.BillAmt ??
         row.amount ??
         row.Amount ??
         row.netAmount ??
-        0,
+        0
+      ) || 0),
 
       cash:
         row.cash ??
@@ -44249,31 +44404,16 @@ ALLOW CHANGE STAR AMOUNT — FINAL SAVE PROTECTION
       ).size
     ) || 0;
 
-  const printLoadTotalAmount =
-    Number(
-      printLoadHeader.totalAmount ??
-      printLoadHeader.totalAmt ??
-      printLoadData?.totalAmount
-    ) ||
-    printLoadItems.reduce(
-      (total, row) =>
-        total +
-        Number(
-          printLoadFormData.reportLevel ===
-            "party_wise"
-            ? getPrintLoadValue(
-              row,
-              "billAmount",
-              0
-            )
-            : getPrintLoadValue(
-              row,
-              "netAmount",
-              0
-            )
-        ),
-      0
-    );
+  // Bills are payable in whole rupees, so their total is too.
+  const printLoadTotalAmount = Math.round(
+    printLoadFormData.reportLevel === "party_wise" && printLoadItems.length
+      ? printLoadItems.reduce((total, row) => total + Number(getPrintLoadValue(row, "billAmount", 0) || 0), 0)
+      : Number(
+        printLoadHeader.totalAmount ??
+        printLoadHeader.totalAmt ??
+        printLoadData?.totalAmount
+      ) || printLoadItems.reduce((total, row) => total + Number(getPrintLoadValue(row, "netAmount", 0) || 0), 0)
+  );
   const handlePrint = () => {
     const printContent = document.getElementById("print-load-content");
     if (!printContent) return;
@@ -46290,18 +46430,9 @@ else if (item === 'Import Data From Desktop') {
         gstAmount +
         addLessAmount;
 
-      const roundedOriginalNetAmount =
-        Math.round(
-          (originalNetAmount + Number.EPSILON) * 100
-        ) / 100;
-
-      const netAmount =
-        Math.round(roundedOriginalNetAmount + Number.EPSILON);
-
-      const roundingAmount =
-        Math.round(
-          (netAmount - roundedOriginalNetAmount + Number.EPSILON) * 100
-        ) / 100;
+      const roundedOriginalNetAmount = roundMoney(originalNetAmount);
+      const netAmount = nearestWholeRupee(roundedOriginalNetAmount);
+      const roundingAmount = roundMoney(netAmount - roundedOriginalNetAmount);
 
       const payload = {
         distributorId,
@@ -46423,6 +46554,7 @@ else if (item === 'Import Data From Desktop') {
 
         NetAmount: netAmount,
         RoundingAmount: roundingAmount,
+        Rounding: roundingAmount,
 
         TotalQty: validItems.reduce(
           (sum, item) =>
@@ -63646,7 +63778,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                   return;
                 }
                 if (openFormFor) closeForm();
-                restoreDashboard();
+                leaveTransactionEntry(restoreDashboard);
               }}>
                 <span className="dashboard-brand"><span className="dashboard-brand-icon"><img src={dashLogo} alt="" /></span><span className="dashboard-brand-text"><strong>Total Solution ERP</strong></span></span>
               </button>
@@ -66065,6 +66197,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                         placeholder="Enter series"
                         value={settleLoadFormData.loadSeries || ""}
                         onChange={handleSettleLoadInputChange}
+                        onBlur={searchTypedSettleLoad}
+                        onKeyDown={handleSettleLoadLookupKeyDown}
                         disabled={isFormReadOnly}
                       />
                     </div>
@@ -66080,6 +66214,8 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                         placeholder="Enter load number"
                         value={settleLoadFormData.loadNo || ""}
                         onChange={handleSettleLoadInputChange}
+                        onBlur={searchTypedSettleLoad}
+                        onKeyDown={handleSettleLoadLookupKeyDown}
                         disabled={isFormReadOnly}
                         required
                       />
@@ -74456,6 +74592,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
             {transactionWorkspaceOpened && (
               <div hidden={!(activeMenu === "transactions" && activeSubMenu === activeTransactionMenu)}>
               <Transaction
+                exitGuardRef={transactionExitGuardRef}
                 salesInvoices={salesListData}
                 salesmen={activeTransactionMenu === "Receipt" ? receiptLookups.salesmen : salesmen}
                 areas={areas}

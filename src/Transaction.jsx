@@ -1,16 +1,21 @@
 import React, { useState, useCallback, useEffect, useRef } from "react";
 import SearchablePartySelect from "./components/SearchablePartySelect";
+import PaymentAccountSelect from "./components/PaymentAccountSelect";
+import { exportPaymentsToExcel, exportPaymentsToPdf } from "./utils/paymentListExport";
+import { exportContraToExcel, exportContraToPdf } from "./utils/contraListExport";
 import BankReconciliation from "./BankReconciliation";
-import { secureFetch, usePermission } from "./SecuritySetup";
+import { secureFetch as apiFetch, usePermission } from "./SecuritySetup";
 import "./Transaction.css";
 import "./VoucherForms.css";
+import "./TransactionStandard.css";
 import { useERP } from "./context/ERPContext";
 import { API_URL } from "./api/config";
 import { businessDateIST } from "./utils/businessDate";
 import { renderPdcDocketPrint } from "./utils/pdcDocketPrint";
 import { useFormExitGuard } from "./components/UnsavedChangesDialog";
 import { appAlert, appConfirm, appPrompt } from "./components/dialogService";
-import { isBusinessSuccessMessage } from "./components/successFeedback";
+import { collectionStatus, docketStatus, exportVouchers, missingReceipts, voucherStatus } from "./utils/voucherListExport";
+import { readAllVouchers, useVoucherList } from "./hooks/useVoucherList";
 import {
   Plus,
   FileSpreadsheet,
@@ -41,14 +46,39 @@ import {
   Building2,
   ArrowLeftRight,
   IndianRupee,
+  RotateCcw,
 } from "lucide-react";
 
-const alert = (message) => appAlert({
-  type: isBusinessSuccessMessage(message) ? "success" : "information",
-  title: isBusinessSuccessMessage(message) ? "Successfully completed" : "Information",
-  message: String(message || ""),
-  confirmText: "OK",
-});
+// The caller knows whether the server accepted the entry, so it chooses the
+// notice. The words of a message never decide it.
+const showNotice = (type, title) => (message) => appAlert({ type, title, message: String(message || ""), confirmText: "OK" });
+const alert = showNotice("warning", "Please check");
+const alertDone = showNotice("success", "Successfully completed");
+const alertFailed = showNotice("error", "Not completed");
+
+const BOUNCEABLE = ["PRESENTED"];
+
+const OFFLINE = {
+  GET: "The server could not be reached. Check the connection and try again.",
+  POST: "The server did not answer, so it is not known whether this entry was saved. It is still on the screen. Check the connection and press Save again: the same entry is not saved twice.",
+  PUT: "The server did not answer, so it is not known whether this change was saved. Check the connection, then open the voucher again from the list before repeating the change.",
+  DELETE: "The server did not answer, so it is not known whether this voucher was cancelled. Check the connection and refresh the list.",
+};
+// Every save and cancel below shows the server's answer itself, so a refused
+// permission is reported once.
+const secureFetch = async (url, options = {}) => {
+  const method = String(options.method || "GET").toUpperCase();
+  try {
+    return await apiFetch(url, method === "GET" ? options : { ...options, callerShowsDenied: true });
+  } catch (error) {
+    if (error instanceof TypeError) throw Object.assign(new Error(OFFLINE[method] || OFFLINE.GET), { offline: true });
+    throw error;
+  }
+};
+const voucherLabel = (series, number) => [series, number].filter(Boolean).join("-");
+
+// Identifies one voucher entry, so saving it twice cannot create two vouchers.
+const newRequestKey = (prefix) => globalThis.crypto?.randomUUID?.() || `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
 const notifyReceiptCommitted = () => {
   window.dispatchEvent(new Event("erp:receipt-committed"));
@@ -57,6 +87,383 @@ const notifyReceiptCommitted = () => {
     channel.postMessage(null);
     channel.close();
   }
+};
+
+const roundPaymentAmount = (value) => Math.round((Number(value) || 0) * 100) / 100;
+const paymentItemBalance = (item) =>
+  roundPaymentAmount(Number(item.amount || 0) - Number(item.previouslyAdjusted || 0) - (Number(item.newAdjusted) || 0));
+const paymentVoucherLabel = (header) => [header.vSeries, header.vNo].filter(Boolean).join("-");
+// Contra moves money From one cash/bank account (credit) To another (debit).
+const noContraAccounts = { creditAccountCode: "", creditAccountName: "", debitAccountCode: "", debitAccountName: "" };
+const contraPurposes = (type) => ({
+  "CASH DEPOSIT": { from: "cash", to: "bank" },
+  "CASH WITHDRAWAL": { from: "bank", to: "cash" },
+  "BANK TRANSFER": { from: "bank", to: "bank" },
+}[type] || { from: "source", to: "source" });
+const isCashPayment = (header) => /^cash/i.test(String(header.bankCashGroup || header.bankCash || "").trim());
+const createEmptyPaymentForm = () => ({
+  vDate: businessDateIST(), vSeries: "", vNo: "", bankCash: "", bankCashName: "",
+  partyCode: "", partyName: "", partyGroup: "", amount: "",
+  adjustments: [
+    { accountCode: "", accountName: "", amount: "", drCr: "Dr" },
+    { accountCode: "", accountName: "", amount: "", drCr: "Cr" },
+  ],
+  chqNo: "", chqDate: "", clearingDate: "", narr: "", partyBankName: "", bankAccountNo: "",
+});
+
+// Selection windows of the Collection Voucher.
+const BillSelectionModal = ({ isOpen, onClose, bills, onConfirm }) => {
+  const [selectedBills, setSelectedBills] = useState([]);
+  const [selectAll, setSelectAll] = useState(false);
+
+  useEffect(() => {
+    if (isOpen && bills) {
+      const initialSelected = bills.filter(bill => bill.selected).map(bill => bill.id);
+      setSelectedBills(initialSelected);
+      setSelectAll(initialSelected.length === bills.length && bills.length > 0);
+    }
+  // Only when the window opens: a refresh behind it must not clear the ticks.
+  }, [isOpen]);
+
+  const handleSelectAll = () => {
+    if (selectAll) {
+      setSelectedBills([]);
+      setSelectAll(false);
+    } else {
+      const allBillIds = bills.map(bill => bill.id);
+      setSelectedBills(allBillIds);
+      setSelectAll(true);
+    }
+  };
+
+  const handleBillSelect = (billId) => {
+    setSelectedBills(prev => {
+      const newSelection = prev.includes(billId)
+        ? prev.filter(id => id !== billId)
+        : [...prev, billId];
+      setSelectAll(newSelection.length === bills.length);
+      return newSelection;
+    });
+  };
+
+  const handleConfirm = () => {
+    const updatedBills = bills.map(bill => ({
+      ...bill,
+      selected: selectedBills.includes(bill.id),
+      collectionAmt: selectedBills.includes(bill.id) ? bill.balance : 0
+    }));
+    onConfirm(updatedBills);
+    onClose();
+  };
+
+  if (!isOpen) return null;
+
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div className="modal-container bill-selection-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h3>Select Bills ({bills.length})</h3>
+          <button className="modal-close-btn" onClick={onClose}>×</button>
+        </div>
+
+        <div className="modal-body">
+          <div className="modal-toolbar">
+            <button className="btn-select-all-modal" onClick={handleSelectAll}>
+              {selectAll ? 'Deselect All' : 'Select All'}
+            </button>
+            <div className="modal-stats">
+              <span>Selected: {selectedBills.length} / {bills.length} bills</span>
+            </div>
+          </div>
+
+          <div className="modal-table-container">
+            <table className="modal-bills-table">
+              <thead>
+                <tr>
+                  <th style={{ width: '40px' }}>
+                    <input
+                      type="checkbox"
+                      checked={selectAll}
+                      onChange={handleSelectAll}
+                    />
+                  </th>
+                  <th>Bill Series</th>
+                  <th>Bill No</th>
+                  <th>Bill Date</th>
+                  <th>Party Code</th>
+                  <th>Party Name</th>
+                  <th style={{ textAlign: 'right' }}>Bill Amt</th>
+                  <th style={{ textAlign: 'right' }}>Balance</th>
+                </tr>
+              </thead>
+              <tbody>
+                {bills.length === 0 ? (
+                  <tr>
+                    <td colSpan="8" className="no-data">No bills available</td>
+                  </tr>
+                ) : (
+                  bills.map((bill) => (
+                    <tr key={bill.id}>
+                      <td className="text-center">
+                        <input
+                          type="checkbox"
+                          checked={selectedBills.includes(bill.id)}
+                          onChange={() => handleBillSelect(bill.id)}
+                        />
+                      </td>
+                      <td>{bill.billSeries || "-"}</td>
+                      <td>{bill.billNo || "-"}</td>
+                      <td>{bill.billDate || "-"}</td>
+                      <td>{bill.partyCode || "-"}</td>
+                      <td>{bill.partyName || "-"}</td>
+                      <td style={{ textAlign: 'right' }}>₹{Number(bill.billAmt || 0).toFixed(2)}</td>
+                      <td style={{ textAlign: 'right' }}>₹{Number(bill.balance || 0).toFixed(2)}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="modal-footer">
+          <button className="btn-modal-confirm" onClick={handleConfirm}>Confirm Selection</button>
+          <button className="btn-modal-cancel" onClick={onClose}>Cancel</button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const SalesmanSelectionModal = ({ isOpen, onClose, salesmen, onConfirm }) => {
+  const [selectedSalesmen, setSelectedSalesmen] = useState([]);
+  const [selectAll, setSelectAll] = useState(false);
+
+  useEffect(() => {
+    if (isOpen && salesmen) {
+      const initialSelected = salesmen.filter(s => s.selected).map(s => s.code);
+      setSelectedSalesmen(initialSelected);
+      setSelectAll(initialSelected.length === salesmen.length && salesmen.length > 0);
+    }
+  // Only when the window opens: a refresh behind it must not clear the ticks.
+  }, [isOpen]);
+
+  const handleSelectAll = () => {
+    if (selectAll) {
+      setSelectedSalesmen([]);
+      setSelectAll(false);
+    } else {
+      const allSalesmanCodes = salesmen.map(s => s.code);
+      setSelectedSalesmen(allSalesmanCodes);
+      setSelectAll(true);
+    }
+  };
+
+  const handleSalesmanSelect = (salesmanCode) => {
+    setSelectedSalesmen(prev => {
+      const newSelection = prev.includes(salesmanCode)
+        ? prev.filter(code => code !== salesmanCode)
+        : [...prev, salesmanCode];
+      setSelectAll(newSelection.length === salesmen.length);
+      return newSelection;
+    });
+  };
+
+  const handleConfirm = () => {
+    const updatedSalesmen = salesmen.map(salesman => ({
+      ...salesman,
+      selected: selectedSalesmen.includes(salesman.code)
+    }));
+    onConfirm(updatedSalesmen);
+    onClose();
+  };
+
+  if (!isOpen) return null;
+
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div className="modal-container salesman-selection-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h3>Select Salesmen</h3>
+          <button className="modal-close-btn" onClick={onClose}>×</button>
+        </div>
+
+        <div className="modal-body">
+          <div className="modal-toolbar">
+            <button className="btn-select-all-modal" onClick={handleSelectAll}>
+              {selectAll ? 'Deselect All' : 'Select All'}
+            </button>
+            <div className="modal-stats">
+              <span>Selected: {selectedSalesmen.length} / {salesmen.length} salesmen</span>
+            </div>
+          </div>
+
+          <div className="modal-table-container">
+            <table className="modal-bills-table">
+              <thead>
+                <tr>
+                  <th style={{ width: '40px' }}>
+                    <input
+                      type="checkbox"
+                      checked={selectAll}
+                      onChange={handleSelectAll}
+                    />
+                  </th>
+                  <th>Salesman Name</th>
+                  <th>Total Bills</th>
+                  <th style={{ textAlign: 'right' }}>Total Amount</th>
+                </tr>
+              </thead>
+              <tbody>
+                {salesmen.length === 0 ? (
+                  <tr>
+                    <td colSpan="4" className="no-data">No salesmen with pending bills</td>
+                  </tr>
+                ) : (
+                  salesmen.map((salesman) => (
+                    <tr key={salesman.code}>
+                      <td className="text-center">
+                        <input
+                          type="checkbox"
+                          checked={selectedSalesmen.includes(salesman.code)}
+                          onChange={() => handleSalesmanSelect(salesman.code)}
+                        />
+                      </td>
+                      <td>{salesman.name}</td>
+                      <td className="text-center">{salesman.bills.length}</td>
+                      <td style={{ textAlign: 'right' }}>
+                        ₹{salesman.bills.reduce((sum, b) => sum + (Number(b.balance) || 0), 0).toFixed(2)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="modal-footer">
+          <button className="btn-modal-confirm" onClick={handleConfirm}>Confirm Selection</button>
+          <button className="btn-modal-cancel" onClick={onClose}>Cancel</button>
+        </div>
+      </div>
+    </div>
+  );
+};
+const AreaSelectionModal = ({ isOpen, onClose, areas, onConfirm }) => {
+  const [selectedAreas, setSelectedAreas] = useState([]);
+  const [selectAll, setSelectAll] = useState(false);
+
+  useEffect(() => {
+    if (isOpen && areas) {
+      const initialSelected = areas.filter(a => a.selected).map(a => a.code);
+      setSelectedAreas(initialSelected);
+      setSelectAll(initialSelected.length === areas.length && areas.length > 0);
+    }
+  // Only when the window opens: a refresh behind it must not clear the ticks.
+  }, [isOpen]);
+
+  const handleSelectAll = () => {
+    if (selectAll) {
+      setSelectedAreas([]);
+      setSelectAll(false);
+    } else {
+      const allAreaCodes = areas.map(a => a.code);
+      setSelectedAreas(allAreaCodes);
+      setSelectAll(true);
+    }
+  };
+
+  const handleAreaSelect = (areaCode) => {
+    setSelectedAreas(prev => {
+      const newSelection = prev.includes(areaCode)
+        ? prev.filter(code => code !== areaCode)
+        : [...prev, areaCode];
+      setSelectAll(newSelection.length === areas.length);
+      return newSelection;
+    });
+  };
+
+  const handleConfirm = () => {
+    const updatedAreas = areas.map(area => ({
+      ...area,
+      selected: selectedAreas.includes(area.code)
+    }));
+    onConfirm(updatedAreas);
+    onClose();
+  };
+
+  if (!isOpen) return null;
+
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div className="modal-container area-selection-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h3>Select Areas</h3>
+          <button className="modal-close-btn" onClick={onClose}>×</button>
+        </div>
+
+        <div className="modal-body">
+          <div className="modal-toolbar">
+            <button className="btn-select-all-modal" onClick={handleSelectAll}>
+              {selectAll ? 'Deselect All' : 'Select All'}
+            </button>
+            <div className="modal-stats">
+              <span>Selected: {selectedAreas.length} / {areas.length} areas</span>
+            </div>
+          </div>
+
+          <div className="modal-table-container">
+            <table className="modal-bills-table">
+              <thead>
+                <tr>
+                  <th style={{ width: '40px' }}>
+                    <input
+                      type="checkbox"
+                      checked={selectAll}
+                      onChange={handleSelectAll}
+                    />
+                  </th>
+                  <th>Area Name</th>
+                  <th>Total Bills</th>
+                  <th style={{ textAlign: 'right' }}>Total Amount</th>
+                </tr>
+              </thead>
+              <tbody>
+                {areas.length === 0 ? (
+                  <tr>
+                    <td colSpan="4" className="no-data">No areas with pending bills</td>
+                  </tr>
+                ) : (
+                  areas.map((area) => (
+                    <tr key={area.code}>
+                      <td className="text-center">
+                        <input
+                          type="checkbox"
+                          checked={selectedAreas.includes(area.code)}
+                          onChange={() => handleAreaSelect(area.code)}
+                        />
+                      </td>
+                      <td>{area.name}</td>
+                      <td className="text-center">{area.bills.length}</td>
+                      <td style={{ textAlign: 'right' }}>
+                        ₹{area.bills.reduce((sum, b) => sum + (Number(b.balance) || 0), 0).toFixed(2)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="modal-footer">
+          <button className="btn-modal-confirm" onClick={handleConfirm}>Confirm Selection</button>
+          <button className="btn-modal-cancel" onClick={onClose}>Cancel</button>
+        </div>
+      </div>
+    </div>
+  );
 };
 
 const Transaction = ({
@@ -76,13 +483,16 @@ const Transaction = ({
   setActiveTransaction,
   setTransactionFormMode,
   autoVoucherNo = true,
+  exitGuardRef,
 }) => {
   const {
+    dirty: transactionFormDirty,
     markDirty: markTransactionFormDirty,
     resetDirty: resetTransactionFormDirty,
     requestCancel: requestTransactionFormCancel,
     dialog: transactionFormExitDialog,
   } = useFormExitGuard();
+  const [isFormReadOnly, setIsFormReadOnly] = useState(false);
   const [transactionSaveBusy, setTransactionSaveBusy] = useState(false);
   const transactionSaveInFlightRef = useRef(false);
   const activeTransactionRef = useRef(activeTransaction);
@@ -96,7 +506,7 @@ const Transaction = ({
   });
   const isActiveTransactionForm = transactionFormMode?.[activeTransaction] === true;
   const runTransactionSave = async (saveAction) => {
-    if (transactionSaveInFlightRef.current || typeof saveAction !== "function") return;
+    if (isFormReadOnly || transactionSaveInFlightRef.current || typeof saveAction !== "function") return;
     transactionSaveInFlightRef.current = true;
     setTransactionSaveBusy(true);
     try {
@@ -111,6 +521,57 @@ const Transaction = ({
       resetTransactionFormDirty();
       onDiscard();
     }, { saving: transactionSaveBusy || transactionSaveInFlightRef.current });
+  };
+  // Excel and PDF copies hold every voucher of the applied search and filters.
+  const [exportingList, setExportingList] = useState(false);
+  const exportList = async (kind, path, filters, format) => {
+    setExportingList(true);
+    try {
+      const vouchers = await readAllVouchers(path, { distributorId: localStorage.getItem("distributorId") || "", firmId: localStorage.getItem("firmId") || "", ...filters });
+      if (!vouchers.length) return alert("There is nothing to export for the current search and filters.");
+      await exportVouchers(kind, format, vouchers, businessDateIST(), localStorage.getItem("firmName") || "");
+    } catch (error) {
+      console.error(`${kind} export error:`, error);
+      alertFailed(`The list could not be exported. ${error.message || "Please try again."}`);
+    } finally {
+      setExportingList(false);
+    }
+  };
+  const exportButtons = (kind, path, filters, excelClass, pdfClass, iconSize = 15) => <>
+    <button type="button" className={excelClass} disabled={exportingList} onClick={() => exportList(kind, path, filters, "excel")}>
+      <FileSpreadsheet size={iconSize} /> {exportingList ? "Exporting..." : "Export Excel"}
+    </button>
+    <button type="button" className={pdfClass} disabled={exportingList} onClick={() => exportList(kind, path, filters, "pdf")}>
+      <FileText size={iconSize} /> Export PDF
+    </button>
+  </>;
+  // Lists show active vouchers unless cancelled ones are asked for.
+  const statusFilter = (className, value, onChange) => (
+    <div className={className}>
+      <label>Status</label>
+      <select value={value || ""} onChange={(event) => onChange("status", event.target.value)}>
+        <option value="">Active</option>
+        <option value="CANCELLED">Cancelled</option>
+        <option value="ALL">Active and cancelled</option>
+      </select>
+    </div>
+  );
+  const statusBadge = (text) => <span className={`transaction-status-badge ${text === "Cancelled" ? "cancelled" : /^(Pending|Not|Partly)/.test(text) ? "pending" : "done"}`}>{text}</span>;
+  // The version each open voucher was read at; an edit sends it back.
+  const openedVersion = useRef("");
+  const resetTransactionForm = (menu) => ({
+    Receipt: resetReceiptForm, Payment: () => { setEditPaymentId(null); resetPaymentForm(); },
+    "Journal Voucher": () => { setEditJournalId(null); resetJournalForm(); }, "Cheque Bounce": resetChequeBounceForm,
+    "PDC Docket": resetPDCDocketForm, Contra: resetContraForm, "Collection Voucher": resetCollectionVoucherForm,
+  }[menu]?.());
+  // The Transactions menu asks here before it opens another screen.
+  if (exitGuardRef) exitGuardRef.current = {
+    unsaved: isActiveTransactionForm && !isFormReadOnly && (transactionFormDirty || transactionSaveBusy),
+    leave: (open) => requestTransactionFormExit(() => {
+      if (isActiveTransactionForm) resetTransactionForm(activeTransaction);
+      setIsFormReadOnly(false);
+      open();
+    }),
   };
   useEffect(() => {
     resetTransactionFormDirty();
@@ -127,7 +588,6 @@ const collectionVoucherPermission = usePermission("TRANSACTIONS", "COLLECTION_VO
 const erpContext = useERP();
 
 const { state, dispatch } = useERP();
-  const [isFormReadOnly, setIsFormReadOnly] = useState(false);
 
   useEffect(() => {
     if (!isFormReadOnly) return undefined;
@@ -202,40 +662,42 @@ const { state, dispatch } = useERP();
     }));
   };
   const [openingReceiptBills, setOpeningReceiptBills] = useState([]);
-  const [openingPaymentBills, setOpeningPaymentBills] = useState([]);
   const [openingBillsError, setOpeningBillsError] = useState('');
+  const [openingBillsReady, setOpeningBillsReady] = useState(false);
   const loadOpeningBills = useCallback(async () => {
-    const kind = activeTransaction === 'Receipt' ? 'receipt' : activeTransaction === 'Payment' ? 'payment' : '';
-    if (!kind) return;
+    if (activeTransaction !== 'Receipt') return;
     try {
-      const response = await secureFetch(API_URL + '/transaction/' + kind + '/opening-bills');
+      const response = await secureFetch(API_URL + '/transaction/receipt/opening-bills');
       const result = await response.json();
       if (!response.ok || !result.success) throw new Error(result.message || 'Opening balances could not be loaded.');
-      (kind === 'receipt' ? setOpeningReceiptBills : setOpeningPaymentBills)(result.data || []);
+      setOpeningReceiptBills(result.data || []);
       setOpeningBillsError('');
+      setOpeningBillsReady(true);
     } catch (error) { setOpeningBillsError(error.message); }
   }, [activeTransaction]);
   useEffect(() => {
     const receiptFormIsOpen =
       activeTransaction === "Receipt" &&
       transactionFormMode?.["Receipt"] === true;
-    const paymentFormIsOpen =
-      activeTransaction === "Payment" &&
-      transactionFormMode?.["Payment"] === true;
 
-    if (receiptFormIsOpen || paymentFormIsOpen) {
+    if (receiptFormIsOpen) {
       loadOpeningBills();
     }
   }, [
     activeTransaction,
     loadOpeningBills,
     transactionFormMode?.["Receipt"],
-    transactionFormMode?.["Payment"],
   ]);
   const [pendingBillsApi, setPendingBillsApi] =
     useState([]);
   const [receiptSalesBills, setReceiptSalesBills] = useState([]);
   const [receiptBillsStatus, setReceiptBillsStatus] = useState("loading");
+  const [receiptBillsVersion, setReceiptBillsVersion] = useState(0);
+  const [receiptCustomers, setReceiptCustomers] = useState([]);
+  // True once the operator allocates bills by hand or opens a saved receipt:
+  // those allocations are then kept when the amount changes.
+  const receiptAllocationKept = useRef(false);
+  const receiptPartyQuestion = useRef(false);
   // const [salesmanBills, setSalesmanBills] = useState([]);
   //  const [areaBills, setAreaBills] = useState([]);
   const openTransactionEntry = (menu, { readOnly = false } = {}) => {
@@ -253,7 +715,8 @@ const { state, dispatch } = useERP();
         transactionType: "CASH DEPOSIT",
 
         amount: "",
-        narration: ""
+        narration: "",
+        ...noContraAccounts
       });
     }
 
@@ -276,51 +739,14 @@ const { state, dispatch } = useERP();
       setTotalChequeCollection(0);
       setTotalBills(0);
     }
-    if (menu === "Receipt") {
-  setEditReceiptId(null);
-
-  setReceiptFormData(
-    (previous) => ({
-      ...previous,
-
-      receiptDate:
-        new Date()
-          .toISOString()
-          .split("T")[0],
-
-      rno:
-        autoVoucherNo === true
-          ? String(
-              (state.receipts || [])
-                .length + 1
-            )
-          : "",
-    })
-  );
-}
+    // A new entry starts empty, whatever was open before it.
+    if (menu === "Receipt" || menu === "PDC Docket") resetTransactionForm(menu);
 
 if (menu === "Payment") {
   setEditPaymentId(null);
   paymentIdempotencyKey.current =
     globalThis.crypto?.randomUUID?.() || `payment-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  setPaymentFormData(
-    (previous) => ({
-      ...previous,
-
-      vDate:
-        new Date()
-          .toISOString()
-          .split("T")[0],
-
-      vNo:
-        autoVoucherNo === true
-          ? String(
-              (state.payments?.length ||
-                0) + 1
-            )
-          : "",
-    })
-  );
+  resetPaymentForm();
 }
 
 if (
@@ -329,47 +755,7 @@ if (
 ) {
   setEditJournalId(null);
   journalIdempotencyKey.current = globalThis.crypto?.randomUUID?.() || `journal-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  setJournalFormData(
-    (previous) => ({
-      ...previous,
-
-      vDate:
-        new Date()
-          .toISOString()
-          .split("T")[0],
-
-      vNo:
-        autoVoucherNo === true
-          ? String(
-              (state.journals?.length ||
-                0) + 1
-            )
-          : "",
-    })
-  );
-}
-
-if (menu === "PDC Docket") {
-  setEditPDCDocketId(null);
-
-  setPDCDocketFormData(
-    (previous) => ({
-      ...previous,
-
-      depositDate:
-        new Date()
-          .toISOString()
-          .split("T")[0],
-
-      docVNo:
-        autoVoucherNo === true
-          ? String(
-              (state.pdcDockets?.length ||
-                0) + 1
-            )
-          : "",
-    })
-  );
+  resetJournalForm();
 }
 
     setTransactionFormMode((previous) => ({
@@ -396,16 +782,9 @@ if (menu === "PDC Docket") {
     const receiptFormIsOpen =
       activeTransaction === "Receipt" &&
       transactionFormMode?.["Receipt"] === true;
-    const chequeBounceFormIsOpen =
-      activeTransaction === "Cheque Bounce" &&
-      transactionFormMode?.["Cheque Bounce"] === true;
     const pdcDocketFormIsOpen =
       activeTransaction === "PDC Docket" &&
       transactionFormMode?.["PDC Docket"] === true;
-
-    if (chequeBounceFormIsOpen) {
-      loadReceipts(() => !cancelled);
-    }
 
     if (receiptFormIsOpen) {
       setReceiptBillsStatus("loading");
@@ -415,9 +794,11 @@ if (menu === "PDC Docket") {
           if (!response.ok || !result.success) throw new Error(result.message || "Unable to load invoices.");
           return result.data || [];
         }),
-        loadReceipts(() => !cancelled),
-      ]).then(([invoices, receiptsLoaded]) => {
-        if (!receiptsLoaded) throw new Error("Unable to load saved receipts.");
+        secureFetch(`${API_URL}/transaction/receipt/parties`).then(async (response) => (response.ok ? (await response.json()).data || [] : [])).catch(() => []),
+      ]).then(async ([invoices, customers]) => {
+        // A server from before this update sends no settled amounts.
+        if (invoices.some((invoice) => invoice.settledAmount === undefined) && !(await loadReceipts(() => !cancelled))) throw new Error("Unable to load saved receipts.");
+        if (!cancelled) setReceiptCustomers(customers);
         if (!cancelled) { setReceiptSalesBills(invoices); setReceiptBillsStatus("ready"); }
       }).catch(error => {
         console.error("Receipt outstanding bills load error:", error);
@@ -435,8 +816,8 @@ if (menu === "PDC Docket") {
   }, [
     activeTransaction,
     transactionFormMode?.["Receipt"],
-    transactionFormMode?.["Cheque Bounce"],
     transactionFormMode?.["PDC Docket"],
+    receiptBillsVersion,
   ]);
   // =========================
   // MODAL STATES FOR COLLECTION VOUCHER
@@ -454,6 +835,9 @@ if (menu === "PDC Docket") {
   const pdcChequeLoadControllerRef = useRef(null);
   const pdcChequeLoadRequestRef = useRef(0);
   const pdcSaveInFlight = useRef(false);
+  const pdcRequestKey = useRef(newRequestKey("pdc-docket"));
+  const contraRequestKey = useRef(newRequestKey("contra-voucher"));
+  const collectionRequestKey = useRef(newRequestKey("collection-voucher"));
   const pdcActionInFlight = useRef(false);
   const [pdcSaving, setPdcSaving] = useState(false);
   const [pdcActionPending, setPdcActionPending] = useState(false);
@@ -631,6 +1015,7 @@ if (menu === "PDC Docket") {
           ? (state.receipts || []).length + 1
           : "",
 
+      receiptSeries: "",
       billSeries: "",
       billNo: "",
 
@@ -697,7 +1082,7 @@ if (menu === "PDC Docket") {
               (state.receipts || [])
                 .length + 1
             )
-            : "",
+            : previous.rno,
       })
     );
   }, [
@@ -708,6 +1093,71 @@ if (menu === "PDC Docket") {
     state.receipts?.length,
   ]);
   const [receiptItems, setReceiptItems] = useState([]);
+  const [receiptSeriesList, setReceiptSeriesList] = useState({ options: [], suggested: "" });
+  useEffect(() => {
+    if (activeTransaction !== "Receipt" || transactionFormMode?.["Receipt"] !== true || editReceiptId) return undefined;
+    let cancelled = false;
+    secureFetch(`${API_URL}/transaction/receipt/series`)
+      .then(async (response) => {
+        const result = await response.json();
+        if (!response.ok || result.success === false) throw new Error(result.message || "Unable to load receipt series.");
+        if (cancelled) return;
+        setReceiptSeriesList({ options: result.data || [], suggested: result.suggested || "" });
+        setReceiptFormData((previous) => ({ ...previous, receiptSeries: previous.receiptSeries || result.suggested || "" }));
+      })
+      .catch((error) => console.error("Receipt series error:", error));
+    return () => { cancelled = true; };
+  }, [activeTransaction, transactionFormMode?.["Receipt"], editReceiptId]);
+  // Receipts can also be saved from a Collection Voucher, which needs the same
+  // banks, salesmen and receipt series as the Receipt form.
+  const [collectionLookups, setCollectionLookups] = useState({ customerBanks: [], otherAccounts: [], salesmen: [] });
+  useEffect(() => {
+    if (activeTransaction !== "Collection Voucher" || transactionFormMode?.["Collection Voucher"] !== true) return undefined;
+    let cancelled = false;
+    const load = async (path) => {
+      const response = await secureFetch(`${API_URL}${path}`, { cache: "no-store" });
+      const result = await response.json();
+      if (!response.ok || result.success === false) throw new Error(result.message || "Unable to load receipt details.");
+      return result;
+    };
+    Promise.all([load("/receipt/lookups"), load("/transaction/receipt/series")])
+      .then(([lookups, series]) => {
+        if (cancelled) return;
+        setCollectionLookups({ customerBanks: lookups.customerBanks || [], otherAccounts: lookups.otherAccounts || [], salesmen: lookups.salesmen || [] });
+        setReceiptSeriesList({ options: series.data || [], suggested: series.suggested || "" });
+      })
+      .catch((error) => console.error("Collection receipt details error:", error));
+    return () => { cancelled = true; };
+  }, [activeTransaction, transactionFormMode?.["Collection Voucher"]]);
+  const receiptNumberSeries = String(receiptFormData.receiptSeries || "").trim();
+  // Shows the number the server will give this financial year and series. The
+  // server still assigns the number when the receipt is saved.
+  useEffect(() => {
+    if (activeTransaction !== "Receipt" || transactionFormMode?.["Receipt"] !== true ||
+      editReceiptId || autoVoucherNo !== true || !receiptFormData.receiptDate) return undefined;
+    let stale = false;
+    const timer = setTimeout(async () => {
+      try {
+        const params = new URLSearchParams({ receiptDate: receiptFormData.receiptDate, series: receiptNumberSeries });
+        const response = await secureFetch(`${API_URL}/receipt/next-no?${params}`);
+        const result = await response.json();
+        if (!stale && response.ok && result.success) {
+          setReceiptFormData((previous) => ({ ...previous, rno: String(result.nextReceiptNo) }));
+        }
+      } catch {
+        // The number shown so far stays; saving is not affected.
+      }
+    }, 200);
+    return () => { stale = true; clearTimeout(timer); };
+  }, [
+    activeTransaction,
+    transactionFormMode?.["Receipt"],
+    editReceiptId,
+    autoVoucherNo,
+    state.receipts?.length,
+    receiptFormData.receiptDate,
+    receiptNumberSeries,
+  ]);
   const [receiptSummary, setReceiptSummary] = useState({
     totalAdjusted: 0,
     balanceAmount: 0,
@@ -788,33 +1238,25 @@ if (menu === "PDC Docket") {
     setPaymentListSearch("");
     setPaymentListCurrentPage(1);
   };
-  const [paymentPartySuggestions, setPaymentPartySuggestions] = useState([]);
-  const [paymentPartySuggestionIndex, setPaymentPartySuggestionIndex] = useState(0);
   const [editPaymentId, setEditPaymentId] = useState(null);
   const paymentIdempotencyKey = useRef(
     globalThis.crypto?.randomUUID?.() || `payment-${Date.now()}-${Math.random().toString(36).slice(2)}`
   );
-  const [paymentFormData, setPaymentFormData] = useState({
-    vDate: businessDateIST(),
-    vNo:
-      autoVoucherNo === true
-        ? (state.payments?.length || 0) + 1
-        : "",
-    narr: "",
-    partyName: "",
-    drAmt: "",
-    chqNo: "",
-    bankCash: "",
-    crAmt: "",
-    chqDate: "",
-    adjustedAc1: "",
-    drCr1: "Dr",
-    clearingDate: "",
-    adjustedAc2: "",
-    drCr2: "Cr",
-    partyBankName: "",
-    bankAccountNo: ""
-  });
+  const [paymentFormData, setPaymentFormData] = useState(createEmptyPaymentForm);
+  const [paymentSeriesOptions, setPaymentSeriesOptions] = useState([]);
+  const [paymentEntryKey, setPaymentEntryKey] = useState(0);
+  useEffect(() => {
+    if (activeTransaction !== "Payment" || !transactionFormMode?.["Payment"]) return;
+    let cancelled = false;
+    secureFetch(`${API_URL}/transaction/payment/series`)
+      .then(async (response) => {
+        const result = await response.json();
+        if (!response.ok || result.success === false) throw new Error(result.message || "Unable to load payment series.");
+        if (!cancelled) setPaymentSeriesOptions(result.data || []);
+      })
+      .catch((error) => console.error("Payment series error:", error));
+    return () => { cancelled = true; };
+  }, [activeTransaction, transactionFormMode?.["Payment"]]);
   useEffect(() => {
     const paymentFormIsOpen =
       activeTransaction === "Payment" &&
@@ -824,9 +1266,10 @@ if (menu === "PDC Docket") {
       return;
     }
 
-    if (editPaymentId || autoVoucherNo !== true) return;
+    if (editPaymentId || autoVoucherNo !== true || !paymentFormData.vDate) return;
     let cancelled = false;
-    secureFetch(`${API_URL}/transaction/payment/next-no`)
+    const params = new URLSearchParams({ vDate: paymentFormData.vDate, vSeries: paymentFormData.vSeries });
+    secureFetch(`${API_URL}/transaction/payment/next-no?${params}`)
       .then(async (response) => {
         const result = await response.json();
         if (!response.ok || result.success === false) throw new Error(result.message || "Unable to generate payment number.");
@@ -840,42 +1283,14 @@ if (menu === "PDC Docket") {
     autoVoucherNo,
     state.payments?.length,
     editPaymentId,
+    paymentFormData.vDate,
+    paymentFormData.vSeries,
+    paymentEntryKey,
   ]);
-  useEffect(() => {
-    if (
-      activeTransaction !== "Payment" ||
-      transactionFormMode?.["Payment"] === true
-    ) return;
-    let cancelled = false;
-    secureFetch(`${API_URL}/transaction/payment`)
-      .then(async (response) => {
-        const result = await response.json();
-        if (!response.ok || result.success === false) throw new Error(result.message || "Unable to load payments.");
-        if (!cancelled) {
-          const legacyLocalPayments = (state.payments || []).filter((payment) => !payment?._id && !payment?.header?._id);
-          dispatch({ type: "SET_PAYMENTS", payload: [...legacyLocalPayments, ...(result.data || [])] });
-        }
-      })
-      .catch((error) => console.error("Payment list load error:", error));
-    return () => { cancelled = true; };
-  }, [activeTransaction, transactionFormMode?.["Payment"]]);
-  const [paymentItems, setPaymentItems] = useState([{
-    id: Date.now(),
-    srNo: 1,
-    trn: "",
-    trnSeries: "",
-    voucherNo: "",
-    amount: "",
-    adjustedAmt: "",
-    balanceAmt: "",
-    newAdjusted: ""
-  }]);
-  const [paymentSummary, setPaymentSummary] = useState({
-    adjustedAmt: 0,
-    balanceAmt: 0,
-    totalDrAmt: 0,
-    totalCrAmt: 0
-  });
+  const [paymentItems, setPaymentItems] = useState([]);
+  // status: idle | loading | ready | error
+  const [paymentBills, setPaymentBills] = useState({ status: "idle", message: "" });
+  const paymentBillsRequest = useRef(0);
 
   // =========================
   // JOURNAL STATES
@@ -954,7 +1369,6 @@ if (menu === "PDC Docket") {
     setJournalListSearch("");
     setJournalListCurrentPage(1);
   };
-  const [accountSuggestions, setAccountSuggestions] = useState([]);
   const [editJournalId, setEditJournalId] = useState(null);
   const journalIdempotencyKey = useRef(globalThis.crypto?.randomUUID?.() || `journal-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const [activeAccountRow, setActiveAccountRow] = useState(null);
@@ -995,22 +1409,6 @@ if (menu === "PDC Docket") {
     autoVoucherNo,
     state.journals?.length,
     editJournalId,
-  ]);
-  useEffect(() => {
-    if (
-      activeTransaction !== "Journal Voucher" ||
-      transactionFormMode?.["Journal Voucher"] === true
-    ) return;
-    let cancelled = false;
-    secureFetch(`${API_URL}/p0/journal-voucher`).then(async (response) => {
-      const result = await response.json();
-      if (!response.ok || result.success === false) throw new Error(result.message || "Unable to load Journal Vouchers.");
-      if (!cancelled) dispatch({ type: "SET_JOURNALS", payload: result.data || [] });
-    }).catch((error) => console.error("Journal list load error:", error));
-    return () => { cancelled = true; };
-  }, [
-    activeTransaction,
-    transactionFormMode?.["Journal Voucher"],
   ]);
   const [journalItems, setJournalItems] = useState([{
     id: Date.now(),
@@ -1152,6 +1550,7 @@ if (menu === "PDC Docket") {
     party: "",
     bank: "",
     chequeNo: "",
+    status: "",
   });
 
   const [
@@ -1240,6 +1639,7 @@ if (menu === "PDC Docket") {
     houseBank: "",
     pdcType: "",
     docketNo: "",
+    status: "",
   });
 
   const [pdcDocketListSearch, setPDCDocketListSearch] =
@@ -1409,7 +1809,7 @@ if (menu === "PDC Docket") {
               (state.pdcDockets?.length ||
                 0) + 1
             )
-          : "",
+          : previous.docVNo,
     })
   );
 }, [
@@ -1421,6 +1821,19 @@ if (menu === "PDC Docket") {
   autoVoucherNo,
   state.pdcDockets?.length,
 ]);
+  // Shows the number the server will give; it is assigned when saving.
+  useEffect(() => {
+    if (activeTransaction !== "PDC Docket" || !transactionFormMode?.["PDC Docket"] || editPDCDocketId || autoVoucherNo !== true) return undefined;
+    let cancelled = false;
+    secureFetch(`${API_URL}/transaction/pdc-docket-next-no?${new URLSearchParams({ docSeries: String(pdcDocketFormData.docSeries || "PDC").trim().toUpperCase() })}`)
+      .then(async (response) => {
+        const result = await response.json();
+        if (!response.ok || result.success === false) throw new Error(result.message || "Unable to load the PDC docket number.");
+        if (!cancelled) setPDCDocketFormData((previous) => ({ ...previous, docVNo: String(result.nextNo) }));
+      })
+      .catch((error) => console.error("PDC next-number error:", error));
+    return () => { cancelled = true; };
+  }, [activeTransaction, transactionFormMode?.["PDC Docket"], editPDCDocketId, autoVoucherNo, state.pdcDockets?.length, pdcDocketFormData.docSeries]);
 
   // =========================
   // CONTRA STATES
@@ -1437,6 +1850,7 @@ if (menu === "PDC Docket") {
     transactionType: "",
     voucherNo: "",
     narration: "",
+    status: "",
   });
 
   const [contraListSearch, setContraListSearch] =
@@ -1550,7 +1964,8 @@ if (menu === "PDC Docket") {
     tranVNo: "",
     transactionType: "CASH DEPOSIT",
     amount: "",
-    narration: ""
+    narration: "",
+    ...noContraAccounts
   });
 
   useEffect(() => {
@@ -1565,14 +1980,8 @@ if (menu === "PDC Docket") {
       return;
     }
 
+    // Automatic numbering off: the number typed by the user is kept.
     if (autoVoucherNo !== true) {
-      setContraFormData(
-        (previous) => ({
-          ...previous,
-          tranVNo: "",
-        })
-      );
-
       return;
     }
 
@@ -1607,6 +2016,7 @@ if (menu === "PDC Docket") {
     collectionType: "",
     voucherNo: "",
     minimumAmount: "",
+    status: "",
   });
 
   const [
@@ -1743,18 +2153,8 @@ if (menu === "PDC Docket") {
       return;
     }
 
-    /*
-     * Auto Voucher No OFF:
-     * Keep the field empty for manual input.
-     */
+    // Automatic numbering off: the number typed by the user is kept.
     if (autoVoucherNo !== true) {
-      setCollectionVoucherFormData(
-        (previous) => ({
-          ...previous,
-          colVNo: "",
-        })
-      );
-
       return;
     }
 
@@ -2191,356 +2591,6 @@ if (menu === "PDC Docket") {
   // =========================
   // MODAL COMPONENTS
   // =========================
-  const BillSelectionModal = ({ isOpen, onClose, bills, onConfirm }) => {
-    const [selectedBills, setSelectedBills] = useState([]);
-    const [selectAll, setSelectAll] = useState(false);
-
-    useEffect(() => {
-      if (isOpen && bills) {
-        const initialSelected = bills.filter(bill => bill.selected).map(bill => bill.id);
-        setSelectedBills(initialSelected);
-        setSelectAll(initialSelected.length === bills.length && bills.length > 0);
-      }
-    }, [isOpen, bills]);
-
-    const handleSelectAll = () => {
-      if (selectAll) {
-        setSelectedBills([]);
-        setSelectAll(false);
-      } else {
-        const allBillIds = bills.map(bill => bill.id);
-        setSelectedBills(allBillIds);
-        setSelectAll(true);
-      }
-    };
-
-    const handleBillSelect = (billId) => {
-      setSelectedBills(prev => {
-        const newSelection = prev.includes(billId)
-          ? prev.filter(id => id !== billId)
-          : [...prev, billId];
-        setSelectAll(newSelection.length === bills.length);
-        return newSelection;
-      });
-    };
-
-    const handleConfirm = () => {
-      const updatedBills = bills.map(bill => ({
-        ...bill,
-        selected: selectedBills.includes(bill.id),
-        collectionAmt: selectedBills.includes(bill.id) ? bill.balance : 0
-      }));
-      onConfirm(updatedBills);
-      onClose();
-    };
-
-    if (!isOpen) return null;
-
-    return (
-      <div className="modal-overlay" onClick={onClose}>
-        <div className="modal-container bill-selection-modal" onClick={(e) => e.stopPropagation()}>
-          <div className="modal-header">
-            <h3>Select Bills ({bills.length})</h3>
-            <button className="modal-close-btn" onClick={onClose}>×</button>
-          </div>
-
-          <div className="modal-body">
-            <div className="modal-toolbar">
-              <button className="btn-select-all-modal" onClick={handleSelectAll}>
-                {selectAll ? 'Deselect All' : 'Select All'}
-              </button>
-              <div className="modal-stats">
-                <span>Selected: {selectedBills.length} / {bills.length} bills</span>
-              </div>
-            </div>
-
-            <div className="modal-table-container">
-              <table className="modal-bills-table">
-                <thead>
-                  <tr>
-                    <th style={{ width: '40px' }}>
-                      <input
-                        type="checkbox"
-                        checked={selectAll}
-                        onChange={handleSelectAll}
-                      />
-                    </th>
-                    <th>Bill Series</th>
-                    <th>Bill No</th>
-                    <th>Bill Date</th>
-                    <th>Party Code</th>
-                    <th>Party Name</th>
-                    <th style={{ textAlign: 'right' }}>Bill Amt</th>
-                    <th style={{ textAlign: 'right' }}>Balance</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {bills.length === 0 ? (
-                    <tr>
-                      <td colSpan="8" className="no-data">No bills available</td>
-                    </tr>
-                  ) : (
-                    bills.map((bill) => (
-                      <tr key={bill.id}>
-                        <td className="text-center">
-                          <input
-                            type="checkbox"
-                            checked={selectedBills.includes(bill.id)}
-                            onChange={() => handleBillSelect(bill.id)}
-                          />
-                        </td>
-                        <td>{bill.billSeries || "-"}</td>
-                        <td>{bill.billNo || "-"}</td>
-                        <td>{bill.billDate || "-"}</td>
-                        <td>{bill.partyCode || "-"}</td>
-                        <td>{bill.partyName || "-"}</td>
-                        <td style={{ textAlign: 'right' }}>₹{Number(bill.billAmt || 0).toFixed(2)}</td>
-                        <td style={{ textAlign: 'right' }}>₹{Number(bill.balance || 0).toFixed(2)}</td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <div className="modal-footer">
-            <button className="btn-modal-confirm" onClick={handleConfirm}>Confirm Selection</button>
-            <button className="btn-modal-cancel" onClick={onClose}>Cancel</button>
-          </div>
-        </div>
-      </div>
-    );
-  };
-
-  const SalesmanSelectionModal = ({ isOpen, onClose, salesmen, onConfirm }) => {
-    const [selectedSalesmen, setSelectedSalesmen] = useState([]);
-    const [selectAll, setSelectAll] = useState(false);
-
-    useEffect(() => {
-      if (isOpen && salesmen) {
-        const initialSelected = salesmen.filter(s => s.selected).map(s => s.code);
-        setSelectedSalesmen(initialSelected);
-        setSelectAll(initialSelected.length === salesmen.length && salesmen.length > 0);
-      }
-    }, [isOpen, salesmen]);
-
-    const handleSelectAll = () => {
-      if (selectAll) {
-        setSelectedSalesmen([]);
-        setSelectAll(false);
-      } else {
-        const allSalesmanCodes = salesmen.map(s => s.code);
-        setSelectedSalesmen(allSalesmanCodes);
-        setSelectAll(true);
-      }
-    };
-
-    const handleSalesmanSelect = (salesmanCode) => {
-      setSelectedSalesmen(prev => {
-        const newSelection = prev.includes(salesmanCode)
-          ? prev.filter(code => code !== salesmanCode)
-          : [...prev, salesmanCode];
-        setSelectAll(newSelection.length === salesmen.length);
-        return newSelection;
-      });
-    };
-
-    const handleConfirm = () => {
-      const updatedSalesmen = salesmen.map(salesman => ({
-        ...salesman,
-        selected: selectedSalesmen.includes(salesman.code)
-      }));
-      onConfirm(updatedSalesmen);
-      onClose();
-    };
-
-    if (!isOpen) return null;
-
-    return (
-      <div className="modal-overlay" onClick={onClose}>
-        <div className="modal-container salesman-selection-modal" onClick={(e) => e.stopPropagation()}>
-          <div className="modal-header">
-            <h3>Select Salesmen</h3>
-            <button className="modal-close-btn" onClick={onClose}>×</button>
-          </div>
-
-          <div className="modal-body">
-            <div className="modal-toolbar">
-              <button className="btn-select-all-modal" onClick={handleSelectAll}>
-                {selectAll ? 'Deselect All' : 'Select All'}
-              </button>
-              <div className="modal-stats">
-                <span>Selected: {selectedSalesmen.length} / {salesmen.length} salesmen</span>
-              </div>
-            </div>
-
-            <div className="modal-table-container">
-              <table className="modal-bills-table">
-                <thead>
-                  <tr>
-                    <th style={{ width: '40px' }}>
-                      <input
-                        type="checkbox"
-                        checked={selectAll}
-                        onChange={handleSelectAll}
-                      />
-                    </th>
-                    <th>Salesman Name</th>
-                    <th>Total Bills</th>
-                    <th style={{ textAlign: 'right' }}>Total Amount</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {salesmen.length === 0 ? (
-                    <tr>
-                      <td colSpan="4" className="no-data">No salesmen with pending bills</td>
-                    </tr>
-                  ) : (
-                    salesmen.map((salesman) => (
-                      <tr key={salesman.code}>
-                        <td className="text-center">
-                          <input
-                            type="checkbox"
-                            checked={selectedSalesmen.includes(salesman.code)}
-                            onChange={() => handleSalesmanSelect(salesman.code)}
-                          />
-                        </td>
-                        <td>{salesman.name}</td>
-                        <td className="text-center">{salesman.bills.length}</td>
-                        <td style={{ textAlign: 'right' }}>
-                          ₹{salesman.bills.reduce((sum, b) => sum + (Number(b.balance) || 0), 0).toFixed(2)}
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <div className="modal-footer">
-            <button className="btn-modal-confirm" onClick={handleConfirm}>Confirm Selection</button>
-            <button className="btn-modal-cancel" onClick={onClose}>Cancel</button>
-          </div>
-        </div>
-      </div>
-    );
-  };
-  const AreaSelectionModal = ({ isOpen, onClose, areas, onConfirm }) => {
-    const [selectedAreas, setSelectedAreas] = useState([]);
-    const [selectAll, setSelectAll] = useState(false);
-
-    useEffect(() => {
-      if (isOpen && areas) {
-        const initialSelected = areas.filter(a => a.selected).map(a => a.code);
-        setSelectedAreas(initialSelected);
-        setSelectAll(initialSelected.length === areas.length && areas.length > 0);
-      }
-    }, [isOpen, areas]);
-
-    const handleSelectAll = () => {
-      if (selectAll) {
-        setSelectedAreas([]);
-        setSelectAll(false);
-      } else {
-        const allAreaCodes = areas.map(a => a.code);
-        setSelectedAreas(allAreaCodes);
-        setSelectAll(true);
-      }
-    };
-
-    const handleAreaSelect = (areaCode) => {
-      setSelectedAreas(prev => {
-        const newSelection = prev.includes(areaCode)
-          ? prev.filter(code => code !== areaCode)
-          : [...prev, areaCode];
-        setSelectAll(newSelection.length === areas.length);
-        return newSelection;
-      });
-    };
-
-    const handleConfirm = () => {
-      const updatedAreas = areas.map(area => ({
-        ...area,
-        selected: selectedAreas.includes(area.code)
-      }));
-      onConfirm(updatedAreas);
-      onClose();
-    };
-
-    if (!isOpen) return null;
-
-    return (
-      <div className="modal-overlay" onClick={onClose}>
-        <div className="modal-container area-selection-modal" onClick={(e) => e.stopPropagation()}>
-          <div className="modal-header">
-            <h3>Select Areas</h3>
-            <button className="modal-close-btn" onClick={onClose}>×</button>
-          </div>
-
-          <div className="modal-body">
-            <div className="modal-toolbar">
-              <button className="btn-select-all-modal" onClick={handleSelectAll}>
-                {selectAll ? 'Deselect All' : 'Select All'}
-              </button>
-              <div className="modal-stats">
-                <span>Selected: {selectedAreas.length} / {areas.length} areas</span>
-              </div>
-            </div>
-
-            <div className="modal-table-container">
-              <table className="modal-bills-table">
-                <thead>
-                  <tr>
-                    <th style={{ width: '40px' }}>
-                      <input
-                        type="checkbox"
-                        checked={selectAll}
-                        onChange={handleSelectAll}
-                      />
-                    </th>
-                    <th>Area Name</th>
-                    <th>Total Bills</th>
-                    <th style={{ textAlign: 'right' }}>Total Amount</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {areas.length === 0 ? (
-                    <tr>
-                      <td colSpan="4" className="no-data">No areas with pending bills</td>
-                    </tr>
-                  ) : (
-                    areas.map((area) => (
-                      <tr key={area.code}>
-                        <td className="text-center">
-                          <input
-                            type="checkbox"
-                            checked={selectedAreas.includes(area.code)}
-                            onChange={() => handleAreaSelect(area.code)}
-                          />
-                        </td>
-                        <td>{area.name}</td>
-                        <td className="text-center">{area.bills.length}</td>
-                        <td style={{ textAlign: 'right' }}>
-                          ₹{area.bills.reduce((sum, b) => sum + (Number(b.balance) || 0), 0).toFixed(2)}
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <div className="modal-footer">
-            <button className="btn-modal-confirm" onClick={handleConfirm}>Confirm Selection</button>
-            <button className="btn-modal-cancel" onClick={onClose}>Cancel</button>
-          </div>
-        </div>
-      </div>
-    );
-  };
   // =========================
   // HELPER DATA
   // =========================
@@ -2574,7 +2624,7 @@ if (menu === "PDC Docket") {
       return sum + adjustedSum;
     }, 0);
   };
-  const regularPendingBills = (receiptSalesBills || [])
+  const receiptBillRows = (receiptSalesBills || [])
     .map((invoice, index) => {
       const header = invoice.header || {};
       const summary = invoice.summary || {};
@@ -2616,11 +2666,12 @@ if (menu === "PDC Docket") {
           )
         ) || 0;
 
-      const adjusted = getReceiptAdjustedAmount(billSeries, billNo);
-      const balance = Math.max(amount - adjusted, 0);
+      const adjusted = invoice.settledAmount === undefined ? getReceiptAdjustedAmount(billSeries, billNo) : Number(invoice.settledAmount) || 0;
+      const balance = roundPaymentAmount(Math.max(amount - adjusted, 0));
 
       return {
         id: invoice.id || index + 1,
+        partyCode: String(pickValue(invoice.PartyCode, invoice.partyCode, invoice.AccountCode)).trim(),
         billSeries,
         billNo,
         trnNo: billNo,
@@ -2713,16 +2764,14 @@ if (menu === "PDC Docket") {
         )
       };
     })
-    .filter((bill) => bill.billNo && bill.balance > 0);
+    .filter((bill) => bill.billNo);
+  const regularPendingBills = receiptBillRows.filter((bill) => bill.balance > 0);
+
+  // Two customers can share a name, so a bill belongs to a customer by code.
+  const isBillOfParty = (bill, { code, name }) => bill.partyCode && code
+    ? clean(bill.partyCode) === clean(code) : clean(bill.party) === clean(name);
 
   const pendingBills = [...regularPendingBills, ...openingReceiptBills];
-
-  const pendingPurchaseBills = [
-    ...openingPaymentBills,
-    { party: "SURYAJUG CO OP BANK", billSeries: "PUR", billNo: "PUR-001", amount: 50000, adjusted: 0, balance: 50000 },
-    { party: "SURYAJUG CO OP BANK", billSeries: "PUR", billNo: "PUR-002", amount: 25000, adjusted: 5000, balance: 20000 },
-    { party: "ABC INDUSTRIES", billSeries: "PUR", billNo: "PUR-003", amount: 15000, adjusted: 0, balance: 15000 }
-  ];
 
   // =========================
   // COLLECTION VOUCHER MODAL FUNCTIONS
@@ -2735,10 +2784,7 @@ if (menu === "PDC Docket") {
       try {
         const distributorId = localStorage.getItem("distributorId") || "";
         const firmId = localStorage.getItem("firmId") || "";
-        const invoices = [];
-        let page = 1;
-        let totalPages = 1;
-        while (page <= totalPages) {
+        const readPage = async (page) => {
           const query = new URLSearchParams({
             distributorId,
             firmId,
@@ -2750,14 +2796,19 @@ if (menu === "PDC Docket") {
           const response = await secureFetch(`${API_URL}/sales/list?${query.toString()}`);
           const result = await response.json();
           if (!response.ok || result.success === false) throw new Error(result.message || "Unable to load pending bills.");
-          invoices.push(...(Array.isArray(result.sales) ? result.sales : []));
-          totalPages = Number(result.pagination?.totalPages) || 1;
-          page += 1;
+          return { sales: Array.isArray(result.sales) ? result.sales : [], pages: Number(result.pagination?.totalPages) || 1 };
+        };
+        const first = await readPage(1);
+        const invoices = [...first.sales];
+        // Five pages at a time, kept in order.
+        for (let page = 2; page <= first.pages; page += 5) {
+          const batch = await Promise.all(Array.from({ length: Math.min(5, first.pages - page + 1) }, (_, index) => readPage(page + index)));
+          batch.forEach(({ sales }) => invoices.push(...sales));
         }
         setCollectionSalesInvoices(invoices);
       } catch (error) {
         console.error("Collection bill load error:", error);
-        alert(error.message || "Unable to load pending bills.");
+        alertFailed(error.message || "Unable to load pending bills.");
         setCollectionBillsLoading(false);
         return;
       }
@@ -2795,10 +2846,39 @@ if (menu === "PDC Docket") {
 
   useEffect(() => {
     if (transactionEntryRequest?.menu) {
+      if (transactionEntryRequest.menu === "Cheque Bounce") resetChequeBounceForm();
       openTransactionEntry(transactionEntryRequest.menu);
       onTransactionEntryHandled?.();
     }
   }, [transactionEntryRequest]);
+
+  // An edit shows every bill as it stands without this receipt, with the saved
+  // allocations and discounts on it, and the customer's other open bills below.
+  const [receiptEdit, setReceiptEdit] = useState(null);
+  const [receiptListSummary, setReceiptListSummary] = useState({});
+  const receiptRowOf = (bill, index) => ({
+    id: `${bill.billSeries || "NO-SERIES"}-${bill.billNo}-${index}`, srNo: index + 1, openingTransactionId: bill.openingTransactionId,
+    trnSeries: bill.billSeries || "", trnNo: bill.billNo || "", trnDate: bill.trnDate || "", amount: Number(bill.amount) || 0, adjustAmt: Number(bill.adjusted) || 0,
+    balanceAmt: roundPaymentAmount(Math.max((Number(bill.amount) || 0) - (Number(bill.adjusted) || 0), 0)), nowAdjust: 0, discount: 0, discAmount: 0, remark: "",
+  });
+  useEffect(() => {
+    if (!receiptEdit || receiptBillsStatus !== "ready" || !openingBillsReady) return;
+    const isSame = (item, bill) => item.openingTransactionId || bill.openingTransactionId
+      ? String(item.openingTransactionId || "") === String(bill.openingTransactionId || "")
+      : clean(item.trnSeries) === clean(bill.billSeries) && clean(item.trnNo) === clean(bill.billNo) && (!item.trnDate || !bill.trnDate || item.trnDate === bill.trnDate);
+    const saved = receiptEdit.items.map((item) => {
+      const bill = (item.openingTransactionId ? openingReceiptBills : receiptBillRows).find((row) => isSame(item, row));
+      if (!bill) return item;
+      const own = roundPaymentAmount((Number(item.nowAdjust) || 0) + (Number(item.discAmount) || 0)), amount = Number(bill.amount) || item.amount;
+      const adjustAmt = Math.max(roundPaymentAmount((Number(bill.adjusted) || 0) - own), 0);
+      return { ...item, amount, adjustAmt, balanceAmt: Math.max(roundPaymentAmount(amount - adjustAmt - own), 0) };
+    });
+    const others = receiptEdit.settlement || isFormReadOnly ? [] : pendingBills.filter((bill) => isBillOfParty(bill, receiptEdit.party) && !receiptEdit.items.some((item) => isSame(item, bill)));
+    const rows = [...saved, ...others.map((bill, index) => receiptRowOf(bill, saved.length + index))];
+    setReceiptItems(rows);
+    calculateReceiptSummary(rows);
+    setReceiptEdit(null);
+  }, [receiptEdit, isFormReadOnly, receiptBillsStatus, openingBillsReady]);
 
   const handleSelectAllCollectionBills = (checked) => {
     setBillItems((prev) =>
@@ -2809,8 +2889,21 @@ if (menu === "PDC Docket") {
       }))
     );
   };
+  const isSameCollectionBill = (first, second) =>
+    clean(first.billSeries) === clean(second.billSeries) && clean(first.billNo) === clean(second.billNo);
+  // A row whose receipt is already saved stays on the voucher when bills are
+  // selected again.
+  const replaceCollectionBills = (bills) => {
+    setBillItems((previous) => {
+      const collected = previous.filter((item) => item.selected && item.receiptId);
+      return [...collected, ...bills.filter((bill) => !collected.some((item) => isSameCollectionBill(item, bill)))];
+    });
+  };
+  const collectionAmountOf = (bill) => bill.receiptId
+    ? Number(bill.receiptAmt) || 0
+    : Math.max(roundPaymentAmount((Number(bill.balance) || 0) - (Number(bill.discount) || 0)), 0);
   const handleBillSelectionConfirm = (selectedBillsData) => {
-    setBillItems(
+    replaceCollectionBills(
       selectedBillsData.map((bill) => ({
         ...bill,
         collectionAmt: bill.selected ? (bill.balance || 0) : 0,
@@ -2838,7 +2931,7 @@ if (menu === "PDC Docket") {
       index === self.findIndex(b => b.id === bill.id)
     );
 
-    setBillItems(uniqueBills);
+    replaceCollectionBills(uniqueBills);
   };
 
   const handleAreaSelectionConfirm = (selectedAreasData) => {
@@ -2860,11 +2953,16 @@ if (menu === "PDC Docket") {
       index === self.findIndex(b => b.id === bill.id)
     );
 
-    setBillItems(uniqueBills);
+    replaceCollectionBills(uniqueBills);
   };
   // =========================
   // RECEIPT FUNCTIONS
   // =========================
+  const clearReceiptBills = () => {
+    receiptAllocationKept.current = false;
+    setReceiptItems([]);
+    calculateReceiptSummary([]);
+  };
   const calculateReceiptSummary = (items) => {
     let totalAdjusted = 0, totalDiscount = 0, totalBalance = 0;
 
@@ -2900,6 +2998,12 @@ if (menu === "PDC Docket") {
     const currentItem = items[index];
 
     if (!currentItem) return;
+    if (field === "remark") {
+      currentItem.remark = value;
+      setReceiptItems(items);
+      return;
+    }
+    receiptAllocationKept.current = true;
 
     if (field === "nowAdjust") {
       const enteredValue =
@@ -2975,22 +3079,6 @@ if (menu === "PDC Docket") {
   };
 
 
-  const getAlreadyAdjustedAmount = (billSeries, billNo) => {
-    return (state.receipts || []).reduce((sum, r) => {
-      const matched = (r.items || []).filter(
-        (i) =>
-          clean(i.trnSeries) === clean(billSeries) &&
-          clean(i.trnNo) === clean(billNo)
-      );
-
-      const adj = matched.reduce(
-        (s, i) => s + (Number(i.nowAdjust) || 0) + (Number(i.discAmount) || 0),
-        0
-      );
-
-      return sum + adj;
-    }, 0);
-  };
   const distributeReceiptAmountToBills = (bills, receiptAmount) => {
     let remainingAmount = Number(receiptAmount) || 0;
 
@@ -3094,7 +3182,7 @@ if (menu === "PDC Docket") {
 
     // Load all outstanding bills belonging to the selected bill's party.
     const partyBills = pendingBills.filter(
-      (bill) => clean(bill.party) === clean(selectedBill.party)
+      (bill) => isBillOfParty(bill, { code: selectedBill.partyCode, name: selectedBill.party })
     );
 
     // Keep the entered bill as the first row.
@@ -3116,6 +3204,7 @@ if (menu === "PDC Docket") {
       receiptAmount
     );
 
+    receiptAllocationKept.current = false;
     setReceiptItems(billRows);
 
  setReceiptFormData(
@@ -3131,6 +3220,8 @@ if (menu === "PDC Docket") {
       selectedBill
         .billNo ||
       "",
+
+    partyId: selectedBill.partyCode || "",
 
     partyName:
       selectedBill
@@ -3171,7 +3262,9 @@ if (menu === "PDC Docket") {
       value
     } = event.target;
 
-    if (name === "receiptAmount") {
+    // Bills allocated by hand or saved with the receipt stay as they are; the
+    // grid shows when they no longer fit the amount.
+    if (name === "receiptAmount" && !receiptAllocationKept.current) {
       const partyName = String(receiptFormData.partyName || "").trim();
       const sourceBills = receiptItems.length
         ? receiptItems.map((item) => ({
@@ -3182,10 +3275,10 @@ if (menu === "PDC Docket") {
             adjusted: Number(item.adjustAmt || 0),
             balance: Math.max(Number(item.amount || 0) - Number(item.adjustAmt || 0), 0),
           }))
-        : pendingBills.filter((bill) =>
-            !partyName || clean(bill.party) === clean(partyName)
+        : pendingBills.filter((bill, index, bills) =>
+            partyName && (receiptFormData.partyId || !bills.some((other) => clean(other.party) === clean(partyName) && clean(other.partyCode) !== clean(bill.partyCode))) && isBillOfParty(bill, { code: receiptFormData.partyId, name: partyName })
           );
-      const adjustedItems = distributeReceiptAmountToBills(sourceBills, value);
+      const adjustedItems = distributeReceiptAmountToBills(sourceBills, value).map((item, index) => ({ ...item, remark: receiptItems[index]?.remark || item.remark || "" }));
       setReceiptItems(adjustedItems);
       calculateReceiptSummary(adjustedItems);
     }
@@ -3243,6 +3336,7 @@ if (menu === "PDC Docket") {
         updatedData.drawerBankId = "";
         updatedData.micr = "";
       }
+      if (name === "receiptMode" && /^(cheque)?$/i.test(String(value || "").trim())) updatedData.transactionNo = "";
 
       /*
        * Keep Bank/Cash clean when Cash is selected.
@@ -3262,6 +3356,7 @@ if (menu === "PDC Docket") {
             ? ((!/^cash$/i.test(existingMode) && existingMode) ? existingMode : (defaultMode || "Cheque"))
             : "";
         updatedData.paymentMode = "";
+        if (isCash) updatedData.transactionNo = "";
         if (isCash || updatedData.receiptMode !== "Cheque") {
           updatedData.chequeNo = "";
           updatedData.chequeDate = "";
@@ -3297,88 +3392,48 @@ if (menu === "PDC Docket") {
   enteredBillNo
 );
   };
-const handlePartyTyping = (event) => {
-  const value =
-    event.target.value;
-
-  const searchText =
-    clean(value);
-
-  setPartySearchActive(true);
-  setActivePartySuggestionIndex(-1);
-  setPartyNotFound(false);
-
-  /*
-   * Only update the typed party name.
-   *
-   * Do not clear:
-   * - Bill Series
-   * - Bill No
-   * - Salesman
-   * - Receipt Amount
-   * - Existing receipt rows
-   */
-  setReceiptFormData(
-    (previous) => ({
-      ...previous,
-      partyName: value,
-    })
-  );
-
-  if (receiptBillsStatus !== "ready") {
-    setPartySuggestions([]);
-    setPartyNotFound(false);
-    return;
-  }
-
-  if (!searchText) {
-    setPartySuggestions([]);
-    setPartyNotFound(false);
-    return;
-  }
-
-  const matchingBills =
-    pendingBills.filter(
-      (bill) =>
-        clean(
-          bill.party
-        ).includes(
-          searchText
-        )
-    );
-
-  const uniqueParties =
-    Array.from(
-      new Map(
-        matchingBills
-          .filter(
-            (bill) =>
-              String(
-                bill.party || ""
-              ).trim()
-          )
-          .map(
-            (bill) => [
-              clean(
-                bill.party
-              ),
-
-              String(
-                bill.party
-              ).trim(),
-            ]
-          )
-      ).values()
-    ).slice(0, 20);
-
-  setPartySuggestions(
-    uniqueParties
-  );
-
-  setPartyNotFound(
-    uniqueParties.length === 0
-  );
-};
+  // Customers to choose from: those with open bills and every customer account,
+  // one entry per account code so that equal names stay apart.
+  const findReceiptParties = (search) => {
+    const parties = new Map();
+    const add = (code, name, pending) => {
+      if (!String(name || "").trim() || !(clean(name).includes(search) || clean(code).includes(search))) return;
+      const id = clean(code) || `name:${clean(name)}`;
+      const known = parties.get(id) || { code: String(code || "").trim(), name: String(name).trim(), pending: 0 };
+      parties.set(id, { ...known, pending: known.pending + pending });
+    };
+    pendingBills.forEach((bill) => add(bill.partyCode, bill.party, 1));
+    receiptCustomers.forEach((customer) => add(customer.accountCode, customer.accountName, 0));
+    return [...parties.values()].sort((first, second) => (second.pending > 0) - (first.pending > 0) || first.name.localeCompare(second.name)).slice(0, 20);
+  };
+  const handlePartyTyping = async (event) => {
+    const { value } = event.target;
+    if (receiptPartyQuestion.current) return;
+    // The bills in the grid belong to the customer shown. Another customer needs
+    // other bills, so the grid is emptied, after a question when bills are adjusted.
+    if (receiptItems.length && clean(value) !== clean(receiptFormData.partyName)) {
+      if (receiptItems.some((item) => Number(item.nowAdjust) > 0 || Number(item.discAmount) > 0)) {
+        receiptPartyQuestion.current = true;
+        const confirmed = await appConfirm({
+          type: "warning", title: "Change the customer?",
+          message: `The bill adjustments entered for ${receiptFormData.partyName || "this customer"} will be removed.`,
+          confirmText: "Change Customer", cancelText: "Keep Customer",
+        });
+        receiptPartyQuestion.current = false;
+        if (!confirmed) return;
+        markTransactionFormDirty();
+      }
+      clearReceiptBills();
+    }
+    setPartySearchActive(true);
+    setActivePartySuggestionIndex(-1);
+    setReceiptFormData((previous) => clean(value) === clean(previous.partyName)
+      ? { ...previous, partyName: value }
+      : { ...previous, partyName: value, partyId: "", billSeries: "", billNo: "" });
+    const parties = clean(value) && receiptBillsStatus === "ready" ? findReceiptParties(clean(value)) : [];
+    setPartySuggestions(parties);
+    setPartyNotFound(Boolean(clean(value)) && receiptBillsStatus === "ready" && !parties.length);
+  };
   const handlePartyKeyDown = (e) => {
     if (!partySearchActive) return;
 
@@ -3432,13 +3487,12 @@ const handlePartyTyping = (event) => {
         return;
       }
 
-      const exactParty = partySuggestions.find(
-        (party) =>
-          clean(party) === clean(receiptFormData.partyName)
-      );
+      const exactParties = partySuggestions.filter((party) =>
+        [party.name, party.code].some((value) => clean(value) === clean(receiptFormData.partyName)));
 
-      if (exactParty) {
-        selectParty(exactParty);
+      // Equal names are left for the operator to choose by code.
+      if (exactParties.length === 1) {
+        selectParty(exactParties[0]);
       }
 
       return;
@@ -3453,19 +3507,9 @@ const handlePartyTyping = (event) => {
       setActivePartySuggestionIndex(-1);
     }
   };
-const selectParty = (
-  selectedParty
-) => {
-  const normalizedParty =
-    clean(selectedParty);
-
-  const filteredBills =
-    pendingBills.filter(
-      (bill) =>
-        clean(
-          bill.party
-        ) === normalizedParty
-    );
+const selectParty = (party) => {
+  const selectedParty = party.name;
+  const filteredBills = pendingBills.filter((bill) => isBillOfParty(bill, party));
 
   setPartySuggestions([]);
   setPartyNotFound(false);
@@ -3475,13 +3519,12 @@ const selectParty = (
   if (
     filteredBills.length === 0
   ) {
-    /*
-     * Preserve all existing bill and receipt data.
-     * Only update the party text.
-     */
+    // No open bills: the receipt is saved as the customer's unallocated credit.
+    if (receiptItems.length && clean(party.code || party.name) !== clean(receiptFormData.partyId || receiptFormData.partyName)) clearReceiptBills();
     setReceiptFormData(
       (previous) => ({
         ...previous,
+        partyId: party.code,
         partyName:
           selectedParty,
       })
@@ -3527,10 +3570,11 @@ const selectParty = (
    * When the currently loaded bill belongs
    * to the selected party, preserve everything.
    */
-  if (alreadyLoadedBill) {
+  if (alreadyLoadedBill && receiptItems.length) {
     setReceiptFormData(
       (previous) => ({
         ...previous,
+        partyId: party.code,
 
         partyName:
           selectedParty,
@@ -3550,68 +3594,9 @@ const selectParty = (
    * Party-wise loading:
    * Load all outstanding bills for the party.
    */
-  const billRows =
-    filteredBills.map(
-      (bill, index) => {
-        const amount =
-          Number(
-            bill.amount
-          ) || 0;
+  const billRows = filteredBills.map(receiptRowOf);
 
-        const adjusted =
-          Number(
-            bill.adjusted
-          ) || 0;
-
-        const originalBalance =
-          Math.max(
-            amount -
-              adjusted,
-            0
-          );
-
-        return {
-          id:
-            `${
-              bill.billSeries ||
-              "NO-SERIES"
-            }-${
-              bill.billNo
-            }-${index}`,
-
-          srNo:
-            index + 1,
-
-          openingTransactionId: bill.openingTransactionId,
-          trnSeries:
-            bill.billSeries ||
-            "",
-
-          trnNo:
-            bill.billNo ||
-            "",
-
-          trnDate:
-            bill.trnDate ||
-            "",
-
-          amount,
-          adjustAmt:
-            adjusted,
-
-          balanceAmt:
-            originalBalance,
-
-          nowAdjust: 0,
-
-          discount: 0,
-          discAmount: 0,
-
-          remark: "",
-        };
-      }
-    );
-
+  receiptAllocationKept.current = false;
   setReceiptItems(
     billRows
   );
@@ -3624,6 +3609,8 @@ const selectParty = (
   setReceiptFormData(
     (previous) => ({
       ...previous,
+
+      partyId: party.code,
 
       partyName:
         selectedParty,
@@ -3680,6 +3667,7 @@ const selectParty = (
       if (!receiptNumber) {
         return;
       }
+      // The grid edits discount and discAmount; the saved copies are only a fallback.
       const adjustedReceiptBills =
         receiptItems
           .filter((item) => {
@@ -3690,8 +3678,8 @@ const selectParty = (
 
             const discAmt =
               Number(
-                item.discAmt ??
-                item.discAmount
+                item.discAmount ??
+                item.discAmt
               ) || 0;
 
             return (
@@ -3743,14 +3731,14 @@ const selectParty = (
 
               discountPercent:
                 Number(
-                  item.discountPercent ??
-                  item.discount
+                  item.discount ??
+                  item.discountPercent
                 ) || 0,
 
               discAmt:
                 Number(
-                  item.discAmt ??
-                  item.discAmount
+                  item.discAmount ??
+                  item.discAmt
                 ) || 0,
 
               remark:
@@ -3767,7 +3755,7 @@ const selectParty = (
 
       if (receiptAmount <= 0) {
         alert(
-          "Please enter a valid Receipt Amount."
+          "Enter a receipt amount greater than zero."
         );
         return;
       }
@@ -3795,7 +3783,7 @@ const selectParty = (
         0
       );
       if (allocatedAmount > receiptAmount + 0.01) {
-        alert("Adjusted amount cannot be greater than the received amount.");
+        alert(`The bills are adjusted by ₹${allocatedAmount.toFixed(2)}, more than the received ₹${receiptAmount.toFixed(2)}. Correct the bills or the amount.`);
         return;
       }
       const unadjustedAmount = Number(Math.max(receiptAmount - allocatedAmount, 0).toFixed(2));
@@ -3829,8 +3817,11 @@ const selectParty = (
         ...receiptFormData,
         chequeNo: String(receiptFormData.receiptMode || "") === "Cheque" ? (receiptFormData.chequeNo || "") : "",
         chequeDate: String(receiptFormData.receiptMode || "") === "Cheque" ? (receiptFormData.chequeDate || "") : "",
+        transactionNo: isCashReceipt || receiptFormData.receiptMode === "Cheque" ? "" : String(receiptFormData.transactionNo || "").trim(),
+        ...(editReceiptId ? { expectedUpdatedAt: openedVersion.current } : {}),
 
-        rno: Number(receiptNumber),
+        rno: receiptNumber,
+        receiptSeries: receiptNumberSeries,
 
         billSeries:
           firstAdjustedBill.trnSeries ||
@@ -3885,28 +3876,6 @@ const selectParty = (
           )}`
           : `${API_URL}/transaction/receipt`;
 
-      console.log(
-        "RECEIPT MODE =",
-        isEditing
-          ? "UPDATE"
-          : "CREATE"
-      );
-
-      console.log(
-        "RECEIPT ID =",
-        editReceiptId
-      );
-
-      console.log(
-        "RECEIPT URL =",
-        requestUrl
-      );
-
-      console.log(
-        "RECEIPT PAYLOAD =",
-        payload
-      );
-
       const response =
         await secureFetch(requestUrl, {
           method:
@@ -3927,11 +3896,6 @@ const selectParty = (
       const result =
         await response.json();
 
-      console.log(
-        "RECEIPT API RESULT =",
-        result
-      );
-
       if (
         !response.ok ||
         result.success === false
@@ -3945,11 +3909,31 @@ const selectParty = (
       }
 
       notifyReceiptCommitted();
-      alert(
-        isEditing
-          ? "Receipt Updated Successfully"
-          : "Receipt Saved Successfully"
-      );
+      if (collectionReceiptBillId) {
+        // Saved from a Collection Voucher row: give the row its receipt and
+        // stay on the voucher.
+        const saved = result.data || {};
+        const settled = (saved.receiptBills || [])[0] || {};
+        setBillItems((previous) => previous.map((item) => item.id === collectionReceiptBillId ? {
+          ...item,
+          selected: true,
+          collectionAmt: Number(settled.nowAdjust) || 0,
+          receiptAmt: Number(settled.nowAdjust) || 0,
+          discount: Number(settled.discAmt) || 0,
+          recSeries: saved.receiptSeries || saved.billSeries || "",
+          recVNo: String(saved.rno || ""),
+          receiptId: saved._id || "",
+          receiptMode: saved.receiptMode || "",
+        } : item));
+        setShowCollectionReceiptModal(false);
+        setCollectionReceiptBillId(null);
+        resetReceiptForm();
+        alertDone(`Receipt ${voucherLabel(saved.receiptSeries, saved.rno)} saved and added to this collection.`);
+        await loadOpeningBills();
+        return;
+      }
+      const savedReceipt = result.data || {};
+      alertDone(`Receipt ${voucherLabel(savedReceipt.receiptSeries || savedReceipt.billSeries || receiptNumberSeries, savedReceipt.rno || receiptNumber)} ${isEditing ? "updated" : "saved"} successfully.`);
 
       /*
        * Do not dispatch ADD_RECEIPT here.
@@ -3958,7 +3942,6 @@ const selectParty = (
 
       resetReceiptForm();
 
-      await loadReceipts();
       await loadOpeningBills();
 
       setReceiptListCurrentPage(1);
@@ -3980,22 +3963,17 @@ const selectParty = (
         "Receipt"
       );
     } catch (error) {
-      if (
-        requestId !== paginatedListRequestRef.current["Collection Voucher"] ||
-        activeTransactionRef.current !== "Collection Voucher"
-      ) return [];
       console.error(
         "RECEIPT SAVE/UPDATE ERROR =",
         error
       );
 
-      alert(
-        error.message ||
-        "Receipt operation failed."
-      );
+      alertFailed(error.message || "The receipt could not be saved.");
     }
   };
   const resetReceiptForm = () => {
+  receiptAllocationKept.current = false;
+  setReceiptEdit(null);
   receiptIdempotencyKey.current = globalThis.crypto?.randomUUID?.() || `receipt-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   setEditReceiptId(null);
 
@@ -4013,6 +3991,7 @@ const selectParty = (
           )
         : "",
 
+    receiptSeries: receiptSeriesList.suggested,
     billSeries: "",
     billNo: "",
 
@@ -4034,6 +4013,8 @@ const selectParty = (
 
     chequeNo: "",
     chequeDate: "",
+    transactionNo: "",
+    upiId: "",
 
     rloadNo: "",
 
@@ -4110,19 +4091,10 @@ const selectParty = (
       "";
 
     if (!receiptId) {
-      alert("Receipt ID was not found.");
+      alertFailed("This receipt has no saved reference. Refresh the list and open it again.");
       return;
     }
-
-    console.log(
-      "EDITING RECEIPT ID =",
-      receiptId
-    );
-
-    console.log(
-      "EDITING RECEIPT =",
-      receipt
-    );
+    openedVersion.current = header.updatedAt || "";
 
     setEditReceiptId(receiptId);
 
@@ -4134,8 +4106,12 @@ const selectParty = (
       rno:
         header.rno || "",
 
+      receiptSeries:
+        header.receiptSeries || header.billSeries || "",
+
+      // Receipts with their own series keep the bill's series on the bill line.
       billSeries:
-        header.billSeries || "",
+        (header.receiptSeries && (receipt.items || receipt.receiptBills || [])[0]?.trnSeries) || header.billSeries || "",
 
       billNo:
         header.billNo || "",
@@ -4167,7 +4143,7 @@ const selectParty = (
         header.upiId || "",
 
       transactionNo:
-        header.transactionNo || "",
+        header.transactionNo || header.upiId || "",
 
       loadSeries:
         header.loadSeries || "",
@@ -4271,12 +4247,10 @@ const selectParty = (
               0
             );
 
+          // Only the discount amount is saved; the percentage is worked out from it.
           const discountPercent =
-            Number(
-              item.discountPercent ??
-              item.discount ??
-              0
-            );
+            Number(item.discountPercent ?? item.discount ?? 0) ||
+            (discAmt > 0 && Number(item.nowAdjust) > 0 ? Number((discAmt * 100 / Number(item.nowAdjust)).toFixed(4)) : 0);
 
           return {
             ...item,
@@ -4341,44 +4315,12 @@ const selectParty = (
       );
 
     setReceiptItems(mappedItems);
-
-    const totalAdjusted =
-      mappedItems.reduce(
-        (sum, item) =>
-          sum +
-          Number(
-            item.nowAdjust || 0
-          ),
-        0
-      );
-
-    const totalDiscount =
-      mappedItems.reduce(
-        (sum, item) =>
-          sum +
-          Number(
-            item.discAmt || 0
-          ),
-        0
-      );
-
-    const receiptAmount =
-      Number(
-        header.receiptAmount || 0
-      );
-
-    setReceiptSummary({
-      totalAdjusted,
-
-      totalDiscount,
-
-      balanceAmount:
-        Math.max(
-          receiptAmount -
-          totalAdjusted,
-          0
-        )
-    });
+    calculateReceiptSummary(mappedItems);
+    receiptAllocationKept.current = true;
+    // The bills are read again for this receipt before their balances are shown.
+    setReceiptBillsStatus("loading");
+    setOpeningBillsReady(false);
+    setReceiptEdit({ items: mappedItems, party: { code: header.partyId || "", name: header.partyName || "" }, settlement: header.receiptSource === "SETTLE_LOAD" });
 
     setPartySuggestions([]);
     setPartySearchActive(false);
@@ -4395,18 +4337,18 @@ const selectParty = (
     id
   ) => {
     if (!id) {
-      await appAlert(
-        "Receipt ID was not found."
-      );
+      await alertFailed("This receipt has no saved reference. Refresh the list and try again.");
       return;
     }
+    const cancelledRow = (state.receipts || []).find((receipt) => receipt.id === id)?.originalItem || {};
+    const cancelledLabel = `Receipt ${voucherLabel(cancelledRow.receiptSeries || cancelledRow.billSeries, cancelledRow.rno)}`;
 
     const confirmed = await appConfirm({
       type: "danger",
-      title: "Delete receipt?",
-      message: "Are you sure you want to delete this receipt?",
-      confirmText: "Delete Receipt",
-      cancelText: "Cancel",
+      title: "Cancel receipt?",
+      message: `${cancelledLabel} will be cancelled. Its bills become outstanding again.`,
+      confirmText: "Cancel Receipt",
+      cancelText: "Keep",
     });
 
     if (!confirmed) {
@@ -4483,32 +4425,14 @@ const selectParty = (
           receiptAppliedFilters,
       });
 
-      /*
-       * Refresh the complete Receipt state used
-       * by bill adjustment and other current flows.
-       */
-      await loadReceipts();
-
-      await appAlert({
-        type: "success",
-        title: "Successfully deleted",
-        message: "Receipt deleted successfully.",
-        confirmText: "OK",
-      });
+      await alertDone(`${cancelledLabel} cancelled.`);
     } catch (error) {
       console.error(
         "Receipt delete error:",
         error
       );
 
-      await appAlert({
-        type: "error",
-        title: "Unable to complete operation",
-        message:
-          error.message ||
-          "Unable to delete Receipt.",
-        confirmText: "OK",
-      });
+      await alertFailed(error.message || "The receipt could not be cancelled.");
     }
   };
   // =========================
@@ -4560,22 +4484,35 @@ const selectParty = (
   const getAccountCode = (acc) =>
     acc.accountCode || acc.acCode || acc.AcCode || acc.code || acc.id || "";
 
-  const allJournalAccounts = [
-    ...(accounts || []),
-    ...(otherAccounts || [])
-  ].filter((acc, index, self) => {
-    const name = getAccountName(acc).toLowerCase().trim();
-    const code = String(getAccountCode(acc)).toLowerCase().trim();
-
-    return (
-      name &&
-      index === self.findIndex(
-        (a) =>
-          getAccountName(a).toLowerCase().trim() === name ||
-          String(getAccountCode(a)).toLowerCase().trim() === code
-      )
-    );
-  });
+  // The form loads its own accounts, so it works before any other screen was opened.
+  const [journalAccounts, setJournalAccounts] = useState({ rows: [], status: "idle", error: "" });
+  const [journalAccountText, setJournalAccountText] = useState("");
+  const journalAccountRequest = useRef(0);
+  const loadJournalAccounts = async () => {
+    const request = ++journalAccountRequest.current;
+    setJournalAccounts((previous) => ({ ...previous, status: "loading", error: "" }));
+    try {
+      const response = await secureFetch(`${API_URL}/p0/journal-voucher/accounts`, { cache: "no-store" });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok || !result.success) throw new Error(result.message || "The accounts could not be loaded. If the ERP was just updated, restart the ERP server.");
+      if (request === journalAccountRequest.current) setJournalAccounts({ rows: result.data || [], status: "ready", error: "" });
+    } catch (error) {
+      if (request === journalAccountRequest.current) setJournalAccounts((previous) => ({ ...previous, status: "error", error: error.message }));
+    }
+  };
+  useEffect(() => {
+    if (activeTransaction === "Journal Voucher" && transactionFormMode?.["Journal Voucher"]) loadJournalAccounts();
+  }, [activeTransaction, transactionFormMode?.["Journal Voucher"]]);
+  // Accounts with the same name are different accounts; only the code is unique.
+  const findJournalAccounts = (typed) => {
+    const wanted = String(typed || "").trim().toLowerCase();
+    if (!wanted) return [];
+    const rank = (account) => account.accountCode.toLowerCase() === wanted ? 0 : account.accountName.toLowerCase().startsWith(wanted) || account.accountCode.toLowerCase().startsWith(wanted) ? 1 : 2;
+    return journalAccounts.rows.filter((account) => account.accountName.toLowerCase().includes(wanted) || account.accountCode.toLowerCase().includes(wanted))
+      .sort((a, b) => rank(a) - rank(b)).slice(0, 20);
+  };
+  const accountSuggestions = activeAccountRow === null ? [] : findJournalAccounts(journalAccountText);
+  const closeJournalAccounts = () => { setActiveAccountRow(null); setJournalAccountText(""); };
   const handleAccountSearch = (index, value) => {
     const typedValue = String(value || "");
 
@@ -4596,44 +4533,8 @@ const selectParty = (
       )
     );
 
-    const searchText = typedValue
-      .trim()
-      .toLowerCase();
-
-    /*
-    * Do not display every account when the input
-    * is blank or contains only one character.
-    */
-    if (searchText.length < 2) {
-      setAccountSuggestions([]);
-      setActiveAccountRow(null);
-      return;
-    }
-
-    const filteredAccounts = allJournalAccounts
-      .filter((account) => {
-        const accountName = String(
-          getAccountName(account) || ""
-        ).toLowerCase();
-
-        const accountCode = String(
-          getAccountCode(account) || ""
-        ).toLowerCase();
-
-        return (
-          accountName.includes(searchText) ||
-          accountCode.includes(searchText)
-        );
-      })
-      .slice(0, 20);
-
-    setAccountSuggestions(filteredAccounts);
-
-    setActiveAccountRow(
-      filteredAccounts.length > 0
-        ? index
-        : null
-    );
+    setJournalAccountText(typedValue);
+    setActiveAccountRow(typedValue.trim() ? index : null);
   };
 
   const selectAccount = (index, account) => {
@@ -4656,8 +4557,7 @@ const selectParty = (
       return updatedItems;
     });
 
-    setAccountSuggestions([]);
-    setActiveAccountRow(null);
+    closeJournalAccounts();
   };
   const saveJournalVoucher = async () => {
   const journalNumber =
@@ -4686,6 +4586,12 @@ const selectParty = (
     alert(
       "Please enter at least 2 journal rows."
     );
+    return;
+  }
+
+  const unknownRow = validItems.find((item) => !String(item.accountCode || "").trim());
+  if (unknownRow) {
+    alert(`Select the account "${unknownRow.accountName}" from the list. Typed names are not used.`);
     return;
   }
 
@@ -4720,7 +4626,7 @@ const selectParty = (
        * Always send the validated number.
        */
       vNo:
-        Number(journalNumber),
+        journalNumber,
     },
 
     items:
@@ -4766,22 +4672,24 @@ const selectParty = (
     const response = await secureFetch(`${API_URL}/p0/journal-voucher${editJournalId ? `/${editJournalId}` : ""}`, {
       method: editJournalId ? "PUT" : "POST",
       headers: { "Content-Type": "application/json", ...(!editJournalId ? { "Idempotency-Key": journalIdempotencyKey.current } : {}) },
-      body: JSON.stringify({ ...payload.header, lines: payload.items, summary: payload.summary }),
+      body: JSON.stringify({ ...payload.header, lines: payload.items, summary: payload.summary, ...(editJournalId ? { expectedUpdatedAt: openedVersion.current } : {}) }),
     });
     const result = await response.json();
     if (!response.ok || result.success === false) throw new Error(result.message || "Journal Voucher save failed.");
     dispatch({ type: editJournalId ? "UPDATE_JOURNAL" : "ADD_JOURNAL", payload: result.data });
-    alert(editJournalId ? "Journal Voucher corrected and reposted successfully." : "Journal Voucher Saved Successfully");
+    alertDone(`Journal Voucher ${result.data?.vNo ?? journalNumber} ${editJournalId ? "updated" : "saved"}.`);
+    resetTransactionFormDirty();
     setEditJournalId(null);
     journalIdempotencyKey.current = globalThis.crypto?.randomUUID?.() || `journal-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     resetJournalForm();
     openTransactionList("Journal Voucher");
-  } catch (error) { alert(error.message || "Journal Voucher save failed."); }
+  } catch (error) { alertFailed(error.message || "The Journal Voucher could not be saved."); }
 };
 
 const editJournal = (journal) => {
   const header = journal.header || journal || {};
   setEditJournalId(journal._id || header._id || null);
+  openedVersion.current = journal.updatedAt || header.updatedAt || "";
   setJournalFormData({ vDate: header.vDate || businessDateIST(), vNo: header.vNo || "", narr: header.narr || header.narration || "", isGst: header.isGst || "N" });
   const lines = journal.lines || journal.items || [];
   const items = lines.map((line, index) => ({ id: `${journal._id || "journal"}-${index}`, seqNo: index + 1, accountCode: line.accountCode || "", accountName: line.accountName || line.accountCode || "", drAmount: Number(line.debit ?? line.drAmount ?? 0), crAmount: Number(line.credit ?? line.crAmount ?? 0) }));
@@ -4798,16 +4706,16 @@ const deleteJournal = async (id) => {
     const response = await secureFetch(`${API_URL}/p0/journal-voucher/${id}`, { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason }) });
     const result = await response.json();
     if (!response.ok || result.success === false) throw new Error(result.message || "Journal cancellation failed.");
-    dispatch({ type: "DELETE_JOURNAL", payload: id }); alert(result.message);
-  } catch (error) { alert(error.message || "Journal cancellation failed."); }
+    dispatch({ type: "DELETE_JOURNAL", payload: id });
+    journalList.reload();
+    alertDone(`Journal Voucher ${journalList.data.find((row) => row._id === id)?.vNo ?? ""} cancelled.`);
+  } catch (error) { alertFailed(error.message || "The Journal Voucher could not be cancelled."); }
 };
 
 const resetJournalForm = () => {
   setJournalFormData({
     vDate:
-      new Date()
-        .toISOString()
-        .split("T")[0],
+      businessDateIST(),
 
     vNo:
       autoVoucherNo === true
@@ -4844,52 +4752,77 @@ const resetJournalForm = () => {
     // =========================
     const handlePaymentInput = (e) => {
       const { name, value } = e.target;
-      setPaymentFormData({ ...paymentFormData, [name]: value });
+      setPaymentFormData((previous) => ({ ...previous, [name]: value }));
     };
 
-    const updatePaymentItem = (index, field, value) => {
-      const updated = [...paymentItems];
-      updated[index][field] = value;
-      const amount = parseFloat(updated[index].amount) || 0;
-      const adjusted = parseFloat(updated[index].adjustedAmt) || 0;
-      const newAdjusted = parseFloat(updated[index].newAdjusted) || 0;
-      updated[index].balanceAmt = (amount - adjusted - newAdjusted).toFixed(2);
-      setPaymentItems(updated);
-      calculatePaymentSummary(updated);
-    };
-
-    const addPaymentRow = () => {
-      setPaymentItems([...paymentItems, {
-        id: Date.now(), srNo: paymentItems.length + 1,
-        trn: "", trnSeries: "", voucherNo: "", amount: "", adjustedAmt: "", balanceAmt: "", newAdjusted: ""
-      }]);
-    };
-
-    const calculatePaymentSummary = (items) => {
-      let adjustedAmt = 0, balanceAmt = 0;
-      items.forEach((item) => {
-        adjustedAmt += parseFloat(item.newAdjusted) || 0;
-        balanceAmt += parseFloat(item.balanceAmt) || 0;
-      });
-      setPaymentSummary({ adjustedAmt: adjustedAmt.toFixed(2), balanceAmt: balanceAmt.toFixed(2), totalDrAmt: adjustedAmt.toFixed(2), totalCrAmt: adjustedAmt.toFixed(2) });
-    };
-
-    const selectPaymentParty = (selectedParty) => {
-      setPaymentFormData(prev => ({ ...prev, partyName: selectedParty }));
-      setPaymentPartySuggestions([]);
-      const filteredBills = pendingPurchaseBills.filter(bill => String(bill.party).toLowerCase() === String(selectedParty).toLowerCase());
-      const billRows = filteredBills.map((bill, index) => ({
-        id: Date.now() + index, srNo: index + 1, trn: bill.transactionType || "PUR", trnSeries: bill.billSeries,
-        openingTransactionId: bill.openingTransactionId,
-        voucherNo: bill.billNo, amount: bill.amount, adjustedAmt: bill.adjusted || 0,
-        balanceAmt: bill.balance, newAdjusted: bill.balance
+    const updatePaymentAdjustment = (index, changes) => {
+      setPaymentFormData((previous) => ({
+        ...previous,
+        adjustments: previous.adjustments.map((row, position) => position === index ? { ...row, ...changes } : row),
       }));
-      setPaymentItems(billRows);
-      setPaymentFormData(prev => ({
-        ...prev, drAmt: filteredBills.reduce((sum, bill) => sum + bill.balance, 0),
-        crAmt: filteredBills.reduce((sum, bill) => sum + bill.balance, 0)
+    };
+
+    const updatePaymentAllocation = (index, value) => {
+      setPaymentItems((previous) => previous.map((item, position) => position === index ? { ...item, newAdjusted: value } : item));
+    };
+
+    // Adjusts what the party is settled by; the server recalculates and checks it.
+    const paymentSettlement = roundPaymentAmount(paymentFormData.adjustments.reduce(
+      (total, row) => total + (row.drCr === "Cr" ? 1 : -1) * (Number(row.amount) || 0),
+      Number(paymentFormData.amount) || 0
+    ));
+    const paymentAdjusted = roundPaymentAmount(paymentItems.reduce((total, item) => total + (Number(item.newAdjusted) || 0), 0));
+    const paymentBillBalance = roundPaymentAmount(paymentItems.reduce((total, item) => total + paymentItemBalance(item), 0));
+    const paymentBillsApply = !paymentFormData.partyCode || paymentItems.length > 0 ||
+      paymentBills.status === "error" || (paymentFormData.partyGroup === "SUNDRY CREDITORS" && !isFormReadOnly);
+
+    const loadPaymentBills = async (partyCode, savedItems = null) => {
+      const request = ++paymentBillsRequest.current;
+      setPaymentBills({ status: "loading", message: "" });
+      try {
+        const response = await secureFetch(`${API_URL}/transaction/payment/pending-bills?${new URLSearchParams({ partyCode })}`);
+        const result = await response.json();
+        if (!response.ok || result.success === false) throw new Error(result.message || "Pending bills could not be loaded.");
+        if (request !== paymentBillsRequest.current) return;
+        const pending = (result.data || []).map((bill) => ({ ...bill, id: bill.openingTransactionId || bill.purchaseId }));
+        if (savedItems) {
+          const pendingById = new Map(pending.map((bill) => [bill.id, bill]));
+          const saved = savedItems.map((item) => {
+            const current = pendingById.get(item.id);
+            pendingById.delete(item.id);
+            // Show the bill as it stands without this payment.
+            const previouslyAdjusted = roundPaymentAmount((current ? current.previouslyAdjusted : item.amount) - Number(item.newAdjusted || 0));
+            return { ...item, ...(current || {}), previouslyAdjusted: Math.max(0, previouslyAdjusted) };
+          });
+          setPaymentItems([...saved, ...[...pendingById.values()].map((bill) => ({ ...bill, newAdjusted: "" }))]);
+          setPaymentFormData((previous) => ({ ...previous, partyGroup: result.party?.accountGroup || "" }));
+        } else {
+          // An amount that was already typed is left alone for the user to allocate.
+          const fill = !(Number(paymentFormData.amount) > 0);
+          setPaymentItems(pending.map((bill) => ({ ...bill, newAdjusted: fill ? bill.balance : "" })));
+          if (fill && pending.length) {
+            const total = roundPaymentAmount(pending.reduce((sum, bill) => sum + bill.balance, 0));
+            setPaymentFormData((previous) => ({ ...previous, amount: String(total) }));
+          }
+        }
+        setPaymentBills({ status: "ready", message: "" });
+      } catch (error) {
+        if (request !== paymentBillsRequest.current) return;
+        setPaymentBills({
+          status: "error",
+          message: error instanceof TypeError || !error.message ? "Pending bills could not be loaded. Check the connection and retry." : error.message,
+        });
+      }
+    };
+
+    const selectPaymentParty = (account) => {
+      paymentBillsRequest.current += 1;
+      setPaymentItems([]);
+      setPaymentBills({ status: "idle", message: "" });
+      setPaymentFormData((previous) => ({
+        ...previous, partyCode: account?.accountCode || "", partyName: account?.accountName || "", partyGroup: account?.accountGroup || "",
       }));
-      setTimeout(() => calculatePaymentSummary(billRows), 0);
+      if (account) loadPaymentBills(account.accountCode);
     };
 
     const savePayment = async () => {
@@ -4903,16 +4836,34 @@ const resetJournalForm = () => {
         return;
       }
 
-      const amount = Number(paymentFormData.drAmt || paymentSummary.totalDrAmt || 0);
-      if (!paymentFormData.partyName.trim() || !paymentFormData.bankCash || amount <= 0) {
-        alert("Party Name, Bank/Cash and a positive payment amount are required.");
+      const amount = Number(paymentFormData.amount || 0);
+      const adjustments = paymentFormData.adjustments.filter((row) => row.accountCode || Number(row.amount));
+      const problem = !paymentFormData.vDate ? "Voucher Date is required."
+        : paymentFormData.clearingDate && paymentFormData.clearingDate < paymentFormData.vDate ? "Clearing Date cannot be before the Voucher Date."
+        : !paymentFormData.bankCash ? "Select the Cash/Bank Account from the list."
+        : !paymentFormData.partyCode ? "Select the Party/Account Name from the list."
+        : !(amount > 0) ? "Enter a payment Amount greater than zero."
+        : adjustments.some((row) => !row.accountCode) ? "Select the Adjustment Account from the list or clear its amount."
+        : adjustments.some((row) => !(Number(row.amount) > 0)) ? "Enter an amount for the selected Adjustment Account."
+        : paymentSettlement <= 0 ? "Debit adjustments cannot use up the whole payment amount."
+        : paymentAdjusted > paymentSettlement ? `Total Adjusted (₹${paymentAdjusted.toFixed(2)}) cannot exceed the Settlement Amount (₹${paymentSettlement.toFixed(2)}).`
+        : paymentItems.some((item) => Number(item.newAdjusted || 0) < 0 || paymentItemBalance(item) < 0) ? "Now Adjust cannot be negative or more than the bill balance."
+        : "";
+      if (problem) {
+        alert(problem);
         return;
       }
       const payload = {
-        ...paymentFormData,
-        amount,
-        items: paymentItems,
-        summary: paymentSummary,
+        vDate: paymentFormData.vDate, vNo: paymentFormData.vNo, vSeries: paymentFormData.vSeries.trim(),
+        partyCode: paymentFormData.partyCode, partyName: paymentFormData.partyName, bankCash: paymentFormData.bankCash,
+        amount, narr: paymentFormData.narr, chqNo: paymentFormData.chqNo, chqDate: paymentFormData.chqDate,
+        clearingDate: paymentFormData.clearingDate, partyBankName: paymentFormData.partyBankName, bankAccountNo: paymentFormData.bankAccountNo,
+        adjustments: adjustments.map((row) => ({ accountCode: row.accountCode, amount: Number(row.amount), drCr: row.drCr })),
+        allocations: paymentItems.filter((item) => Number(item.newAdjusted) > 0).map((item) => ({
+          ...(item.openingTransactionId ? { openingTransactionId: item.openingTransactionId } : { purchaseId: item.purchaseId }),
+          trn: item.trn, trnSeries: item.trnSeries, voucherNo: item.voucherNo,
+          amount: item.amount, previouslyAdjusted: item.previouslyAdjusted, allocatedAmount: Number(item.newAdjusted),
+        })),
       };
       try {
         const response = await secureFetch(
@@ -4923,7 +4874,7 @@ const resetJournalForm = () => {
               "Content-Type": "application/json",
               ...(!editPaymentId ? { "Idempotency-Key": paymentIdempotencyKey.current } : {}),
             },
-            body: JSON.stringify(payload),
+            body: JSON.stringify({ ...payload, ...(editPaymentId ? { expectedUpdatedAt: openedVersion.current } : {}) }),
           }
         );
         const result = await response.json();
@@ -4931,37 +4882,42 @@ const resetJournalForm = () => {
         const savedPayment = result.data;
         if (editPaymentId) dispatch({ type: "UPDATE_PAYMENT", payload: savedPayment });
         else dispatch({ type: "ADD_PAYMENT", payload: savedPayment });
-        alert(editPaymentId ? "Payment corrected and reposted successfully." : "Payment Saved Successfully");
+        alertDone(`Payment ${paymentVoucherLabel(savedPayment || payload)} ${editPaymentId ? "updated" : "saved"}.`);
+        resetTransactionFormDirty();
         setEditPaymentId(null);
         paymentIdempotencyKey.current = globalThis.crypto?.randomUUID?.() || `payment-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-        await loadOpeningBills();
         resetPaymentForm();
         openTransactionList("Payment");
       } catch (error) {
-        alert(error.message || "Payment save failed.");
+        alertFailed(error.message || "The payment could not be saved.");
       }
     };
 
-  const editPayment = (payment) => {
+  const editPayment = (payment, { readOnly = false } = {}) => {
     const header = payment.header || payment || {};
+    const savedAdjustments = header.adjustments || [];
+    paymentBillsRequest.current += 1;
     setEditPaymentId(payment._id || header._id || null);
+    openedVersion.current = payment.updatedAt || header.updatedAt || "";
     setPaymentFormData({
-      vDate: header.vDate || businessDateIST(), vNo: header.vNo || "", narr: header.narr || header.narration || "",
-      partyName: header.partyName || "", drAmt: header.drAmt ?? header.amount ?? "", chqNo: header.chqNo || header.chequeNo || "",
-      bankCash: header.bankCash || "", crAmt: header.crAmt ?? header.amount ?? "", chqDate: header.chqDate || header.chequeDate || "",
-      adjustedAc1: header.adjustedAc1 || "", drCr1: header.drCr1 || "Dr", clearingDate: header.clearingDate || "",
-      adjustedAc2: header.adjustedAc2 || "", drCr2: header.drCr2 || "Cr", partyBankName: header.partyBankName || "",
-      bankAccountNo: header.bankAccountNo || "",
+      ...createEmptyPaymentForm(),
+      vDate: header.vDate || businessDateIST(), vNo: header.vNo || "", vSeries: header.vSeries || "",
+      partyCode: header.partyCode || "", partyName: header.partyName || "",
+      bankCash: header.bankCash || "", bankCashName: header.bankCashName || header.bankCash || "",
+      amount: header.amount ?? header.drAmt ?? "", narr: header.narr || header.narration || "",
+      chqNo: header.chqNo || header.chequeNo || "", chqDate: header.chqDate || header.chequeDate || "",
+      clearingDate: header.clearingDate || "", partyBankName: header.partyBankName || "", bankAccountNo: header.bankAccountNo || "",
+      adjustments: createEmptyPaymentForm().adjustments.map((empty, index) => ({ ...empty, ...(savedAdjustments[index] || {}) })),
     });
-    const allocations = payment.allocations || payment.items || [];
-    setPaymentItems(allocations.length ? allocations.map((item, index) => ({
-      openingTransactionId: item.openingTransactionId,
-      id: item.purchaseId || `${Date.now()}-${index}`, srNo: index + 1, trn: item.trn || "PUR",
-      trnSeries: item.trnSeries || "", voucherNo: item.voucherNo || "", amount: item.amount || "",
-      adjustedAmt: item.previouslyAdjusted ?? item.adjustedAmt ?? "", balanceAmt: Math.max(0, Number(item.amount || 0) - Number(item.previouslyAdjusted || 0) - Number(item.allocatedAmount || item.newAdjusted || 0)).toFixed(2),
-      newAdjusted: item.allocatedAmount ?? item.newAdjusted ?? "",
-    })) : [{ id: Date.now(), srNo: 1, trn: "", trnSeries: "", voucherNo: "", amount: "", adjustedAmt: "", balanceAmt: "", newAdjusted: "" }]);
-    setPaymentSummary({ adjustedAmt: Number(header.amount || header.drAmt || 0).toFixed(2), balanceAmt: "0.00", totalDrAmt: Number(header.amount || header.drAmt || 0).toFixed(2), totalCrAmt: Number(header.amount || header.crAmt || 0).toFixed(2) });
+    const items = (payment.allocations || payment.items || []).map((item, index) => ({
+      id: item.openingTransactionId || item.purchaseId || `saved-${index}`,
+      openingTransactionId: item.openingTransactionId || "", purchaseId: item.purchaseId || "",
+      trn: item.trn || "PUR", trnSeries: item.trnSeries || "", voucherNo: item.voucherNo || "", amount: Number(item.amount || 0),
+      previouslyAdjusted: Number(item.previouslyAdjusted ?? item.adjustedAmt ?? 0), newAdjusted: item.allocatedAmount ?? item.newAdjusted ?? "",
+    }));
+    setPaymentItems(items);
+    setPaymentBills({ status: "ready", message: "" });
+    if (!readOnly && header.partyCode) loadPaymentBills(header.partyCode, items);
   };
 
   const deletePayment = async (payment) => {
@@ -4983,41 +4939,59 @@ const resetJournalForm = () => {
       const result = await response.json();
       if (!response.ok || result.success === false) throw new Error(result.message || "Payment cancellation failed.");
       dispatch({ type: "DELETE_PAYMENT", payload: id });
-      await loadOpeningBills();
-      alert(result.message || "Payment cancelled successfully.");
+      paymentList.reload();
+      alertDone(`Payment ${paymentVoucherLabel(payment?.header || payment || {})} cancelled.`);
     } catch (error) {
-      alert(error.message || "Payment cancellation failed.");
+      alertFailed(error.message || "The payment could not be cancelled.");
     }
   };
   const resetPaymentForm = () => {
-    setPaymentFormData({
-      vDate: businessDateIST(), vNo: state.payments.length + 2, narr: "", partyName: "",
-      drAmt: "", chqNo: "", bankCash: "", crAmt: "", chqDate: "", adjustedAc1: "", drCr1: "Dr",
-      clearingDate: "", adjustedAc2: "", drCr2: "Cr", partyBankName: "", bankAccountNo: ""
-    });
-    setPaymentItems([{ id: Date.now(), srNo: 1, trn: "", trnSeries: "", voucherNo: "", amount: "", adjustedAmt: "", balanceAmt: "", newAdjusted: "" }]);
-    setPaymentSummary({ adjustedAmt: 0, balanceAmt: 0, totalDrAmt: 0, totalCrAmt: 0 });
+    paymentBillsRequest.current += 1;
+    setPaymentFormData(createEmptyPaymentForm());
+    setPaymentItems([]);
+    setPaymentBills({ status: "idle", message: "" });
+    // Asks for the next number again even when the form is already open.
+    setPaymentEntryKey((key) => key + 1);
   };
 
   // =========================
   // CHEQUE BOUNCE FUNCTIONS
   // =========================
-  const chequeBounceParties = [
-    ...new Set(
-      (state.receipts || [])
-        .map(r => r.header?.partyName)
-        .filter(Boolean)
-    )
-  ];
-
-  const findReceiptByCheque = (partyName, chequeNo) => {
-    return (state.receipts || []).find(r => {
-      const h = r.header || {};
-      return (
-        clean(h.chequeNo) === clean(chequeNo) &&
-        (!partyName || clean(h.partyName) === clean(partyName))
-      );
-    });
+  // The cheque is identified by its receipt. One number can belong to several
+  // customers or banks, so the operator picks from what the server found.
+  const [bounceCheques, setBounceCheques] = useState({ number: "", rows: [], status: "idle", message: "" });
+  const bounceChequeRequest = useRef(0);
+  const noBounceCheque = { partyName: "", partyId: "", chequeDate: "", chequeAmt: "", clearingDate: "", receiptNo: "", recNo: "", recSeries: "", receiptId: "", bankName: "", totalAmt: "" };
+  const chooseBounceCheque = (row) => {
+    setBounceCheques((previous) => ({ ...previous, rows: [], status: "chosen", message: "" }));
+    setChequeBounceFormData((previous) => ({
+      ...previous,
+      partyName: row.partyName, partyId: row.partyCode, chequeNo: row.chequeNo, chequeDate: row.chequeDate, clearingDate: row.clearingDate,
+      // The whole cheque is returned, including any amount not adjusted to a bill.
+      chequeAmt: Number(row.chequeAmt || 0).toFixed(2), receiptNo: row.receiptNo, recNo: row.receiptNo, recSeries: row.receiptSeries, receiptId: row.receiptId, bankName: row.bankName,
+      totalAmt: calculateChequeBounceTotal(row.chequeAmt, previous.chqBounceCharges),
+    }));
+  };
+  const chequeStateText = (status) => ({ HELD: "In hand, not presented", DRAFT_DOCKET: "In a docket not yet presented", PRESENTED: "Presented", CLEARED: "Cleared", BOUNCED: "Already returned", LEGACY_UNVERIFIED: "Not verified", CANCELLED: "Cancelled" }[status] || status || "Not verified");
+  const canBounceCheque = (row) => BOUNCEABLE.includes(row.status);
+  const findBounceCheque = async () => {
+    const number = String(chequeBounceFormData.chequeNo || "").trim();
+    if (!number || chequeBounceFormData.receiptId || editChequeBounceId || isFormReadOnly) return;
+    if (bounceCheques.number === number && ["loading", "ready"].includes(bounceCheques.status)) return;
+    const request = ++bounceChequeRequest.current;
+    setBounceCheques({ number, rows: [], status: "loading", message: "Searching..." });
+    try {
+      const response = await secureFetch(`${API_URL}/transaction/cheque-bounce/cheques?${new URLSearchParams({ chequeNo: number })}`);
+      const result = await response.json();
+      if (request !== bounceChequeRequest.current) return;
+      if (!response.ok || !result.success) throw new Error(result.message || "The cheque could not be searched.");
+      const rows = result.data || [];
+      if (!rows.length) return setBounceCheques({ number, rows, status: "none", message: `No receipt has cheque number ${number}. Check the number.` });
+      if (rows.length === 1 && canBounceCheque(rows[0])) return chooseBounceCheque(rows[0]);
+      setBounceCheques({ number, rows, status: "ready", message: rows.some(canBounceCheque) ? "Choose the cheque the bank returned." : "This cheque cannot be returned in its present state. Present its PDC docket to the bank first." });
+    } catch (error) {
+      if (request === bounceChequeRequest.current) setBounceCheques({ number, rows: [], status: "error", message: error.message || "The cheque could not be searched." });
+    }
   };
 
   const calculateChequeBounceTotal = (chequeAmt, charges) => {
@@ -5025,46 +4999,6 @@ const resetJournalForm = () => {
       (Number(chequeAmt) || 0) +
       (Number(charges) || 0)
     ).toFixed(2);
-  };
-  const loadChequeBounceReceiptDetails = (partyName, chequeNo, baseData = chequeBounceFormData) => {
-    if (!chequeNo) return baseData;
-
-    const receipt = findReceiptByCheque(partyName, chequeNo);
-
-    if (!receipt) {
-      return {
-        ...baseData,
-        chequeNo,
-        chequeDate: "",
-        chequeAmt: "",
-        clearingDate: "",
-        receiptNo: "",
-        recNo: "",
-        recSeries: "",
-        bankName: "",
-        totalAmt: ""
-      };
-    }
-
-    const h = receipt.header || {};
-    const chequeAmt = Number(receipt.summary?.totalAdjusted || h.receiptAmount || 0);
-    const charges = Number(baseData.chqBounceCharges || 0);
-
-    return {
-      ...baseData,
-      partyName: h.partyName || partyName,
-      chequeNo: h.chequeNo || chequeNo,
-      chequeDate: h.chequeDate || "",
-      clearingDate: h.clearingDate || h.receiptDate || "",
-      chequeAmt: chequeAmt.toFixed(2),
-      receiptNo: h.rno || "",
-      recNo: h.rno || "",
-      recSeries: h.billSeries || "REC",
-      bankName: h.bankCash && h.bankCash !== "Cash"
-        ? h.bankCash
-        : "",
-      totalAmt: calculateChequeBounceTotal(chequeAmt, charges)
-    };
   };
 
 const handleSeriesChange =
@@ -5122,14 +5056,17 @@ const handleSeriesChange =
       [name]: value
     };
 
-    if (name === "partyName") {
-      updatedData = loadChequeBounceReceiptDetails(value, updatedData.chequeNo, updatedData);
+    // Another number is another cheque: nothing of the earlier one may stay.
+    if (name === "chequeNo") {
+      bounceChequeRequest.current += 1;
+      updatedData = { ...updatedData, ...noBounceCheque };
+      setBounceCheques({ number: "", rows: [], status: "idle", message: "" });
     }
 
-    updatedData.totalAmt = calculateChequeBounceTotal(
+    updatedData.totalAmt = updatedData.receiptId || editChequeBounceId ? calculateChequeBounceTotal(
       updatedData.chequeAmt,
       updatedData.chqBounceCharges
-    );
+    ) : "";
 
     setChequeBounceFormData(updatedData);
   };
@@ -5198,22 +5135,23 @@ const saveChequeBounce =
     if (
       !String(
         chequeBounceFormData
-          .partyName || ""
-      ).trim()
-    ) {
-      alert("Select Party");
-      return;
-    }
-
-    if (
-      !String(
-        chequeBounceFormData
           .chequeNo || ""
       ).trim()
     ) {
       alert(
         "Enter Cheque Number"
       );
+      return;
+    }
+
+    if (!editChequeBounceId && !chequeBounceFormData.receiptId) {
+      findBounceCheque();
+      alert("Choose the returned cheque first: enter its number and pick it from the list.");
+      return;
+    }
+
+    if (!editChequeBounceId && !String(chequeBounceFormData.narration || "").trim()) {
+      alert("Enter the bank's return reason in Narration.");
       return;
     }
 
@@ -5234,7 +5172,7 @@ const saveChequeBounce =
         transactionSeries,
 
       trnNo:
-        numericTrnNo,
+        chequeBounceNumber,
 
       chqBounceNo:
         String(
@@ -5293,11 +5231,8 @@ const saveChequeBounce =
         );
       }
 
-      alert(
-        isEditingChequeBounce
-          ? "Cheque Bounce Updated Successfully"
-          : "Cheque Bounce Saved Successfully"
-      );
+      const savedBounce = result.data?.bounce || result.data || {};
+      alertDone(`Cheque Bounce ${voucherLabel(savedBounce.trnSeries || transactionSeries, savedBounce.chqBounceNo || savedBounce.trnNo || chequeBounceNumber)} saved. The bills of receipt ${voucherLabel(chequeBounceFormData.recSeries, chequeBounceFormData.receiptNo)} are outstanding again.`);
 
       await loadChequeBounces();
 
@@ -5318,6 +5253,7 @@ const saveChequeBounce =
         1
       );
 
+      resetTransactionFormDirty();
       await resetChequeBounceForm();
 
       openTransactionList(
@@ -5329,10 +5265,14 @@ const saveChequeBounce =
         error
       );
 
-      alert(
-        error.message ||
-        "Cheque Bounce Save Failed"
-      );
+      // A refusal can contain words such as "presented" or "updated", so it is
+      // never passed through the success wording check.
+      appAlert({
+        type: "error",
+        title: "Cheque Bounce Not Saved",
+        message: error.message || "Cheque Bounce Save Failed",
+        confirmText: "OK",
+      });
     }
   };
 
@@ -5440,12 +5380,12 @@ const saveChequeBounce =
       .trim();
 
     setEditChequeBounceId(null);
+    bounceChequeRequest.current += 1;
+    setBounceCheques({ number: "", rows: [], status: "idle", message: "" });
 
     setChequeBounceFormData({
       chqBounceDate:
-        new Date()
-          .toISOString()
-          .split("T")[0],
+        businessDateIST(),
 
       /*
        * Preserve the last series.
@@ -5575,105 +5515,28 @@ const saveChequeBounce =
     );
   };
 
-  const deleteChequeBounce =
-    async (id) => {
-      if (!id) {
-        alert(
-          "Cheque Bounce ID was not found."
-        );
-        return;
-      }
-
-      const confirmed =
-        await appConfirm({ type: "danger", title: "Delete Cheque Bounce?", message:
-          "Are you sure you want to delete this Cheque Bounce record?"
-        });
-
-      if (!confirmed) {
-        return;
-      }
-
-      try {
-        const response =
-          await secureFetch(
-            `${API_URL}/transaction/cheque-bounce/${encodeURIComponent(
-              id
-            )}`,
-            {
-              method: "DELETE",
-            }
-          );
-
-        const result =
-          await response.json();
-
-        if (
-          !response.ok ||
-          result.success === false
-        ) {
-          throw new Error(
-            result.message ||
-            "Cheque Bounce deletion failed."
-          );
-        }
-
-        const recordsAfterDelete =
-          Math.max(
-            chequeBounceListTotalRecords -
-            1,
-            0
-          );
-
-        const pagesAfterDelete =
-          Math.max(
-            Math.ceil(
-              recordsAfterDelete /
-              chequeBounceListRowsPerPage
-            ),
-            1
-          );
-
-        const pageAfterDelete =
-          Math.min(
-            chequeBounceListCurrentPage,
-            pagesAfterDelete
-          );
-
-        setChequeBounceListCurrentPage(
-          pageAfterDelete
-        );
-
-        await loadChequeBounceList({
-          page:
-            pageAfterDelete,
-
-          limit:
-            chequeBounceListRowsPerPage,
-
-          search:
-            chequeBounceListSearchDebounced,
-
-          filters:
-            chequeBounceAppliedFilters,
-        });
-
-        await loadChequeBounces();
-
-        alert(
-          "Cheque Bounce deleted successfully."
-        );
-      } catch (error) {
-        console.error(
-          "Cheque Bounce delete error:",
-          error
-        );
-
-        alert(
-          error.message ||
-          "Unable to delete Cheque Bounce."
-        );
-      }
-    };
+  // Undoes a bounce entered by mistake. The voucher and its history stay.
+  const reverseChequeBounce = async (bounce) => {
+    const label = voucherLabel(bounce.trnSeries, bounce.chqBounceNo || bounce.trnNo);
+    const reason = await appPrompt({
+      title: "Reverse Cheque Bounce",
+      message: `Reverse bounce ${label} of cheque ${bounce.chequeNo} (${bounce.partyName}) only if the bank did not return it. The cheque becomes presented again and its receipt settles the same bills again.\n\nEnter the reason (at least 5 characters).`,
+      confirmText: "Reverse Bounce",
+    });
+    if (reason === null) return;
+    if (reason.trim().length < 5) return alert("Enter a reason of at least 5 characters.");
+    try {
+      const response = await secureFetch(`${API_URL}/transaction/cheque-bounce/${encodeURIComponent(bounce._id || bounce.id)}/reverse`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason: reason.trim() }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok || result.success === false) throw new Error(result.message || "The bounce could not be reversed.");
+      await loadChequeBounceList();
+      alertDone(`Cheque Bounce ${label} reversed. The cheque is presented again.`);
+    } catch (error) {
+      alertFailed(error.offline ? "The server did not answer, so it is not known whether the bounce was reversed. Refresh the list before trying again." : error.message);
+    }
+  };
   // =========================
   // PDC DOCKET FUNCTIONS
   // =========================
@@ -5820,7 +5683,7 @@ const payload = {
    * Always send validated voucher number.
    */
   docVNo:
-    Number(docketNumber),
+    docketNumber,
 
   docSeries:
     String(
@@ -5885,9 +5748,10 @@ const response = await secureFetch(url, {
 
   headers: {
     "Content-Type": "application/json",
+    ...(!editPDCDocketId ? { "Idempotency-Key": pdcRequestKey.current } : {}),
   },
 
-  body: JSON.stringify(payload),
+  body: JSON.stringify({ ...payload, ...(editPDCDocketId ? { expectedUpdatedAt: openedVersion.current } : {}) }),
 });
 
         const result =
@@ -5903,11 +5767,8 @@ const response = await secureFetch(url, {
           );
         }
 
-       alert(
-    editPDCDocketId
-        ? "PDC Docket Updated Successfully"
-        : "PDC Docket Saved Successfully"
-);
+        alertDone(`PDC Docket ${voucherLabel(result.data?.docSeries || payload.docSeries, result.data?.docVNo || docketNumber)} ${editPDCDocketId ? "updated" : "saved"} with ${selectedCheques.length} cheque(s).`);
+        resetTransactionFormDirty();
 
         await loadPDCDockets();
 
@@ -5940,7 +5801,7 @@ const response = await secureFetch(url, {
           error
         );
 
-        window.setTimeout(() => alert(error.message || "PDC Docket Save Failed"), 0);
+        window.setTimeout(() => alertFailed(error.message || "The PDC Docket could not be saved."), 0);
       } finally {
         pdcSaveInFlight.current = false;
         setPdcSaving(false);
@@ -6126,6 +5987,7 @@ const response = await secureFetch(url, {
           "docketNo",
           appliedFilters.docketNo
         );
+        appendFilter("status", appliedFilters.status);
 
         const response =
           await secureFetch(
@@ -6281,7 +6143,7 @@ const response = await secureFetch(url, {
           0
         );
 
-        alert(
+        alertFailed(
           error.message ||
           "Unable to load PDC Docket list."
         );
@@ -6374,6 +6236,40 @@ const response = await secureFetch(url, {
 
    Used only by the Contra list screen.
    ========================================================= */
+
+  const [contraExporting, setContraExporting] = useState(false);
+  // Exports every voucher of the applied search and filters, not only this page.
+  const exportContraList = async (write) => {
+    setContraExporting(true);
+    try {
+      const vouchers = new Map();
+      for (let page = 1, totalPages = 1; page <= totalPages; page += 1) {
+        const query = new URLSearchParams({
+          distributorId: localStorage.getItem("distributorId") || "", firmId: localStorage.getItem("firmId") || "", page: String(page), limit: "100",
+        });
+        const filters = { search: contraListSearchDebounced, ...contraAppliedFilters };
+        for (const name of ["search", "fromDate", "toDate", "transactionType", "voucherNo", "narration", "status"]) {
+          const value = String(filters[name] ?? "").trim();
+          if (value) query.set(name, value);
+        }
+        const response = await secureFetch(`${API_URL}/transaction/contra/list?${query}`);
+        const result = await response.json();
+        if (!response.ok || result.success === false) throw new Error(result.message || "Contra list request failed.");
+        for (const row of result.records || []) vouchers.set(String(row._id), row);
+        totalPages = Number(result.pagination?.totalPages) || 1;
+      }
+      if (!vouchers.size) {
+        alert("There are no contra vouchers to export for the current filters.");
+        return;
+      }
+      await write([...vouchers.values()], businessDateIST(), localStorage.getItem("firmName") || "");
+    } catch (error) {
+      console.error("Contra export error:", error);
+      alertFailed("The contra list could not be exported. Please try again.");
+    } finally {
+      setContraExporting(false);
+    }
+  };
 
   const loadContraList = useCallback(
     async ({
@@ -6512,6 +6408,7 @@ const response = await secureFetch(url, {
           "narration",
           filters?.narration
         );
+        appendQueryValue("status", filters?.status);
 
         const response =
           await secureFetch(
@@ -6661,7 +6558,7 @@ const response = await secureFetch(url, {
           0
         );
 
-        alert(
+        alertFailed(
           error.message ||
           "Unable to load Contra list."
         );
@@ -6749,6 +6646,7 @@ const response = await secureFetch(url, {
   ]);
 
   const resetPDCDocketForm = () => {
+  pdcRequestKey.current = newRequestKey("pdc-docket");
   cancelPDCDocketChequeLoad();
   setPDCDocketChequesStatus("idle");
   setPDCDocketChequesMessage("");
@@ -6805,6 +6703,7 @@ const response = await secureFetch(url, {
     docket
   ) => {
     pdcDocketClearingDateRef.current = docket.clearingDate || "";
+    openedVersion.current = docket.updatedAt || "";
     setEditPDCDocketId(
       docket._id ||
       docket.id ||
@@ -6959,16 +6858,14 @@ setTransactionFormMode((prev) => ({
          */
         await loadPDCDockets();
 
-        alert(
-          "PDC Docket deleted successfully."
-        );
+        alertDone("PDC Docket cancelled. Its cheques can be put in another docket.");
       } catch (error) {
         console.error(
           "PDC Docket delete error:",
           error
         );
 
-        alert(
+        alertFailed(
           error.message ||
           "Unable to delete PDC Docket."
         );
@@ -7055,7 +6952,7 @@ setTransactionFormMode((prev) => ({
         error
       );
 
-      alert(
+      alertFailed(
         error.message ||
         "Unable to generate Contra number."
       );
@@ -7066,7 +6963,9 @@ setTransactionFormMode((prev) => ({
   // =========================
   const handleContraInput = (e) => {
     const { name, value } = e.target;
-    setContraFormData({ ...contraFormData, [name]: value });
+    // The accounts depend on the transaction type, so changing it clears them.
+    const accounts = name === "transactionType" && value !== contraFormData.transactionType ? noContraAccounts : {};
+    setContraFormData({ ...contraFormData, [name]: value, ...accounts });
   };
 
   const saveContra =
@@ -7162,13 +7061,23 @@ setTransactionFormMode((prev) => ({
           return;
         }
 
+        if (!contraFormData.creditAccountCode || !contraFormData.debitAccountCode) {
+          alert(`Please select the ${contraFormData.creditAccountCode ? "To" : "From"} account from the list.`);
+          return;
+        }
+
+        if (contraFormData.creditAccountCode === contraFormData.debitAccountCode) {
+          alert("Please select two different accounts.");
+          return;
+        }
+
         const payload = {
           ...contraFormData,
 
           distributorId,
           firmId,
 
-          tranVNo: Number(contraNumber),
+          tranVNo: contraNumber,
           amount,
 
           transactionDate,
@@ -7193,8 +7102,9 @@ const response = await secureFetch(url, {
   method,
   headers: {
     "Content-Type": "application/json",
+    ...(!editContraId ? { "Idempotency-Key": contraRequestKey.current } : {}),
   },
-  body: JSON.stringify(payload),
+  body: JSON.stringify({ ...payload, ...(editContraId ? { expectedUpdatedAt: openedVersion.current } : {}) }),
 });
 
         const result =
@@ -7210,11 +7120,7 @@ const response = await secureFetch(url, {
           );
         }
 
-        alert(
-  editContraId
-    ? "Contra Updated Successfully"
-    : "Contra Saved Successfully"
-);
+        alertDone(`Contra Voucher ${result.data?.tranVNo || contraNumber} ${editContraId ? "updated" : "saved"}.`);
 
         /*
          * Newly saved records are normally shown
@@ -7250,18 +7156,16 @@ const response = await secureFetch(url, {
           error
         );
 
-        alert(
-          error.message ||
-          "Unable to save Contra."
-        );
+        alertFailed(error.message || "The Contra Voucher could not be saved.");
       }
     };
 
 
   const resetContraForm = () => {
+    contraRequestKey.current = newRequestKey("contra-voucher");
     setContraFormData({
       transactionDate: businessDateIST(), tranVNo: "",
-      transactionType: "CASH DEPOSIT", amount: "", narration: ""
+      transactionType: "CASH DEPOSIT", amount: "", narration: "", ...noContraAccounts
     });
     setEditContraId(null);
   };
@@ -7270,6 +7174,7 @@ const editContra = (contra) => {
   if (!contra) {
     return;
   }
+  openedVersion.current = contra.updatedAt || "";
 
   setEditContraId(
     contra._id ||
@@ -7300,6 +7205,11 @@ const editContra = (contra) => {
 
     narration:
       contra.narration || "",
+
+    creditAccountCode: contra.creditAccountCode || "",
+    creditAccountName: contra.creditAccountName || contra.creditAccountCode || "",
+    debitAccountCode: contra.debitAccountCode || "",
+    debitAccountName: contra.debitAccountName || contra.debitAccountCode || "",
   });
 
   // DON'T call openTransactionEntry()
@@ -7395,19 +7305,14 @@ const editContra = (contra) => {
             contraAppliedFilters,
         });
 
-        alert(
-          "Contra deleted successfully."
-        );
+        alertDone(`Contra Voucher ${contraListRows.find((row) => String(row._id || row.id) === String(id))?.tranVNo || ""} cancelled.`);
       } catch (error) {
         console.error(
           "Contra delete error:",
           error
         );
 
-        alert(
-          error.message ||
-          "Unable to delete Contra."
-        );
+        alertFailed(error.message || "The Contra Voucher could not be cancelled.");
       }
     };
 
@@ -7423,53 +7328,27 @@ const editContra = (contra) => {
     }));
 
     if (name === "collectionType") {
-      setBillItems(value === "Bill wise" ? getCollectionPendingBills() : []);
+      replaceCollectionBills(value === "Bill wise" ? getCollectionPendingBills() : []);
     }
   };
 
   useEffect(() => {
-    let total = 0, billCount = 0;
-    if (collectionVoucherFormData.collectionType === "Bill wise") {
-      billItems.forEach(item => {
-        if (item.selected && item.collectionAmt) {
-          total += parseFloat(item.collectionAmt) || 0;
-          billCount++;
-        }
-      });
-    } else {
-      billItems.forEach(group => {
-        if (group.selected) {
-          total += parseFloat(group.collectionAmt) || 0;
-          billCount += group.bills?.length || 0;
-        }
-      });
-    }
-    setTotalCollectionAmount(total);
-    setTotalCashCollection(0);
-    setTotalChequeCollection(0);
-    setTotalBills(billCount);
-  }, [billItems, collectionVoucherFormData.collectionType]);
-  const handleBillSelect = (index, selected) => {
-    const newBillItems = [...billItems];
-
-    newBillItems[index] = {
-      ...newBillItems[index],
-      selected
-    };
-
-    if (selected) {
-      newBillItems[index].collectionAmt =
-        newBillItems[index].balance;
-    } else {
-      newBillItems[index].collectionAmt = 0;
-    }
-
-    setBillItems(newBillItems);
-  };
+    const chosen = billItems.filter((item) => item.selected);
+    const sum = (rows) => roundPaymentAmount(rows.reduce((total, item) => total + (Number(item.collectionAmt) || 0), 0));
+    setTotalCollectionAmount(sum(chosen));
+    setTotalCashCollection(sum(chosen.filter((item) => /^cash$/i.test(item.receiptMode || ""))));
+    setTotalChequeCollection(sum(chosen.filter((item) => /cheque/i.test(item.receiptMode || ""))));
+    setTotalBills(chosen.length);
+  }, [billItems]);
   const openReceiptFromCollectionBill = (bill) => {
     if (!bill) return;
+    if (bill.receiptId) {
+      alert(`Receipt ${[bill.recSeries, bill.recVNo].filter(Boolean).join("-")} is already saved for this bill.`);
+      return;
+    }
 
-    const receiptAmt = Number(bill.balance) || 0;
+    const discount = Number(bill.discount) || 0;
+    const receiptAmt = collectionAmountOf(bill);
 
     const receiptRow = {
       id: Date.now(),
@@ -7482,30 +7361,42 @@ const editContra = (contra) => {
       balanceAmt: 0,
       nowAdjust: receiptAmt,
       discount: 0,
-      discAmount: 0,
+      discAmount: discount,
       remark: ""
     };
 
-    const nextReceiptData = {
-      ...receiptFormData,
-      receiptDate: collectionVoucherFormData.collectionDate || businessDateIST(),
-      rno: (state.receipts?.length || 0) + 1,
+    // Start from an empty receipt so nothing of an earlier one is carried over.
+    resetReceiptForm();
+    const receiptDate = collectionVoucherFormData.collectionDate || businessDateIST();
+    setReceiptFormData((previous) => ({
+      ...previous,
+      receiptDate,
       billSeries: bill.billSeries || "",
       billNo: bill.billNo || "",
+      partyId: bill.partyCode || "",
       partyName: bill.partyName || "",
       partyCode: bill.partyCode || "",
       salesman: bill.salesmanName || bill.salesmanCode || "",
+      salesmanName: bill.salesmanName || bill.salesmanCode || "",
       receiptAmount: receiptAmt
-    };
-
-    setReceiptFormData(nextReceiptData);
+    }));
+    if (autoVoucherNo === true) {
+      const params = new URLSearchParams({ receiptDate, series: receiptSeriesList.suggested || "" });
+      secureFetch(`${API_URL}/receipt/next-no?${params}`)
+        .then((response) => response.json())
+        .then((result) => {
+          if (result.success) setReceiptFormData((previous) => ({ ...previous, rno: String(result.nextReceiptNo) }));
+        })
+        .catch(() => { /* The server assigns the number when the receipt is saved. */ });
+    }
     setReceiptItems([receiptRow]);
     setReceiptSummary({
       totalAdjusted: receiptAmt,
       balanceAmount: 0,
-      totalDiscount: 0
+      totalDiscount: discount
     });
 
+    receiptAllocationKept.current = true;
     setCollectionReceiptBillId(bill.id);
     setShowCollectionReceiptModal(true);
   };
@@ -7515,17 +7406,34 @@ const editContra = (contra) => {
     e?.preventDefault();
     e?.stopPropagation();
 
-    console.log("Clicked Bill:", bill);
-
     if (!bill) return;
 
     openReceiptFromCollectionBill(bill);
   };
 
-  const handleDiscountChange = (index, value) => {
-    const newBillItems = [...billItems];
-    newBillItems[index].discount = parseFloat(value) || 0;
-    setBillItems(newBillItems);
+  // Discount in the receipt window: amount and discount together never pass
+  // the bill's balance.
+  const handleCollectionReceiptDiscount = (value) => {
+    const row = receiptItems[0];
+    if (!row) return;
+    const balance = roundPaymentAmount((Number(row.amount) || 0) - (Number(row.adjustAmt) || 0));
+    const discount = Math.min(Math.max(Number(value) || 0, 0), balance);
+    const receiptAmount = Math.min(Number(receiptFormData.receiptAmount) || 0, roundPaymentAmount(balance - discount));
+    const items = [{ ...row, discount: 0, discAmount: discount, nowAdjust: receiptAmount, balanceAmt: roundPaymentAmount(balance - discount - receiptAmount) }];
+    setReceiptItems(items);
+    calculateReceiptSummary(items);
+    setReceiptFormData((previous) => ({ ...previous, receiptAmount }));
+  };
+  const handleCollectionReceiptAmount = (value) => {
+    const row = receiptItems[0];
+    if (!row) return;
+    const discount = Number(row.discAmount) || 0;
+    const open = roundPaymentAmount((Number(row.amount) || 0) - (Number(row.adjustAmt) || 0) - discount);
+    const nowAdjust = Math.min(Math.max(Number(value) || 0, 0), open);
+    const items = [{ ...row, nowAdjust, balanceAmt: roundPaymentAmount(open - nowAdjust) }];
+    setReceiptItems(items);
+    calculateReceiptSummary(items);
+    setReceiptFormData((previous) => ({ ...previous, receiptAmount: value }));
   };
 
   const saveCollectionVoucher = async () => {
@@ -7618,7 +7526,7 @@ const editContra = (contra) => {
         firmId,
 
         collectionDate,
-        colVNo,
+        colVNo: enteredVoucherNo,
 
         totalCollectionAmount:
           Number(totalCollectionAmount) || 0,
@@ -7653,9 +7561,10 @@ const response = await secureFetch(
     headers: {
       "Content-Type":
         "application/json",
+      ...(!editCollectionVoucherId ? { "Idempotency-Key": collectionRequestKey.current } : {}),
     },
 
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...payload, ...(editCollectionVoucherId ? { expectedUpdatedAt: openedVersion.current } : {}) }),
   }
 );
 
@@ -7672,11 +7581,14 @@ const response = await secureFetch(
         );
       }
 
-      alert(
-  editCollectionVoucherId
-    ? "Collection Voucher Updated Successfully"
-    : "Collection Voucher Saved Successfully"
-);
+      const savedLabel = `Collection Voucher ${result.data?.colVNo || enteredVoucherNo} ${editCollectionVoucherId ? "updated" : "saved"}.`;
+      const withoutReceipt = missingReceipts(result.data?.bills ? result.data : { bills: selectedBills });
+      if (withoutReceipt) {
+        appAlert({
+          type: "warning", title: "Saved - receipts pending", confirmText: "OK",
+          message: `${savedLabel} ${withoutReceipt} of ${selectedBills.length} bill(s) have no receipt, so nothing is posted for them and the voucher stays Pending. Edit the voucher to add each receipt; it cannot be reconciled until then.`,
+        });
+      } else alertDone(savedLabel);
 
       /*
        * Reset page first because newly saved
@@ -7720,10 +7632,7 @@ const response = await secureFetch(
         error
       );
 
-      alert(
-        error.message ||
-        "Unable to save Collection Voucher."
-      );
+      alertFailed(error.message || "The Collection Voucher could not be saved.");
     }
   };
 
@@ -7985,6 +7894,7 @@ const response = await secureFetch(
             "minimumAmount",
             filters?.minimumAmount
           );
+          appendQueryValue("status", filters?.status);
 
           const response =
             await secureFetch(
@@ -8156,7 +8066,7 @@ const response = await secureFetch(
             0
           );
 
-          alert(
+          alertFailed(
             error.message ||
             "Unable to load Collection Voucher list."
           );
@@ -8311,7 +8221,7 @@ const response = await secureFetch(
         error
       );
 
-      alert(
+      alertFailed(
         error.message ||
         "Unable to generate Collection Voucher number."
       );
@@ -8319,6 +8229,7 @@ const response = await secureFetch(
   };
 
   const resetCollectionVoucherForm = () => {
+    collectionRequestKey.current = newRequestKey("collection-voucher");
     setCollectionSalesInvoices(null);
     setCollectionVoucherFormData({
       collectionDate:
@@ -8355,6 +8266,7 @@ const response = await secureFetch(
       return;
     }
 
+    openedVersion.current = voucher.updatedAt || "";
     setEditCollectionVoucherId(
       voucher._id ||
       voucher.id ||
@@ -8395,7 +8307,12 @@ const response = await secureFetch(
           : [];
 
     setBillItems(
-      voucherBills
+      voucherBills.map((bill, index) => ({
+        ...bill,
+        id: bill.id || `${bill.billSeries || ""}-${bill.billNo || ""}-${index}`,
+        selected: true,
+        receiptAmt: bill.receiptId ? Number(bill.collectionAmt) || 0 : 0,
+      }))
     );
 
     setTotalCollectionAmount(
@@ -8450,7 +8367,7 @@ setTransactionFormMode((prev) => ({
 
       const confirmed =
         await appConfirm({ type: "danger", title: "Delete Collection Voucher?", message:
-          "Are you sure you want to delete this Collection Voucher?"
+          "Are you sure you want to delete this Collection Voucher? Its receipts stay saved. To reopen a bill, cancel that bill's receipt."
         });
 
       if (!confirmed) {
@@ -8521,19 +8438,14 @@ setTransactionFormMode((prev) => ({
             collectionVoucherAppliedFilters,
         });
 
-        alert(
-          "Collection Voucher deleted successfully."
-        );
+        alertDone(`Collection Voucher ${collectionVoucherRows.find((row) => String(row._id || row.id) === String(id))?.colVNo || ""} cancelled. Its receipts stay saved.`);
       } catch (error) {
         console.error(
           "Collection Voucher delete error:",
           error
         );
 
-        alert(
-          error.message ||
-          "Unable to delete Collection Voucher."
-        );
+        alertFailed(error.message || "The Collection Voucher could not be cancelled.");
       }
     };
   // =========================
@@ -8918,6 +8830,7 @@ setTransactionFormMode((prev) => ({
           type: "SET_RECEIPTS",
           payload: mappedReceipts,
         });
+        setReceiptListSummary(result.summary || {});
 
         const returnedPage =
           Number(
@@ -8989,7 +8902,7 @@ setTransactionFormMode((prev) => ({
         setReceiptListStartRecord(0);
         setReceiptListEndRecord(0);
 
-        alert(
+        alertFailed(
           error.message ||
           "Unable to load Receipt list."
         );
@@ -9282,6 +9195,7 @@ setTransactionFormMode((prev) => ({
             appliedFilters.chequeNo
           );
         }
+        if (appliedFilters.status) query.set("status", appliedFilters.status);
 
         const response =
           await secureFetch(
@@ -9444,7 +9358,7 @@ setTransactionFormMode((prev) => ({
           0
         );
 
-        alert(
+        alertFailed(
           error.message ||
           "Unable to load Cheque Bounce list."
         );
@@ -9546,21 +9460,8 @@ setTransactionFormMode((prev) => ({
             New Receipt
           </button>
           )}
-          <button
-            type="button"
-            className="receipt-premium-button receipt-premium-excel-button"
-          >
-            <FileSpreadsheet size={14} />
-            Export Excel
-          </button>
-
-          <button
-            type="button"
-            className="receipt-premium-button receipt-premium-pdf-button"
-          >
-            <FileText size={14} />
-            Export PDF
-          </button>
+          {receiptPermission.export && exportButtons("Receipt", "/transaction/receipt/list", { search: receiptListSearchDebounced, ...receiptAppliedFilters },
+            "receipt-premium-button receipt-premium-excel-button", "receipt-premium-button receipt-premium-pdf-button", 14)}
 
           <button
             type="button"
@@ -9588,21 +9489,7 @@ setTransactionFormMode((prev) => ({
           <div className="receipt-premium-summary-content">
             <span>Today's Receipts</span>
 
-            <strong>
-              {
-                receiptListRows.filter((receipt) => {
-                  const receiptDate =
-                    receipt?.header?.receiptDate || "";
-
-                  const today =
-                    new Date()
-                      .toISOString()
-                      .split("T")[0];
-
-                  return receiptDate === today;
-                }).length
-              }
-            </strong>
+            <strong>{receiptListSummary.today ?? "-"}</strong>
 
             <small>
               {new Date().toLocaleDateString("en-GB")}
@@ -9622,7 +9509,7 @@ setTransactionFormMode((prev) => ({
           <div className="receipt-premium-summary-content">
             <span>Total Receipts</span>
 
-            <strong>{receiptListRows.length}</strong>
+            <strong>{receiptListSummary.count ?? receiptListTotalRecords}</strong>
 
             <small>All Time</small>
           </div>
@@ -9638,35 +9525,11 @@ setTransactionFormMode((prev) => ({
           </div>
 
           <div className="receipt-premium-summary-content">
-            <span>Cheque Receipts</span>
+            <span>Bank Receipts</span>
 
-            <strong>
-              {
-                receiptListRows.filter((receipt) => {
-                  const header =
-                    receipt?.header || {};
+            <strong>{receiptListSummary.bank ?? "-"}</strong>
 
-                  const chequeNo = String(
-                    header.chequeNo ||
-                    header.chqNo ||
-                    ""
-                  ).trim();
-
-                  const bankCash = String(
-                    header.bankCash || ""
-                  ).toLowerCase();
-
-                  return (
-                    (chequeNo &&
-                      chequeNo !== "-" &&
-                      chequeNo !== "0") ||
-                    bankCash.includes("bank")
-                  );
-                }).length
-              }
-            </strong>
-
-            <small>Cheque entries</small>
+            <small>Cheque, UPI, transfer, card</small>
           </div>
 
           <div className="receipt-card-decoration" />
@@ -9682,32 +9545,7 @@ setTransactionFormMode((prev) => ({
           <div className="receipt-premium-summary-content">
             <span>Cash Receipts</span>
 
-            <strong>
-              {
-                receiptListRows.filter((receipt) => {
-                  const header =
-                    receipt?.header || {};
-
-                  const chequeNo = String(
-                    header.chequeNo ||
-                    header.chqNo ||
-                    ""
-                  ).trim();
-
-                  const bankCash = String(
-                    header.bankCash || ""
-                  ).toLowerCase();
-
-                  const isCheque =
-                    (chequeNo &&
-                      chequeNo !== "-" &&
-                      chequeNo !== "0") ||
-                    bankCash.includes("bank");
-
-                  return !isCheque;
-                }).length
-              }
-            </strong>
+            <strong>{receiptListSummary.cash ?? "-"}</strong>
 
             <small>Cash transactions</small>
           </div>
@@ -9725,30 +9563,7 @@ setTransactionFormMode((prev) => ({
           <div className="receipt-premium-summary-content">
             <span>Receipt Value</span>
 
-            <strong>
-              ₹{" "}
-              {filteredReceiptList
-                .reduce((total, receipt) => {
-                  const header =
-                    receipt?.header || {};
-
-                  const summary =
-                    receipt?.summary || {};
-
-                  return (
-                    total +
-                    Number(
-                      summary.totalAdjusted ||
-                      header.receiptAmount ||
-                      0
-                    )
-                  );
-                }, 0)
-                .toLocaleString("en-IN", {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 2,
-                })}
-            </strong>
+            <strong>₹{" "}{Number(receiptListSummary.amount || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</strong>
 
             <small>Filtered Result</small>
           </div>
@@ -9991,7 +9806,7 @@ setTransactionFormMode((prev) => ({
                       : index + 1;
 
                   const receiptSeries =
-                    header.billSeries || "REC";
+                    header.receiptSeries || header.billSeries || "REC";
 
                   const voucherNo =
                     header.rno || "-";
@@ -10310,74 +10125,37 @@ setTransactionFormMode((prev) => ({
 
   // Drawee banks are selectable for any customer; a bank master may have
   // been created with a different customer name or an older spelling.
-  const filteredCustomerBanks = customerBanks;
+  const filteredCustomerBanks = activeTransaction === "Collection Voucher" ? collectionLookups.customerBanks : customerBanks;
 
   const selectedPartyName = clean(receiptFormData.partyName);
 
-  const selectedPartyPendingBills = pendingBills.filter(
-    (b) => clean(b.party) === selectedPartyName
-  );
-
-  const selectedPartyReceipts = (state.receipts || []).filter(
-    (r) => clean(r.header?.partyName) === selectedPartyName
-  );
-
-  const lastSelectedPartyReceipt =
-    selectedPartyReceipts[selectedPartyReceipts.length - 1];
-
-
-  const lastReceipt =
-    selectedPartyReceipts[
-    selectedPartyReceipts.length - 1
-    ];
-
+  // The customer's other receipts are totalled by the server: the list on
+  // screen only holds one page of them.
+  const [receiptPartyFigures, setReceiptPartyFigures] = useState({});
+  useEffect(() => {
+    setReceiptPartyFigures({});
+    const partyName = String(receiptFormData.partyName || "").trim(), partyCode = String(receiptFormData.partyId || "").trim();
+    if (activeTransaction !== "Receipt" || !transactionFormMode?.Receipt || !partyName) return undefined;
+    let current = true;
+    const timer = setTimeout(async () => {
+      try {
+        const response = await secureFetch(`${API_URL}/transaction/receipt/party-summary?${new URLSearchParams({ partyCode, partyName })}`);
+        const result = await response.json();
+        if (current && response.ok && result.success) setReceiptPartyFigures(result.data || {});
+      } catch (error) {
+        console.error("Customer receipt figures error:", error);
+      }
+    }, 300);
+    return () => { current = false; clearTimeout(timer); };
+  }, [activeTransaction, transactionFormMode?.Receipt, receiptFormData.partyId, receiptFormData.partyName, editReceiptId]);
+  const selectedPartyPendingBills = selectedPartyName ? pendingBills.filter((bill) => isBillOfParty(bill, { code: receiptFormData.partyId, name: receiptFormData.partyName })) : [];
   const receiptBottomSummary = {
-
-    totalPendingAmount:
-      selectedPartyPendingBills.reduce(
-        (sum, b) =>
-          sum +
-          Number(
-            b.balance || 0
-          ),
-        0
-      ),
-
-    totalCollectedAmount:
-      selectedPartyReceipts.reduce(
-        (sum, r) =>
-          sum +
-          Number(
-            r.summary?.totalAdjusted ||
-            0
-          ),
-        0
-      ),
-
-    totalPendingBills:
-      selectedPartyPendingBills.length,
-
-    lastCollectionAmount:
-      Number(
-        lastReceipt?.summary
-          ?.totalAdjusted
-        ||
-        0
-      ),
-
-    lastCollectionDate:
-      lastReceipt
-        ?.header
-        ?.receiptDate
-      ||
-      "-",
-
-    lastPaymentAgainstBillNo:
-      lastReceipt
-        ?.items?.[0]
-        ?.trnNo
-      ||
-      "-"
+    totalPendingAmount: selectedPartyPendingBills.reduce((sum, bill) => sum + Number(bill.balance || 0), 0),
+    totalCollectedAmount: receiptPartyFigures.collected || 0,
+    totalPendingBills: selectedPartyPendingBills.length,
+    lastCollectionAmount: receiptPartyFigures.lastAmount || 0,
+    lastCollectionDate: receiptPartyFigures.lastDate || "-",
+    lastPaymentAgainstBillNo: receiptPartyFigures.lastBillNo || "-",
   };
   // =========================================================
   // RECEIPT BANK/CASH OPTIONS
@@ -10428,7 +10206,7 @@ setTransactionFormMode((prev) => ({
   };
 
   const bankCashAccounts = [
-    ...(otherAccounts || []),
+    ...((activeTransaction === "Collection Voucher" ? collectionLookups.otherAccounts : otherAccounts) || []),
     ...(accounts || [])
   ]
     .filter(isBankAccountGroup)
@@ -10651,7 +10429,7 @@ setTransactionFormMode((prev) => ({
       if (!response.ok || !result.success) throw new Error(result.message || "Unable to update the cheque lifecycle.");
       await onSuccess();
     } catch (error) {
-      alert(error.message);
+      alertFailed(error.message);
     } finally {
       pdcActionInFlight.current = false;
       setPdcActionPending(false);
@@ -10671,7 +10449,7 @@ setTransactionFormMode((prev) => ({
     return runPdcAction("legacy-cheques/verify", {
       receiptIds: rows.map(row => row.receiptId), confirmedHeld: true, reason,
     }, async () => {
-      alert(`${rows.length} cheque(s) verified.`);
+      alertDone(`${rows.length} cheque(s) verified.`);
       await loadPDCDocketGrid();
     });
   };
@@ -10679,14 +10457,16 @@ setTransactionFormMode((prev) => ({
   const presentPdcDocket = async (docket) => {
     const presentedDate = await appPrompt({
       title: "Mark docket as presented",
-      message: "Enter the date this docket was presented to the bank (YYYY-MM-DD).",
-      defaultValue: docket.depositDate || "",
+      message: "Choose the date this docket was presented to the bank.",
+      inputType: "date",
+      defaultValue: docket.depositDate || businessDateIST(),
       cancelText: "Cancel",
       confirmText: "Continue",
     });
-    if (!presentedDate) return;
+    if (presentedDate === null) return;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(presentedDate)) return alert("Choose the presented date.");
     return runPdcAction(`${docket._id}/present`, { presentedDate }, async () => {
-      alert("Docket marked as presented.");
+      alertDone(`PDC Docket ${voucherLabel(docket.docSeries, docket.docVNo)} marked as presented on ${presentedDate}.`);
       await loadPDCDocketList({
         page: pdcDocketListCurrentPage, limit: pdcDocketListRowsPerPage,
         search: pdcDocketListSearchDebounced, filters: pdcDocketAppliedFilters,
@@ -10757,7 +10537,7 @@ setTransactionFormMode((prev) => ({
           <h2>Receipt Entry</h2>
 
           <span className="receipt-billing-badge">
-            {editReceiptId ? "Edit Receipt" : "New Receipt"}
+            {isFormReadOnly ? "View Receipt" : editReceiptId ? "Edit Receipt" : "New Receipt"}
           </span>
         </div>
 
@@ -10818,6 +10598,28 @@ setTransactionFormMode((prev) => ({
               value={receiptFormData.receiptDate || ""}
               onChange={handleReceiptInput}
             />
+          </div>
+
+          <div className="receipt-field">
+            <label>Receipt Series</label>
+
+            <input
+              type="text"
+              name="receiptSeries"
+              list="receipt-series-options"
+              maxLength={10}
+              autoComplete="off"
+              placeholder="REC"
+              value={receiptFormData.receiptSeries || ""}
+              readOnly={Boolean(editReceiptId)}
+              onChange={(event) => {
+                const receiptSeries = event.target.value.toUpperCase();
+                setReceiptFormData((previous) => ({ ...previous, receiptSeries }));
+              }}
+            />
+            <datalist id="receipt-series-options">
+              {receiptSeriesList.options.map((series) => <option key={series} value={series} />)}
+            </datalist>
           </div>
 
           <div className="receipt-field">
@@ -10890,6 +10692,7 @@ setTransactionFormMode((prev) => ({
           <div className="receipt-field receipt-party-field party-search-box">
             <label>
               Party Name <span>*</span>
+              {receiptFormData.partyId && <small className="receipt-party-code"> {receiptFormData.partyId}</small>}
             </label>
 
             <input
@@ -10924,10 +10727,10 @@ setTransactionFormMode((prev) => ({
 
             {partySearchActive && partySuggestions.length > 0 && (
               <div className="receipt-party-dropdown">
-                {partySuggestions.map((partyName, index) => (
+                {partySuggestions.map((party, index) => (
                   <button
                     type="button"
-                    key={`${partyName}-${index}`}
+                    key={party.code || party.name}
                     className={`receipt-party-option ${index === activePartySuggestionIndex
                       ? "active"
                       : ""
@@ -10938,20 +10741,12 @@ setTransactionFormMode((prev) => ({
                     onMouseDown={(event) => {
                       event.preventDefault();
                       event.stopPropagation();
-                      selectParty(partyName);
+                      selectParty(party);
                     }}
                   >
-                    <strong>{partyName}</strong>
+                    <strong>{party.name}</strong>
 
-                    <span>
-                      {
-                        pendingBills.filter(
-                          (bill) =>
-                            clean(bill.party) === clean(partyName)
-                        ).length
-                      }{" "}
-                      Pending Bill(s)
-                    </span>
+                    <span>{[party.code, party.pending ? `${party.pending} Pending Bill(s)` : "No pending bills"].filter(Boolean).join(" · ")}</span>
                   </button>
                 ))}
               </div>
@@ -10962,7 +10757,7 @@ setTransactionFormMode((prev) => ({
               partySuggestions.length === 0 && (
                 <div className="receipt-party-dropdown">
                   <div className="receipt-party-empty">
-                    No party with pending bills found
+                    No customer found
                   </div>
                 </div>
               )}
@@ -11096,6 +10891,21 @@ setTransactionFormMode((prev) => ({
               className="receipt-number-input"
             />
           </div>
+
+          {receiptFormData.bankCash && receiptFormData.receiptMode && !/^(cash|cheque)$/i.test(receiptFormData.receiptMode) && (
+            <div className="receipt-field">
+              <label>Transaction Reference</label>
+              <input
+                type="text"
+                name="transactionNo"
+                maxLength={60}
+                autoComplete="off"
+                value={receiptFormData.transactionNo || ""}
+                onChange={handleReceiptInput}
+                placeholder={/card/i.test(receiptFormData.receiptMode) ? "Approval / slip no (never the card number)" : "UTR / transaction no"}
+              />
+            </div>
+          )}
 
           {String(receiptFormData.receiptMode || "") === "Cheque" && <><div className="receipt-field">
             <label>Cheque / Reference No</label>
@@ -11237,6 +11047,20 @@ setTransactionFormMode((prev) => ({
           </div>
         </div>
 
+        {!isFormReadOnly && receiptSummary.totalAdjusted > (Number(receiptFormData.receiptAmount) || 0) + 0.004 && (
+          <div className="receipt-allocation-notice" role="alert">
+            Bills are adjusted by ₹{Number(receiptSummary.totalAdjusted).toFixed(2)}, more than the receipt amount. Correct them below, or
+            <button type="button" onClick={() => {
+              const rows = distributeReceiptAmountToBills(receiptItems.map((item) => ({ ...item, billSeries: item.trnSeries, billNo: item.trnNo, adjusted: item.adjustAmt, balance: Math.max(roundPaymentAmount(Number(item.amount || 0) - Number(item.adjustAmt || 0)), 0) })), receiptFormData.receiptAmount);
+              receiptAllocationKept.current = false;
+              setReceiptItems(rows);
+              calculateReceiptSummary(rows);
+              markTransactionFormDirty();
+            }}>adjust them again in list order</button>
+            (this removes the discounts entered).
+          </div>
+        )}
+
         <div className="receipt-bill-table-scroll">
           <table className="receipt-bill-table">
             <thead>
@@ -11347,8 +11171,8 @@ setTransactionFormMode((prev) => ({
                     <td className="receipt-align-right receipt-discount-value">
                       ₹
                       {Number(
-                        item.discAmount ||
-                        item.discAmt ||
+                        item.discAmount ??
+                        item.discAmt ??
                         0
                       ).toFixed(2)}
                     </td>
@@ -11461,9 +11285,7 @@ setTransactionFormMode((prev) => ({
             <span>Unadjusted Balance</span>
             <strong>
               ₹
-              {Number(
-                receiptSummary.balanceAmount || 0
-              ).toFixed(2)}
+              {Math.max((Number(receiptFormData.receiptAmount) || 0) - (Number(receiptSummary.totalAdjusted) || 0), 0).toFixed(2)}
             </strong>
           </div>
 
@@ -11556,11 +11378,11 @@ setTransactionFormMode((prev) => ({
    JOURNAL VOUCHER FILTERING AND PAGINATION
    ========================================================= */
 
-  const journalListRows = Array.isArray(
-    state.journals
-  )
-    ? state.journals
-    : [];
+  const journalList = useVoucherList({
+    path: "/p0/journal-voucher/list", open: activeTransaction === "Journal Voucher" && !transactionFormMode?.["Journal Voucher"],
+    page: journalListCurrentPage, limit: journalListRowsPerPage, search: journalListSearch, filters: journalAppliedFilters,
+  });
+  const paginatedJournalList = journalList.data;
   const getJournalTotals = (journal) => {
     const summary = journal.summary || {};
     const lines = journal.lines || journal.items || [];
@@ -11569,136 +11391,6 @@ setTransactionFormMode((prev) => ({
       totalCr: Number(summary.totalCr ?? journal.totalCr ?? lines.reduce((sum, line) => sum + Number(line.credit ?? line.crAmount ?? 0), 0)) || 0,
     };
   };
-
-  const normalizedJournalSearch = String(
-    journalListSearch || ""
-  )
-    .trim()
-    .toLowerCase();
-
-  const filteredJournalList =
-    journalListRows.filter((journal) => {
-      const header =
-        journal.header || journal || {};
-
-      const voucherNo = String(
-        header.vNo ||
-        header.voucherNo ||
-        ""
-      )
-        .trim()
-        .toLowerCase();
-
-      const voucherDate = String(
-        header.vDate ||
-        header.voucherDate ||
-        header.date ||
-        ""
-      )
-        .trim()
-        .slice(0, 10);
-
-      const narration = String(
-        header.narr ||
-        header.narration ||
-        ""
-      )
-        .trim()
-        .toLowerCase();
-
-      const { totalDr, totalCr } = getJournalTotals(journal);
-
-      const difference = Math.abs(
-        totalDr - totalCr
-      );
-
-      const balanceStatus =
-        difference < 0.01
-          ? "balanced"
-          : "unbalanced";
-
-      const searchableText = [
-        voucherNo,
-        voucherDate,
-        narration,
-        totalDr,
-        totalCr,
-        balanceStatus,
-        header.addUser,
-        header.editUser,
-      ]
-        .map((value) =>
-          String(value ?? "")
-            .trim()
-            .toLowerCase()
-        )
-        .join(" ");
-
-      const appliedFromDate = String(
-        journalAppliedFilters.fromDate || ""
-      ).trim();
-
-      const appliedToDate = String(
-        journalAppliedFilters.toDate || ""
-      ).trim();
-
-      const appliedVoucherNo = String(
-        journalAppliedFilters.voucherNo || ""
-      )
-        .trim()
-        .toLowerCase();
-
-      const appliedNarration = String(
-        journalAppliedFilters.narration || ""
-      )
-        .trim()
-        .toLowerCase();
-
-      const appliedBalanceStatus = String(
-        journalAppliedFilters.balanceStatus ||
-        ""
-      )
-        .trim()
-        .toLowerCase();
-
-      const matchesSearch =
-        !normalizedJournalSearch ||
-        searchableText.includes(
-          normalizedJournalSearch
-        );
-
-      const matchesFromDate =
-        !appliedFromDate ||
-        (voucherDate &&
-          voucherDate >= appliedFromDate);
-
-      const matchesToDate =
-        !appliedToDate ||
-        (voucherDate &&
-          voucherDate <= appliedToDate);
-
-      const matchesVoucherNo =
-        !appliedVoucherNo ||
-        voucherNo.includes(appliedVoucherNo);
-
-      const matchesNarration =
-        !appliedNarration ||
-        narration.includes(appliedNarration);
-
-      const matchesBalanceStatus =
-        !appliedBalanceStatus ||
-        balanceStatus ===
-        appliedBalanceStatus;
-
-      return (
-        matchesSearch &&
-        matchesFromDate &&
-        matchesToDate &&
-        matchesVoucherNo &&
-        matchesNarration &&
-        matchesBalanceStatus
-      );
-    });
 
   const journalActiveFilterCount = [
     journalAppliedFilters.fromDate,
@@ -11710,40 +11402,10 @@ setTransactionFormMode((prev) => ({
     String(value || "").trim()
   ).length;
 
-  const journalTotalPages = Math.max(
-    Math.ceil(
-      filteredJournalList.length /
-      journalListRowsPerPage
-    ),
-    1
-  );
-
-  const journalSafePage = Math.min(
-    journalListCurrentPage,
-    journalTotalPages
-  );
-
-  const journalStartIndex =
-    (journalSafePage - 1) *
-    journalListRowsPerPage;
-
-  const paginatedJournalList =
-    filteredJournalList.slice(
-      journalStartIndex,
-      journalStartIndex +
-      journalListRowsPerPage
-    );
-
-  const journalShowingFrom =
-    filteredJournalList.length === 0
-      ? 0
-      : journalStartIndex + 1;
-
-  const journalShowingTo = Math.min(
-    journalStartIndex +
-    journalListRowsPerPage,
-    filteredJournalList.length
-  );
+  const journalTotalPages = journalList.pagination.totalPages;
+  const journalSafePage = journalList.pagination.currentPage;
+  const journalShowingFrom = journalList.pagination.startRecord;
+  const journalShowingTo = journalList.pagination.endRecord;
 
   const getJournalPaginationPages = () => {
     const pages = [];
@@ -11776,74 +11438,10 @@ setTransactionFormMode((prev) => ({
     journalListRowsPerPage,
   ]);
 
-  useEffect(() => {
-    if (
-      journalListCurrentPage >
-      journalTotalPages
-    ) {
-      setJournalListCurrentPage(
-        journalTotalPages
-      );
-    }
-  }, [
-    journalListCurrentPage,
-    journalTotalPages,
-  ]);
-
   // Journal List
   const renderJournalList = () => {
-    const today = new Date()
-      .toISOString()
-      .split("T")[0];
-
-    const todayJournalCount =
-      journalListRows.filter((journal) => {
-        const header =
-          journal.header || journal || {};
-
-        return (
-          String(header.vDate || "")
-            .slice(0, 10) === today
-        );
-      }).length;
-
-    const totalDebitAmount =
-      filteredJournalList.reduce(
-        (total, journal) => {
-          return (
-            total +
-            getJournalTotals(journal).totalDr
-          );
-        },
-        0
-      );
-
-    const totalCreditAmount =
-      filteredJournalList.reduce(
-        (total, journal) => {
-          return (
-            total +
-            getJournalTotals(journal).totalCr
-          );
-        },
-        0
-      );
-
-    const balancedJournalCount =
-      filteredJournalList.filter(
-        (journal) => {
-          const { totalDr, totalCr } = getJournalTotals(journal);
-
-          return (
-            Math.abs(totalDr - totalCr) <
-            0.01
-          );
-        }
-      ).length;
-
-    const unbalancedJournalCount =
-      filteredJournalList.length -
-      balancedJournalCount;
+    const { today: todayJournalCount = 0, debit: totalDebitAmount = 0, credit: totalCreditAmount = 0, balanced: balancedJournalCount = 0, count: journalCount = 0 } = journalList.summary;
+    const unbalancedJournalCount = journalCount - balancedJournalCount;
 
     const openNewJournalVoucher = () => {
       openTransactionEntry(
@@ -11877,21 +11475,8 @@ setTransactionFormMode((prev) => ({
               New Journal Voucher
             </button>}
 
-            <button
-              type="button"
-              className="journal-main-button journal-excel-button"
-            >
-              <FileSpreadsheet size={16} />
-              Export Excel
-            </button>
-
-            <button
-              type="button"
-              className="journal-main-button journal-pdf-button"
-            >
-              <FileText size={16} />
-              Export PDF
-            </button>
+            {journalPermission.export && exportButtons("Journal", "/p0/journal-voucher/list", { ...journalAppliedFilters, search: journalListSearch },
+              "journal-main-button journal-excel-button", "journal-main-button journal-pdf-button", 16)}
 
             <button
               type="button"
@@ -11934,10 +11519,10 @@ setTransactionFormMode((prev) => ({
               <span>Total Journals</span>
 
               <strong>
-                {journalListRows.length}
+                {journalCount}
               </strong>
 
-              <small>All records</small>
+              <small>Filtered records</small>
             </div>
           </div>
 
@@ -12245,7 +11830,11 @@ setTransactionFormMode((prev) => ({
               </thead>
 
               <tbody>
-                {paginatedJournalList.length ===
+                {journalList.status === "error" ? (
+                  <tr><td colSpan="9" className="journal-empty-cell"><strong>{journalList.error}</strong><button type="button" className="list-retry-button" onClick={journalList.reload}>Try again</button></td></tr>
+                ) : ["idle", "loading"].includes(journalList.status) && !journalList.data.length ? (
+                  <tr><td colSpan="9" className="journal-empty-cell"><span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true" /> Loading...</td></tr>
+                ) : paginatedJournalList.length ===
                   0 ? (
                   <tr>
                     <td
@@ -12292,9 +11881,7 @@ setTransactionFormMode((prev) => ({
                           }
                         >
                           <td className="journal-sr-column">
-                            {journalStartIndex +
-                              index +
-                              1}
+                            {journalShowingFrom + index}
                           </td>
 
                           <td className="journal-voucher-number">
@@ -12434,7 +12021,7 @@ setTransactionFormMode((prev) => ({
               </strong>{" "}
               of{" "}
               <strong>
-                {filteredJournalList.length}
+                {journalList.pagination.totalRecords}
               </strong>{" "}
               entries
             </div>
@@ -12532,7 +12119,7 @@ setTransactionFormMode((prev) => ({
 
         <header className="voucher-form-header">
           <div className="voucher-breadcrumb">Transactions <span>/</span> Journal Voucher</div>
-          <div className="voucher-title-row"><h2>Journal Voucher</h2><span className="voucher-new-badge">{editJournalId ? "Edit" : "New"}</span></div>
+          <div className="voucher-title-row"><h2>Journal Voucher</h2><span className="voucher-new-badge">{isFormReadOnly ? "View" : editJournalId ? "Edit" : "New"}</span></div>
           <p>Create balanced debit and credit entries.</p>
         </header>
 
@@ -12690,35 +12277,30 @@ setTransactionFormMode((prev) => ({
                               event.target.value
                             )
                           }
-                          onFocus={() => {
-                            /*
-                            * Do not automatically open the complete
-                            * account list when the field receives focus.
-                            */
-                            setAccountSuggestions([]);
-                            setActiveAccountRow(null);
-                          }}
-                          onBlur={() => {
-                            /*
-                            * Delay closing slightly so clicking an
-                            * account option still works.
-                            */
-                            window.setTimeout(() => {
-                              setAccountSuggestions([]);
-                              setActiveAccountRow(null);
-                            }, 150);
-                          }}
+                          onFocus={closeJournalAccounts}
+                          onBlur={() => window.setTimeout(() => setActiveAccountRow((row) => (row === index ? null : row)), 150)}
                           onKeyDown={(event) => {
-                            if (event.key === "Escape") {
-                              setAccountSuggestions([]);
-                              setActiveAccountRow(null);
-                              event.currentTarget.blur();
+                            if (event.key === "Escape" && activeAccountRow === index) {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              closeJournalAccounts();
+                            }
+                            if (event.key === "Enter" && activeAccountRow === index && accountSuggestions.length) {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              selectAccount(index, accountSuggestions[0]);
                             }
                           }}
                           placeholder="Type code or account name"
                           autoComplete="off"
                         />
 
+                        {activeAccountRow === index && accountSuggestions.length === 0 && (
+                          <div className="journal-account-dropdown journal-account-message" role="status">
+                            {journalAccounts.status === "error" ? <>{journalAccounts.error} <button type="button" onMouseDown={(event) => { event.preventDefault(); loadJournalAccounts(); }}>Try again</button></>
+                              : journalAccounts.status !== "ready" ? "Loading accounts..." : "No account has this code or name."}
+                          </div>
+                        )}
                         {activeAccountRow === index &&
                           accountSuggestions.length > 0 && (
                             <div className="journal-account-dropdown">
@@ -12945,120 +12527,11 @@ setTransactionFormMode((prev) => ({
    PAYMENT LIST FILTERING AND PAGINATION
    ========================================================= */
 
-  const paymentListRows = Array.isArray(
-    state.payments
-  )
-    ? state.payments
-    : [];
-
-  const normalizedPaymentSearch = String(
-    paymentListSearch || ""
-  )
-    .trim()
-    .toLowerCase();
-
-  const filteredPaymentList =
-    paymentListRows.filter((payment) => {
-      const header = payment.header || payment || {};
-
-      const paymentDate = String(
-        header.vDate ||
-        header.paymentDate ||
-        header.date ||
-        ""
-      )
-        .trim()
-        .slice(0, 10);
-
-      const partyName = String(
-        header.partyName ||
-        header.accountName ||
-        ""
-      )
-        .trim()
-        .toLowerCase();
-
-      const paymentType = String(
-        header.bankCash ||
-        header.paymentType ||
-        ""
-      )
-        .trim()
-        .toLowerCase();
-
-      const searchableText = [
-        header.vNo,
-        paymentDate,
-        partyName,
-        header.drAmt,
-        header.crAmt,
-        header.chqNo,
-        header.chequeNo,
-        header.bankCash,
-        header.partyBankName,
-        header.bankAccountNo,
-        header.narr,
-        header.narration,
-      ]
-        .map((value) =>
-          String(value ?? "")
-            .trim()
-            .toLowerCase()
-        )
-        .join(" ");
-
-      const appliedFromDate = String(
-        paymentAppliedFilters.fromDate || ""
-      ).trim();
-
-      const appliedToDate = String(
-        paymentAppliedFilters.toDate || ""
-      ).trim();
-
-      const appliedParty = String(
-        paymentAppliedFilters.party || ""
-      )
-        .trim()
-        .toLowerCase();
-
-      const appliedPaymentType = String(
-        paymentAppliedFilters.paymentType || ""
-      )
-        .trim()
-        .toLowerCase();
-
-      const matchesSearch =
-        !normalizedPaymentSearch ||
-        searchableText.includes(
-          normalizedPaymentSearch
-        );
-
-      const matchesFromDate =
-        !appliedFromDate ||
-        (paymentDate &&
-          paymentDate >= appliedFromDate);
-
-      const matchesToDate =
-        !appliedToDate ||
-        (paymentDate &&
-          paymentDate <= appliedToDate);
-
-      const matchesParty =
-        !appliedParty ||
-        partyName.includes(appliedParty);
-
-      const matchesPaymentType =
-        !appliedPaymentType ||
-        paymentType === appliedPaymentType;
-
-      return (
-        matchesSearch &&
-        matchesFromDate &&
-        matchesToDate &&
-        matchesParty &&
-        matchesPaymentType
-      );
-    });
+  const paymentList = useVoucherList({
+    path: "/transaction/payment/list", open: activeTransaction === "Payment" && !transactionFormMode?.["Payment"],
+    page: paymentListCurrentPage, limit: paymentListRowsPerPage, search: paymentListSearch, filters: paymentAppliedFilters,
+  });
+  const paginatedPaymentList = paymentList.data;
 
   const paymentActiveFilterCount = [
     paymentAppliedFilters.fromDate,
@@ -13069,39 +12542,10 @@ setTransactionFormMode((prev) => ({
     String(value || "").trim()
   ).length;
 
-  const paymentTotalPages = Math.max(
-    Math.ceil(
-      filteredPaymentList.length /
-      paymentListRowsPerPage
-    ),
-    1
-  );
-
-  const paymentSafePage = Math.min(
-    paymentListCurrentPage,
-    paymentTotalPages
-  );
-
-  const paymentStartIndex =
-    (paymentSafePage - 1) *
-    paymentListRowsPerPage;
-
-  const paginatedPaymentList =
-    filteredPaymentList.slice(
-      paymentStartIndex,
-      paymentStartIndex +
-      paymentListRowsPerPage
-    );
-
-  const paymentShowingFrom =
-    filteredPaymentList.length === 0
-      ? 0
-      : paymentStartIndex + 1;
-
-  const paymentShowingTo = Math.min(
-    paymentStartIndex + paymentListRowsPerPage,
-    filteredPaymentList.length
-  );
+  const paymentTotalPages = paymentList.pagination.totalPages;
+  const paymentSafePage = paymentList.pagination.currentPage;
+  const paymentShowingFrom = paymentList.pagination.startRecord;
+  const paymentShowingTo = paymentList.pagination.endRecord;
 
   const getPaymentPaginationPages = () => {
     const pages = [];
@@ -13134,135 +12578,82 @@ setTransactionFormMode((prev) => ({
     paymentListRowsPerPage,
   ]);
 
-  useEffect(() => {
-    if (
-      paymentListCurrentPage >
-      paymentTotalPages
-    ) {
-      setPaymentListCurrentPage(
-        paymentTotalPages
-      );
+  const exportPaymentList = async (write) => {
+    setExportingList(true);
+    try {
+      const payments = await readAllVouchers("/transaction/payment/list", { ...paymentAppliedFilters, search: paymentListSearch });
+      if (!payments.length) return alert("There are no payments to export for the current filters.");
+      await write(payments, businessDateIST(), localStorage.getItem("firmName") || "");
+    } catch (error) {
+      console.error("Payment export error:", error);
+      alertFailed("The payment list could not be exported. Please try again.");
+    } finally {
+      setExportingList(false);
     }
-  }, [
-    paymentListCurrentPage,
-    paymentTotalPages,
-  ]);
+  };
 
   // Payment List
   const renderPaymentList = () => {
-    const today = new Date()
-      .toISOString()
-      .split("T")[0];
-
-    const todayPaymentCount =
-      paymentListRows.filter((payment) => {
-        const header =
-          payment.header || payment || {};
-
-        return (
-          String(header.vDate || "")
-            .slice(0, 10) === today
-        );
-      }).length;
-
-    const totalDebitAmount =
-      filteredPaymentList.reduce(
-        (total, payment) => {
-          const header =
-            payment.header || payment || {};
-
-          return (
-            total +
-            (Number(header.drAmt ?? header.amount) || 0)
-          );
-        },
-        0
-      );
-
-    const totalCreditAmount =
-      filteredPaymentList.reduce(
-        (total, payment) => {
-          const header =
-            payment.header || payment || {};
-
-          return (
-            total +
-            (Number(header.crAmt ?? header.amount) || 0)
-          );
-        },
-        0
-      );
-
-    const cashPaymentCount =
-      filteredPaymentList.filter(
-        (payment) => {
-          const header =
-            payment.header || payment || {};
-
-          return (
-            String(header.bankCash || "")
-              .trim()
-              .toLowerCase() === "cash"
-          );
-        }
-      ).length;
+    const { today: todayPaymentCount = 0, debit: totalDebitAmount = 0, credit: totalCreditAmount = 0, cash: cashPaymentCount = 0, count: paymentCount = 0 } = paymentList.summary;
 
     return (
-      <div className="erp-transaction-list-page payment-premium-list-page">
-        <div className="payment-premium-heading">
-          <div className="payment-premium-title">
+      <div className="erp-transaction-list-page receipt-premium-list-page payment-list-page">
+        <div className="receipt-premium-heading">
+          <div className="receipt-premium-title">
             <h2>Payment List</h2>
             <p>
               Manage supplier and account payments
             </p>
           </div>
 
-          <div className="payment-heading-actions">
+          <div className="receipt-premium-heading-actions">
             {paymentPermission.add && <button
               type="button"
-              className="payment-main-button payment-add-button"
-              onClick={() =>
-                openTransactionEntry("Payment")
-              }
+              className="receipt-premium-button receipt-premium-add-button"
+              onClick={() => openTransactionEntry("Payment")}
             >
-              <Plus size={16} />
+              <Plus size={14} />
               New Payment
+            </button>}
+
+            {paymentPermission.export && <button
+              type="button"
+              className="receipt-premium-button receipt-premium-excel-button"
+              disabled={exportingList}
+              onClick={() => exportPaymentList(exportPaymentsToExcel)}
+            >
+              <FileSpreadsheet size={14} />
+              Export Excel
+            </button>}
+
+            {paymentPermission.export && <button
+              type="button"
+              className="receipt-premium-button receipt-premium-pdf-button"
+              disabled={exportingList}
+              onClick={() => exportPaymentList(exportPaymentsToPdf)}
+            >
+              <FileText size={14} />
+              Export PDF
             </button>}
 
             <button
               type="button"
-              className="payment-main-button payment-excel-button"
-            >
-              <FileSpreadsheet size={16} />
-              Export Excel
-            </button>
-
-            <button
-              type="button"
-              className="payment-main-button payment-pdf-button"
-            >
-              <FileText size={16} />
-              Export PDF
-            </button>
-
-            <button
-              type="button"
-              className="payment-main-button payment-print-button"
+              className="receipt-premium-button receipt-premium-print-button"
               onClick={() => window.print()}
             >
-              <Printer size={16} />
+              <Printer size={14} />
               Print List
             </button>
           </div>
         </div>
 
-        <div className="payment-summary-grid">
-          <div className="payment-summary-card">
-            <div className="payment-summary-icon blue">
+        <div className="receipt-premium-summary-grid">
+          <div className="receipt-premium-summary-card">
+            <div className="receipt-premium-summary-icon blue">
               <CalendarDays size={20} />
             </div>
 
-            <div className="payment-summary-content">
+            <div className="receipt-premium-summary-content">
               <span>Today's Payments</span>
               <strong>{todayPaymentCount}</strong>
               <small>
@@ -13273,26 +12664,26 @@ setTransactionFormMode((prev) => ({
             </div>
           </div>
 
-          <div className="payment-summary-card">
-            <div className="payment-summary-icon violet">
+          <div className="receipt-premium-summary-card">
+            <div className="receipt-premium-summary-icon violet">
               <ReceiptText size={20} />
             </div>
 
-            <div className="payment-summary-content">
+            <div className="receipt-premium-summary-content">
               <span>Total Payments</span>
               <strong>
-                {paymentListRows.length}
+                {paymentCount}
               </strong>
-              <small>All records</small>
+              <small>Filtered records</small>
             </div>
           </div>
 
-          <div className="payment-summary-card">
-            <div className="payment-summary-icon red">
+          <div className="receipt-premium-summary-card">
+            <div className="receipt-premium-summary-icon red">
               <Wallet size={20} />
             </div>
 
-            <div className="payment-summary-content">
+            <div className="receipt-premium-summary-content">
               <span>Total Debit</span>
               <strong>
                 ₹
@@ -13308,12 +12699,12 @@ setTransactionFormMode((prev) => ({
             </div>
           </div>
 
-          <div className="payment-summary-card">
-            <div className="payment-summary-icon green">
+          <div className="receipt-premium-summary-card">
+            <div className="receipt-premium-summary-icon green">
               <Wallet size={20} />
             </div>
 
-            <div className="payment-summary-content">
+            <div className="receipt-premium-summary-content">
               <span>Total Credit</span>
               <strong>
                 ₹
@@ -13329,12 +12720,12 @@ setTransactionFormMode((prev) => ({
             </div>
           </div>
 
-          <div className="payment-summary-card">
-            <div className="payment-summary-icon orange">
+          <div className="receipt-premium-summary-card">
+            <div className="receipt-premium-summary-icon orange">
               <ReceiptText size={20} />
             </div>
 
-            <div className="payment-summary-content">
+            <div className="receipt-premium-summary-content">
               <span>Cash Payments</span>
               <strong>{cashPaymentCount}</strong>
               <small>Filtered records</small>
@@ -13342,9 +12733,9 @@ setTransactionFormMode((prev) => ({
           </div>
         </div>
 
-        <div className="payment-list-toolbar">
-          <div className="payment-search-box">
-            <Search size={16} />
+        <div className="receipt-premium-toolbar">
+          <div className="receipt-premium-search-box">
+            <Search size={15} />
 
             <input
               type="text"
@@ -13360,7 +12751,7 @@ setTransactionFormMode((prev) => ({
             {paymentListSearch && (
               <button
                 type="button"
-                className="payment-clear-search"
+                className="receipt-premium-clear-search"
                 onClick={() =>
                   setPaymentListSearch("")
                 }
@@ -13372,7 +12763,7 @@ setTransactionFormMode((prev) => ({
 
           <button
             type="button"
-            className={`payment-filter-toggle ${paymentFiltersVisible
+            className={`receipt-premium-filter-button ${paymentFiltersVisible
               ? "active"
               : paymentActiveFilterCount > 0
                 ? "has-active-filters"
@@ -13385,11 +12776,11 @@ setTransactionFormMode((prev) => ({
               )
             }
           >
-            <SlidersHorizontal size={16} />
+            <SlidersHorizontal size={15} />
             Apply Filter
 
             {paymentActiveFilterCount > 0 && (
-              <span className="payment-filter-count">
+              <span className="receipt-filter-count">
                 {paymentActiveFilterCount}
               </span>
             )}
@@ -13398,16 +12789,16 @@ setTransactionFormMode((prev) => ({
               size={15}
               className={
                 paymentFiltersVisible
-                  ? "payment-filter-chevron open"
-                  : "payment-filter-chevron"
+                  ? "receipt-filter-chevron open"
+                  : "receipt-filter-chevron"
               }
             />
           </button>
         </div>
 
         {paymentFiltersVisible && (
-          <div className="payment-filter-panel">
-            <div className="payment-filter-field">
+          <div className="receipt-premium-filter-panel">
+            <div className="receipt-filter-field">
               <label>From Date</label>
 
               <input
@@ -13424,7 +12815,7 @@ setTransactionFormMode((prev) => ({
               />
             </div>
 
-            <div className="payment-filter-field">
+            <div className="receipt-filter-field">
               <label>To Date</label>
 
               <input
@@ -13441,7 +12832,7 @@ setTransactionFormMode((prev) => ({
               />
             </div>
 
-            <div className="payment-filter-field">
+            <div className="receipt-filter-field">
               <label>Party Name</label>
 
               <input
@@ -13459,7 +12850,7 @@ setTransactionFormMode((prev) => ({
               />
             </div>
 
-            <div className="payment-filter-field">
+            <div className="receipt-filter-field">
               <label>Payment Type</label>
 
               <select
@@ -13484,10 +12875,10 @@ setTransactionFormMode((prev) => ({
               </select>
             </div>
 
-            <div className="payment-filter-actions">
+            <div className="receipt-filter-actions">
               <button
                 type="button"
-                className="payment-filter-clear"
+                className="receipt-filter-clear-button"
                 onClick={clearPaymentListFilters}
               >
                 Clear
@@ -13495,7 +12886,7 @@ setTransactionFormMode((prev) => ({
 
               <button
                 type="button"
-                className="payment-filter-apply"
+                className="receipt-filter-apply-button"
                 onClick={applyPaymentListFilters}
               >
                 <SlidersHorizontal size={15} />
@@ -13505,12 +12896,12 @@ setTransactionFormMode((prev) => ({
           </div>
         )}
 
-        <div className="payment-table-card">
-          <div className="payment-table-scroll">
-            <table className="payment-premium-table">
+        <div className="receipt-premium-table-card">
+          <div className="receipt-premium-table-scroll">
+            <table className="receipt-premium-table">
               <thead>
                 <tr>
-                  <th className="payment-sr-column">
+                  <th className="receipt-premium-sr-column">
                     SrNo
                   </th>
                   <th>Voucher No</th>
@@ -13519,26 +12910,30 @@ setTransactionFormMode((prev) => ({
                   <th>Payment Type</th>
                   <th>Cheque No</th>
                   <th>Cheque Date</th>
-                  <th className="payment-amount-column">
+                  <th className="receipt-premium-amount-column">
                     Debit Amount
                   </th>
-                  <th className="payment-amount-column">
+                  <th className="receipt-premium-amount-column">
                     Credit Amount
                   </th>
                   <th>Narration</th>
-                  <th className="payment-actions-column">
+                  <th className="receipt-premium-actions-column">
                     Actions
                   </th>
                 </tr>
               </thead>
 
               <tbody>
-                {paginatedPaymentList.length ===
+                {paymentList.status === "error" ? (
+                  <tr><td colSpan="11" className="receipt-premium-empty-row"><strong>{paymentList.error}</strong><button type="button" className="list-retry-button" onClick={paymentList.reload}>Try again</button></td></tr>
+                ) : ["idle", "loading"].includes(paymentList.status) && !paymentList.data.length ? (
+                  <tr><td colSpan="11" className="receipt-premium-empty-row"><span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true" /> Loading...</td></tr>
+                ) : paginatedPaymentList.length ===
                   0 ? (
                   <tr>
                     <td
                       colSpan="11"
-                      className="payment-empty-cell"
+                      className="receipt-premium-empty-row"
                     >
                       <strong>
                         No payment records found
@@ -13568,27 +12963,25 @@ setTransactionFormMode((prev) => ({
                             `${header.vNo}-${index}`
                           }
                         >
-                          <td className="payment-sr-column">
-                            {paymentStartIndex +
-                              index +
-                              1}
+                          <td>
+                            {paymentShowingFrom + index}
                           </td>
 
-                          <td className="payment-voucher-number">
-                            {header.vNo || "-"}
+                          <td>
+                            {paymentVoucherLabel(header) || "-"}
                           </td>
 
                           <td>
                             {header.vDate || "-"}
                           </td>
 
-                          <td className="payment-party-name">
+                          <td>
                             {header.partyName ||
                               "-"}
                           </td>
 
                           <td>
-                            {header.bankCash ||
+                            {header.bankCashName || header.bankCash ||
                               "-"}
                           </td>
 
@@ -13604,10 +12997,10 @@ setTransactionFormMode((prev) => ({
                               "-"}
                           </td>
 
-                          <td className="payment-amount-column">
+                          <td className="amount-cell">
                             ₹
                             {Number(
-                              header.drAmt ?? header.amount ?? 0
+                              header.settlementAmount ?? header.drAmt ?? header.amount ?? 0
                             ).toLocaleString(
                               "en-IN",
                               {
@@ -13617,7 +13010,7 @@ setTransactionFormMode((prev) => ({
                             )}
                           </td>
 
-                          <td className="payment-amount-column">
+                          <td className="amount-cell">
                             ₹
                             {Number(
                               header.crAmt ?? header.amount ?? 0
@@ -13630,17 +13023,17 @@ setTransactionFormMode((prev) => ({
                             )}
                           </td>
 
-                          <td className="payment-narration">
+                          <td>
                             {header.narr ||
                               header.narration ||
                               "-"}
                           </td>
 
-                          <td className="payment-actions-column">
-                            <div className="payment-row-actions">
+                          <td>
+                            <div className="receipt-premium-actions">
                               {paymentPermission.view && <button
                                 type="button"
-                                className="payment-action-button view"
+                                className="receipt-premium-action-button view"
                                 title="View Payment"
                                 onClick={() => {
                                   setIsFormReadOnly(true);
@@ -13651,15 +13044,15 @@ setTransactionFormMode((prev) => ({
                                     })
                                   );
 
-                                  editPayment(payment);
+                                  editPayment(payment, { readOnly: true });
                                 }}
                               >
-                                <Eye size={16} />
+                                <Eye size={14} />
                               </button>}
 
                               {paymentPermission.edit && <button
                                 type="button"
-                                className="payment-action-button edit"
+                                className="receipt-premium-action-button edit"
                                 title="Edit Payment"
                                 onClick={() => {
                                   setTransactionFormMode(
@@ -13672,12 +13065,12 @@ setTransactionFormMode((prev) => ({
                                   editPayment(payment);
                                 }}
                               >
-                                <Pencil size={16} />
+                                <Pencil size={14} />
                               </button>}
 
                               {paymentPermission.delete && <button
                                 type="button"
-                                className="payment-action-button delete"
+                                className="receipt-premium-action-button delete"
                                 title="Delete Payment"
                                 onClick={() =>
                                   deletePayment(
@@ -13685,7 +13078,7 @@ setTransactionFormMode((prev) => ({
                                   )
                                 }
                               >
-                                <Trash2 size={16} />
+                                <Trash2 size={14} />
                               </button>}
                             </div>
                           </td>
@@ -13698,8 +13091,8 @@ setTransactionFormMode((prev) => ({
             </table>
           </div>
 
-          <div className="payment-pagination-footer">
-            <div className="payment-pagination-info">
+          <div className="receipt-premium-pagination-footer">
+            <div className="receipt-premium-pagination-info">
               Showing{" "}
               <strong>
                 {paymentShowingFrom}
@@ -13710,12 +13103,12 @@ setTransactionFormMode((prev) => ({
               </strong>{" "}
               of{" "}
               <strong>
-                {filteredPaymentList.length}
+                {paymentList.pagination.totalRecords}
               </strong>{" "}
               entries
             </div>
 
-            <div className="payment-pagination-controls">
+            <div className="receipt-premium-pagination-controls">
               <select
                 value={paymentListRowsPerPage}
                 onChange={(event) =>
@@ -13730,64 +13123,62 @@ setTransactionFormMode((prev) => ({
                 <option value={100}>100</option>
               </select>
 
-              <div className="payment-page-buttons">
-                <button
-                  type="button"
-                  disabled={paymentSafePage === 1}
-                  onClick={() =>
-                    setPaymentListCurrentPage(
-                      (previous) =>
-                        Math.max(
-                          previous - 1,
-                          1
-                        )
-                    )
-                  }
-                >
-                  <ChevronLeft size={16} />
-                </button>
-
-                {getPaymentPaginationPages().map(
-                  (pageNumber) => (
-                    <button
-                      type="button"
-                      key={pageNumber}
-                      className={
-                        pageNumber ===
-                          paymentSafePage
-                          ? "active"
-                          : ""
-                      }
-                      onClick={() =>
-                        setPaymentListCurrentPage(
-                          pageNumber
-                        )
-                      }
-                    >
-                      {pageNumber}
-                    </button>
+              <button
+                type="button"
+                disabled={paymentSafePage === 1}
+                onClick={() =>
+                  setPaymentListCurrentPage(
+                    (previous) =>
+                      Math.max(
+                        previous - 1,
+                        1
+                      )
                   )
-                )}
+                }
+              >
+                <ChevronLeft size={15} />
+              </button>
 
-                <button
-                  type="button"
-                  disabled={
-                    paymentSafePage ===
-                    paymentTotalPages
-                  }
-                  onClick={() =>
-                    setPaymentListCurrentPage(
-                      (previous) =>
-                        Math.min(
-                          previous + 1,
-                          paymentTotalPages
-                        )
-                    )
-                  }
-                >
-                  <ChevronRight size={16} />
-                </button>
-              </div>
+              {getPaymentPaginationPages().map(
+                (pageNumber) => (
+                  <button
+                    type="button"
+                    key={pageNumber}
+                    className={
+                      pageNumber ===
+                        paymentSafePage
+                        ? "active"
+                        : ""
+                    }
+                    onClick={() =>
+                      setPaymentListCurrentPage(
+                        pageNumber
+                      )
+                    }
+                  >
+                    {pageNumber}
+                  </button>
+                )
+              )}
+
+              <button
+                type="button"
+                disabled={
+                  paymentSafePage ===
+                  paymentTotalPages
+                }
+                onClick={() =>
+                  setPaymentListCurrentPage(
+                    (previous) =>
+                      Math.min(
+                        previous + 1,
+                        paymentTotalPages
+                      )
+                  )
+                }
+              >
+                <ChevronRight size={15} />
+              </button>
             </div>
           </div>
         </div>
@@ -13797,82 +13188,366 @@ setTransactionFormMode((prev) => ({
 
   // Payment Form
   const renderPaymentForm = () => (
-    <div className="payment-section payment-compact-form" data-erp-editable-form="payment">
-      <header className="payment-compact-header">
-        <div className="payment-compact-title"><h2>Payment Voucher</h2><span>New Voucher</span></div>
-        <div className="payment-compact-actions">
-          <button type="button" className="payment-compact-save" onClick={() => runTransactionSave(savePayment)} disabled={transactionSaveBusy}><Save size={14} /> {editPaymentId ? "Update" : "Save"}</button>
-          <button type="button" className="erp-form-cancel-button" aria-label="Cancel payment form" disabled={transactionSaveBusy} onClick={() => requestTransactionFormExit(() => {
-            resetPaymentForm();
-            openTransactionList("Payment");
-          })}><X size={14} /> Cancel</button>
+    <div className="receipt-billing-page payment-entry-page" data-erp-editable-form="payment">
+      {/* Uses the Receipt entry classes so both forms share one design. */}
+      <div className="receipt-billing-topbar">
+        <div className="receipt-billing-title-wrap">
+          <h2>Payment Entry</h2>
+          <span className="receipt-billing-badge">
+            {isFormReadOnly ? "View Payment" : editPaymentId ? "Edit Payment" : "New Payment"}
+          </span>
         </div>
-      </header>
-      <div className="form-section"><div className="section-header">Payment Information</div>
-      <div className="payment-header-grid"><div className="labeled-input"><label>VDate</label><input type="date" name="vDate" value={paymentFormData.vDate} onChange={handlePaymentInput} /></div>
-        <div className="labeled-input"><label>VNo</label><input
-          type="text"
-          inputMode="numeric"
-          name="vNo"
-          value={
-            paymentFormData.vNo || ""
-          }
-          readOnly={
-            autoVoucherNo === true
-          }
-          placeholder={
-            autoVoucherNo === true
-              ? "Auto generated"
-              : "Enter payment number"
-          }
-          onChange={(event) => {
-            if (autoVoucherNo === true) {
-              return;
-            }
 
-            setPaymentFormData(
-              (previous) => ({
-                ...previous,
-                vNo: cleanVoucherNumber(
-                  event.target.value
-                ),
-              })
-            );
-          }}
-        /></div>
-        <div className="labeled-input payment-narration"><label>Narration</label><input name="narr" value={paymentFormData.narr} onChange={handlePaymentInput} /></div>
-        <div className="labeled-input"><label>Party Name</label><div className="live-search-box"><input value={paymentFormData.partyName} onChange={(e) => { const value = e.target.value; setPaymentFormData(prev => ({ ...prev, partyName: value })); setPaymentPartySuggestionIndex(0); if (!value.trim()) { setPaymentPartySuggestions([]); return; } const matches = pendingPurchaseBills.filter((bill) => bill.party?.toLowerCase().includes(value.toLowerCase())).map((bill) => bill.party); setPaymentPartySuggestions([...new Set(matches)]); }} onKeyDown={(e) => { if (e.key === "ArrowDown" || e.key === "ArrowUp") { if (!paymentPartySuggestions.length) return; e.preventDefault(); setPaymentPartySuggestionIndex((index) => (index + (e.key === "ArrowDown" ? 1 : -1) + paymentPartySuggestions.length) % paymentPartySuggestions.length); } else if (e.key === "Enter" && paymentPartySuggestions.length) { e.preventDefault(); selectPaymentParty(paymentPartySuggestions[paymentPartySuggestionIndex]); } else if (e.key === "Escape") { setPaymentPartySuggestions([]); } }} />
-          {paymentPartySuggestions.length > 0 && (<div className="live-dropdown">{paymentPartySuggestions.map((party, idx) => (<div key={idx} className="live-item" style={idx === paymentPartySuggestionIndex ? { background: "#eaf2ff" } : undefined} onMouseEnter={() => setPaymentPartySuggestionIndex(idx)} onClick={() => selectPaymentParty(party)}>{party}</div>))}</div>)}</div></div>
-        <div className="labeled-input"><label>Dr Amt</label><input name="drAmt" value={paymentFormData.drAmt} onChange={handlePaymentInput} /></div>
-        <div className="labeled-input"><label>Chq No</label><input name="chqNo" value={paymentFormData.chqNo} onChange={handlePaymentInput} /></div>
-        <div className="labeled-input"><label>Bank/Cash</label><select name="bankCash" value={paymentFormData.bankCash} onChange={handlePaymentInput}><option value="">Select</option><option value="Cash">Cash</option><option value="Bank">Bank</option></select></div>
-        <div className="labeled-input"><label>Cr Amt</label><input name="crAmt" value={paymentFormData.crAmt} onChange={handlePaymentInput} /></div>
-        <div className="labeled-input"><label>Chq Date</label><input type="date" name="chqDate" value={paymentFormData.chqDate} onChange={handlePaymentInput} /></div>
-        <div className="labeled-input"><label>Adjusted Ac1</label><input name="adjustedAc1" value={paymentFormData.adjustedAc1} onChange={handlePaymentInput} /></div>
-        <div className="labeled-input"><label>Dr/Cr</label><select name="drCr1" value={paymentFormData.drCr1} onChange={handlePaymentInput}><option>Dr</option><option>Cr</option></select></div>
-        <div className="labeled-input"><label>Clearing Date</label><input type="date" name="clearingDate" value={paymentFormData.clearingDate} onChange={handlePaymentInput} /></div>
-        <div className="labeled-input"><label>Adjusted Ac2</label><input name="adjustedAc2" value={paymentFormData.adjustedAc2} onChange={handlePaymentInput} /></div>
-        <div className="labeled-input"><label>Dr/Cr</label><select name="drCr2" value={paymentFormData.drCr2} onChange={handlePaymentInput}><option>Dr</option><option>Cr</option></select></div></div></div>
-      <div className="form-section"><div className="section-header">Bill Wise Adjustment</div><div className="table-responsive"><table className="erp-table payment-table"><thead><tr><th>SrNo</th><th>Trn</th><th>TRNSERIES</th><th>Voucher No</th><th>Amount</th><th>Adjusted Amt</th><th>Balance Amt</th><th>New Adjusted</th></tr></thead>
-        <tbody>{paymentItems.map((item, index) => (<tr key={item.id}><td>{item.srNo}</td><td><input value={item.trn} onChange={(e) => updatePaymentItem(index, "trn", e.target.value)} /></td><td><input value={item.trnSeries} onChange={(e) => updatePaymentItem(index, "trnSeries", e.target.value)} /></td>
-          <td><input value={item.voucherNo} onChange={(e) => updatePaymentItem(index, "voucherNo", e.target.value)} /></td><td><input value={item.amount} onChange={(e) => updatePaymentItem(index, "amount", e.target.value)} /></td>
-          <td><input value={item.adjustedAmt} onChange={(e) => updatePaymentItem(index, "adjustedAmt", e.target.value)} /></td><td><input value={item.balanceAmt} readOnly /></td>
-          <td><input value={item.newAdjusted} onChange={(e) => updatePaymentItem(index, "newAdjusted", e.target.value)} /></td></tr>))}</tbody></table></div><button className="btn-secondary" onClick={addPaymentRow}>+ Add Row</button></div>
-      <div className="payment-bottom-grid"><div className="payment-rtgs-card"><h4>For RTGS Only</h4><div className="payment-rtgs-grid"><div className="labeled-input"><label>Party Bank Name</label><input name="partyBankName" value={paymentFormData.partyBankName} onChange={handlePaymentInput} /></div><div className="labeled-input"><label>Bank Account No</label><input name="bankAccountNo" value={paymentFormData.bankAccountNo} onChange={handlePaymentInput} /></div></div></div>
-        <div className="payment-summary-grid"><div className="summary-card"><label>Adjusted Amt</label><h3>{paymentSummary.adjustedAmt}</h3></div><div className="summary-card"><label>Balance Amt</label><h3>{paymentSummary.balanceAmt}</h3></div><div className="summary-card"><label>Total Dr Amt</label><h3>{paymentSummary.totalDrAmt}</h3></div><div className="summary-card"><label>Total Cr Amt</label><h3>{paymentSummary.totalCrAmt}</h3></div></div></div>
-      
+        <div className="receipt-billing-header-actions">
+          <button
+            type="button"
+            className="receipt-save-main-btn"
+            onClick={() => runTransactionSave(savePayment)}
+            disabled={transactionSaveBusy}
+          >
+            <Save size={14} /> {editPaymentId ? "Update" : "Save"}
+          </button>
+
+          <button
+            type="button"
+            className="erp-form-cancel-button"
+            disabled={transactionSaveBusy}
+            onClick={() => requestTransactionFormExit(() => {
+              resetPaymentForm();
+              openTransactionList("Payment");
+            })}
+          >
+            <X size={14} /> Cancel
+          </button>
+        </div>
+      </div>
+
+      <section className="receipt-billing-section receipt-header-section">
+        <div className="receipt-section-heading">
+          <span className="receipt-section-dot" />
+          <h3>Payment Information</h3>
+
+          <div className="receipt-header-status">
+            <span>
+              Voucher No:
+              <strong>{paymentVoucherLabel(paymentFormData) || "-"}</strong>
+            </span>
+            <span>
+              Mode:
+              <strong>{paymentFormData.bankCashName || "-"}</strong>
+            </span>
+          </div>
+        </div>
+
+        <div className="payment-entry-rows">
+          <div className="payment-entry-row">
+            <div className="payment-entry-group payment-group-voucher">
+            <div className="receipt-field">
+              <label>Voucher Date <span>*</span></label>
+              <input type="date" name="vDate" value={paymentFormData.vDate} onChange={handlePaymentInput} />
+            </div>
+
+            <div className="receipt-field">
+              <label>Voucher Series</label>
+              <input
+                type="text"
+                name="vSeries"
+                list="payment-series-options"
+                maxLength={10}
+                autoComplete="off"
+                placeholder="Optional"
+                aria-label="Voucher Series"
+                value={paymentFormData.vSeries}
+                readOnly={Boolean(editPaymentId)}
+                onChange={(event) => {
+                  const vSeries = event.target.value.toUpperCase();
+                  setPaymentFormData((previous) => ({ ...previous, vSeries }));
+                }}
+              />
+              <datalist id="payment-series-options">
+                {paymentSeriesOptions.map((series) => <option key={series} value={series} />)}
+              </datalist>
+            </div>
+
+            <div className="receipt-field">
+              <label>Voucher Number</label>
+              <input
+                type="text"
+                inputMode="numeric"
+                name="vNo"
+                value={paymentFormData.vNo || ""}
+                readOnly={autoVoucherNo === true}
+                placeholder={autoVoucherNo === true ? "Auto generated" : "Enter payment number"}
+                onChange={(event) => {
+                  if (autoVoucherNo === true) return;
+                  setPaymentFormData((previous) => ({ ...previous, vNo: cleanVoucherNumber(event.target.value) }));
+                }}
+              />
+            </div>
+            </div>
+
+            <div className="payment-entry-group payment-group-account">
+            <div className="receipt-field receipt-party-field party-search-box">
+              <label>Cash/Bank Account <span>*</span></label>
+              <PaymentAccountSelect
+                purpose="source"
+                name="bankCash"
+                label="Cash/Bank Account"
+                placeholder="Search cash/bank"
+                code={paymentFormData.bankCash}
+                accountName={paymentFormData.bankCashName}
+                onSelect={(account) => setPaymentFormData((previous) => ({
+                  ...previous, bankCash: account?.accountCode || "", bankCashName: account?.accountName || "",
+                }))}
+              />
+            </div>
+
+            <div className="receipt-field receipt-party-field party-search-box">
+              <label>Party/Account Name <span>*</span></label>
+              <PaymentAccountSelect
+                purpose="beneficiary"
+                name="partyName"
+                label="Party/Account Name"
+                placeholder="Search supplier, expense or payable"
+                code={paymentFormData.partyCode}
+                accountName={paymentFormData.partyName}
+                onSelect={selectPaymentParty}
+              />
+            </div>
+
+            {/* The cash or bank amount actually paid. */}
+            <div className="receipt-field">
+              <label>Amount <span>*</span></label>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                name="amount"
+                value={paymentFormData.amount}
+                placeholder="0.00"
+                className="receipt-number-input"
+                onChange={handlePaymentInput}
+              />
+            </div>
+            </div>
+          </div>
+
+          <div className="payment-entry-row">
+            {paymentFormData.adjustments.map((adjustment, index) => (
+              <div className="payment-entry-group payment-group-adjustment" key={index}>
+                <div className="receipt-field receipt-party-field party-search-box">
+                  <label>Adjustment Account {index + 1}</label>
+                  <PaymentAccountSelect
+                    purpose="adjustment"
+                    name={`adjustedAc${index + 1}`}
+                    label={`Adjustment Account ${index + 1}`}
+                    placeholder="Optional"
+                    code={adjustment.accountCode}
+                    accountName={adjustment.accountName}
+                    onSelect={(account) => updatePaymentAdjustment(index, {
+                      accountCode: account?.accountCode || "", accountName: account?.accountName || "",
+                    })}
+                  />
+                </div>
+                <div className="receipt-field">
+                  <label>Account {index + 1} Amount</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    name={`adjustedAmt${index + 1}`}
+                    value={adjustment.amount}
+                    placeholder="0.00"
+                    aria-label={`Account ${index + 1} Amount`}
+                    className="receipt-number-input"
+                    onChange={(event) => updatePaymentAdjustment(index, { amount: event.target.value })}
+                  />
+                </div>
+                <div className="receipt-field">
+                  <label>Dr/Cr</label>
+                  <select
+                    name={`drCr${index + 1}`}
+                    value={adjustment.drCr}
+                    aria-label={`Account ${index + 1} Dr/Cr`}
+                    title="Cr adds to the amount settled (discount received). Dr is taken from it (bank charges)."
+                    onChange={(event) => updatePaymentAdjustment(index, { drCr: event.target.value })}
+                  >
+                    <option>Dr</option>
+                    <option>Cr</option>
+                  </select>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="payment-entry-row">
+            <div className="payment-entry-group payment-group-cheque">
+            <div className="receipt-field">
+              <label>Cheque Number</label>
+              <input type="text" name="chqNo" value={paymentFormData.chqNo} onChange={handlePaymentInput} />
+            </div>
+            <div className="receipt-field">
+              <label>Cheque Date</label>
+              <input type="date" name="chqDate" value={paymentFormData.chqDate} onChange={handlePaymentInput} />
+            </div>
+            <div className="receipt-field">
+              <label>Clearing Date</label>
+              <input type="date" name="clearingDate" value={paymentFormData.clearingDate} onChange={handlePaymentInput} />
+            </div>
+            </div>
+            <div className="payment-entry-group">
+            <div className="receipt-field">
+              <label>Narration</label>
+              <input type="text" name="narr" value={paymentFormData.narr} placeholder="Enter narration" onChange={handlePaymentInput} />
+            </div>
+            </div>
+          </div>
+
+          <div className="payment-entry-row">
+            <div className="payment-entry-group payment-group-rtgs">
+            <div className="receipt-field">
+              <label>Party Bank (RTGS)</label>
+              <input type="text" name="partyBankName" value={paymentFormData.partyBankName} onChange={handlePaymentInput} />
+            </div>
+            <div className="receipt-field">
+              <label>Bank A/c No (RTGS)</label>
+              <input type="text" name="bankAccountNo" value={paymentFormData.bankAccountNo} onChange={handlePaymentInput} />
+            </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {paymentBillsApply && <section className="receipt-billing-section receipt-grid-section">
+        <div className="receipt-grid-toolbar">
+          <div className="receipt-grid-title">
+            <span className="receipt-section-dot" />
+            <h3>Bill Wise Adjustment</h3>
+          </div>
+
+          <div className="receipt-grid-toolbar-right">
+            <span>
+              Total Bills:
+              <strong>{paymentItems.length}</strong>
+            </span>
+            <span>
+              Settlement Amount:
+              <strong>₹{paymentSettlement.toFixed(2)}</strong>
+            </span>
+          </div>
+        </div>
+
+        <div className="receipt-bill-table-scroll">
+          <table className="receipt-bill-table payment-bill-table">
+            <thead>
+              <tr>
+                <th className="receipt-col-sr">#</th>
+                <th>Trn</th>
+                <th>Trn Series</th>
+                <th>Voucher No</th>
+                <th className="receipt-align-right">Bill Amount</th>
+                <th className="receipt-align-right">Previous Adjust</th>
+                <th className="receipt-align-right">Balance Amount</th>
+                <th className="receipt-align-right">Now Adjust</th>
+              </tr>
+            </thead>
+            <tbody>
+              {paymentItems.map((item, index) => (
+                <tr key={item.id}>
+                  <td className="receipt-col-sr">{index + 1}</td>
+                  <td>{item.trn}</td>
+                  <td>{item.trnSeries || "-"}</td>
+                  <td>{item.voucherNo}</td>
+                  <td className="receipt-align-right">₹{Number(item.amount || 0).toFixed(2)}</td>
+                  <td className="receipt-align-right">₹{Number(item.previouslyAdjusted || 0).toFixed(2)}</td>
+                  <td className="receipt-align-right receipt-balance-value">₹{paymentItemBalance(item).toFixed(2)}</td>
+                  <td><input className="receipt-table-number-input" inputMode="decimal" value={item.newAdjusted} placeholder="0.00" aria-label={`Now Adjust ${index + 1}`} onChange={(e) => updatePaymentAllocation(index, e.target.value)} /></td>
+                </tr>
+              ))}
+              {(paymentItems.length === 0 || paymentBills.status === "error") && (
+                <tr>
+                  <td colSpan="8" className="receipt-empty-row" role={paymentBills.status === "error" ? "alert" : "status"}>
+                    {paymentBills.status === "loading" ? "Loading pending bills..."
+                      : paymentBills.status === "error" ? <>{paymentBills.message} <button type="button" className="payment-add-row-button" onClick={() => loadPaymentBills(paymentFormData.partyCode, editPaymentId ? paymentItems : null)}>Retry</button></>
+                      : paymentFormData.partyCode ? "No pending bills for this account. The payment will be saved on account."
+                      : "Select a Party/Account to load its pending bills."}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="receipt-grid-footer">
+          <div className="receipt-grid-footer-left">
+            <span>
+              Total Items:
+              <strong>{paymentItems.length}</strong>
+            </span>
+          </div>
+
+          <div className="receipt-grid-footer-right">
+            <span>
+              Adjusted:
+              <strong>₹{paymentAdjusted.toFixed(2)}</strong>
+            </span>
+            <span>
+              Balance:
+              <strong>₹{paymentBillBalance.toFixed(2)}</strong>
+            </span>
+          </div>
+        </div>
+      </section>}
+
+      <section className="receipt-invoice-summary">
+        <div className="receipt-invoice-summary-header">
+          <div className="receipt-invoice-summary-title">
+            <span className="receipt-invoice-summary-dot" />
+            <h3>Payment Summary</h3>
+          </div>
+
+          <div className="receipt-invoice-summary-right">
+            <span>
+              Party:
+              <strong>{paymentFormData.partyName || "Not selected"}</strong>
+            </span>
+          </div>
+        </div>
+
+        <div className="receipt-invoice-summary-cards">
+          <div className="receipt-invoice-summary-card">
+            <span>Payment Amount</span>
+            <strong>₹{Number(paymentFormData.amount || 0).toFixed(2)}</strong>
+          </div>
+          <div className="receipt-invoice-summary-card">
+            <span>Settlement Amount</span>
+            <strong>₹{paymentSettlement.toFixed(2)}</strong>
+          </div>
+          <div className="receipt-invoice-summary-card">
+            <span>Total Adjusted</span>
+            <strong>₹{paymentAdjusted.toFixed(2)}</strong>
+          </div>
+          <div className="receipt-invoice-summary-card">
+            <span>Unadjusted Amount</span>
+            <strong>₹{roundPaymentAmount(paymentSettlement - paymentAdjusted).toFixed(2)}</strong>
+          </div>
+          <div className="receipt-invoice-summary-card receipt-invoice-summary-orange">
+            <span>Bill Balance</span>
+            <strong>₹{paymentBillBalance.toFixed(2)}</strong>
+          </div>
+        </div>
+      </section>
     </div>
   );
 
   // Cheque Bounce List
   // Cheque Bounce List
   const renderChequeBounceList = () => {
-    const today = new Date()
-      .toISOString()
-      .split("T")[0];
+    const today = businessDateIST();
+    const activeBounceRows = chequeBounceListRows.filter((row) => voucherStatus(row) !== "Cancelled");
 
     const todayChequeBounces =
-      chequeBounceListRows.filter(
+      activeBounceRows.filter(
         (chequeBounce) =>
           String(
             chequeBounce.chqBounceDate || ""
@@ -13881,7 +13556,7 @@ setTransactionFormMode((prev) => ({
       );
 
     const totalChequeAmount =
-      filteredChequeBounceList.reduce(
+      activeBounceRows.reduce(
         (total, chequeBounce) =>
           total +
           Number(
@@ -13891,7 +13566,7 @@ setTransactionFormMode((prev) => ({
       );
 
     const totalBounceCharges =
-      filteredChequeBounceList.reduce(
+      activeBounceRows.reduce(
         (total, chequeBounce) =>
           total +
           Number(
@@ -13901,7 +13576,7 @@ setTransactionFormMode((prev) => ({
       );
 
     const totalBounceAmount =
-      filteredChequeBounceList.reduce(
+      activeBounceRows.reduce(
         (total, chequeBounce) =>
           total +
           Number(
@@ -13949,21 +13624,8 @@ setTransactionFormMode((prev) => ({
               New Cheque Bounce
             </button>
             )}
-            <button
-              type="button"
-              className="cheque-bounce-main-button cheque-bounce-excel-button"
-            >
-              <FileSpreadsheet size={15} />
-              Export Excel
-            </button>
-
-            <button
-              type="button"
-              className="cheque-bounce-main-button cheque-bounce-pdf-button"
-            >
-              <FileText size={15} />
-              Export PDF
-            </button>
+            {chequeBouncePermission.export && exportButtons("ChequeBounce", "/transaction/cheque-bounce/list", { search: chequeBounceListSearchDebounced, ...chequeBounceAppliedFilters },
+              "cheque-bounce-main-button cheque-bounce-excel-button", "cheque-bounce-main-button cheque-bounce-pdf-button")}
 
             <button
               type="button"
@@ -14248,6 +13910,8 @@ setTransactionFormMode((prev) => ({
               />
             </div>
 
+            {statusFilter("cheque-bounce-filter-field", chequeBounceDraftFilters.status, handleChequeBounceDraftFilterChange)}
+
             <div className="cheque-bounce-filter-actions">
               <button
                 type="button"
@@ -14302,6 +13966,7 @@ setTransactionFormMode((prev) => ({
                   <th>Rec Series</th>
                   <th>Rec No</th>
                   <th>Narration</th>
+                  <th>Status</th>
                   <th className="cheque-bounce-actions-column">
                     Actions
                   </th>
@@ -14311,7 +13976,7 @@ setTransactionFormMode((prev) => ({
                 {chequeBounceListLoading ? (
                   <tr>
                     <td
-                      colSpan={13}
+                      colSpan={16}
                       className="cheque-bounce-empty-row"
                     >
                       <span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true" /> Loading Cheque Bounce records...
@@ -14320,7 +13985,7 @@ setTransactionFormMode((prev) => ({
                 ) : paginatedChequeBounceList.length === 0 ? (
                   <tr>
                     <td
-                      colSpan="15"
+                      colSpan="16"
                       className="cheque-bounce-empty"
                     >
                       <strong>
@@ -14455,6 +14120,8 @@ setTransactionFormMode((prev) => ({
                               "-"}
                           </td>
 
+                          <td>{statusBadge(chequeBounce.status === "LEGACY_REVIEW" ? "Not verified" : voucherStatus(chequeBounce))}</td>
+
                           <td className="cheque-bounce-actions-column">
                             <div className="cheque-bounce-row-actions">
                               <button
@@ -14470,32 +14137,15 @@ setTransactionFormMode((prev) => ({
                               >
                                 <Eye size={16} />
                               </button>
-{chequeBouncePermission.edit && (
-                              <button
-                                type="button"
-                                className="cheque-bounce-action-button edit"
-                                title="Edit Cheque Bounce"
-                                onClick={() =>
-                                  editChequeBounce(
-                                    chequeBounce
-                                  )
-                                }
-                              >
-                                <Pencil size={16} />
-                              </button>
-)}
-{chequeBouncePermission.delete && (
+{chequeBouncePermission.delete && chequeBounce.status === "ACTIVE" && (
                               <button
                                 type="button"
                                 className="cheque-bounce-action-button delete"
-                                title="Delete Cheque Bounce"
-                                onClick={() =>
-                                  deleteChequeBounce(
-                                    chequeBounce.id
-                                  )
-                                }
+                                title="Reverse this bounce (entered by mistake)"
+                                aria-label={`Reverse bounce ${chequeBounce.chqBounceNo || chequeBounce.trnNo}`}
+                                onClick={() => reverseChequeBounce(chequeBounce)}
                               >
-                                <Trash2 size={16} />
+                                <RotateCcw size={16} />
                               </button>
 )}
                             </div>
@@ -14655,6 +14305,7 @@ setTransactionFormMode((prev) => ({
     chequeBounceAppliedFilters.party,
     chequeBounceAppliedFilters.bank,
     chequeBounceAppliedFilters.chequeNo,
+    chequeBounceAppliedFilters.status,
   ].filter((value) =>
     String(value || "").trim()
   ).length;
@@ -14720,12 +14371,12 @@ setTransactionFormMode((prev) => ({
           <div className="cheque-bounce-title-area">
             <h2>
               {editChequeBounceId
-                ? "Edit Cheque Bounce"
+                ? isFormReadOnly ? "Cheque Bounce" : "Edit Cheque Bounce"
                 : "Cheque Bounce Entry"}
             </h2>
 
             <span className="cheque-bounce-status-badge">
-              {editChequeBounceId ? "Edit Entry" : "New Entry"}
+              {isFormReadOnly ? "View Entry" : editChequeBounceId ? "Edit Entry" : "New Entry"}
             </span>
           </div>
 
@@ -14875,22 +14526,15 @@ setTransactionFormMode((prev) => ({
                 Party Name <span>*</span>
               </label>
 
-              <SearchablePartySelect
+              <input
+                type="text"
                 name="partyName"
                 value={chequeBounceFormData.partyName || ""}
-                onChange={handleChequeBounceInput}
-              >
-                <option value="">Select Party</option>
-
-                {chequeBounceParties.map((party, index) => (
-                  <option
-                    key={`${party}-${index}`}
-                    value={party}
-                  >
-                    {party}
-                  </option>
-                ))}
-              </SearchablePartySelect>
+                readOnly
+                tabIndex={-1}
+                placeholder="Filled from the cheque"
+                className="cheque-bounce-readonly"
+              />
             </div>
 
             <div className="cheque-bounce-field">
@@ -14903,22 +14547,12 @@ setTransactionFormMode((prev) => ({
                 name="chequeNo"
                 value={chequeBounceFormData.chequeNo || ""}
                 onChange={handleChequeBounceInput}
+                readOnly={Boolean(editChequeBounceId)}
+                onBlur={findBounceCheque}
                 onKeyDown={(event) => {
                   if (event.key !== "Enter") return;
                   event.preventDefault();
-                  const updatedData = loadChequeBounceReceiptDetails(
-                    chequeBounceFormData.partyName,
-                    chequeBounceFormData.chequeNo,
-                    chequeBounceFormData
-                  );
-                  setChequeBounceFormData((previous) => ({
-                    ...previous,
-                    ...updatedData,
-                    totalAmt: calculateChequeBounceTotal(
-                      updatedData.chequeAmt,
-                      updatedData.chqBounceCharges
-                    ),
-                  }));
+                  findBounceCheque();
                 }}
                 placeholder="Enter cheque no"
                 autoComplete="off"
@@ -14936,6 +14570,30 @@ setTransactionFormMode((prev) => ({
                 className="cheque-bounce-readonly"
               />
             </div>
+
+            {bounceCheques.message && (
+              <div className="cheque-bounce-choice" role="status">
+                <p>{bounceCheques.message}</p>
+                {bounceCheques.rows.length > 0 && (
+                  <table>
+                    <thead><tr><th>Customer</th><th>Bank</th><th>Cheque Date</th><th>Amount</th><th>Receipt</th><th>Status</th><th /></tr></thead>
+                    <tbody>
+                      {bounceCheques.rows.map((row) => (
+                        <tr key={row.receiptId}>
+                          <td>{row.partyName}{row.partyCode ? ` (${row.partyCode})` : ""}</td>
+                          <td>{row.drawerBankName || row.bankName || "-"}</td>
+                          <td>{row.chequeDate || "-"}</td>
+                          <td className="amount-cell">₹{Number(row.chequeAmt || 0).toFixed(2)}</td>
+                          <td>{voucherLabel(row.receiptSeries, row.receiptNo)} / {row.receiptDate}</td>
+                          <td>{chequeStateText(row.status)}</td>
+                          <td><button type="button" disabled={!canBounceCheque(row)} title={canBounceCheque(row) ? "Use this cheque" : "Only a presented cheque can be returned"} onClick={() => chooseBounceCheque(row)}>Choose</button></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            )}
 
             {/* ================= SECOND ROW ================= */}
 
@@ -15015,29 +14673,13 @@ setTransactionFormMode((prev) => ({
                 name="bankName"
                 value={chequeBounceFormData.bankName || ""}
                 onChange={handleChequeBounceInput}
+                disabled
+                title="The bank recorded on the receipt"
               >
                 <option value="">Select Bank</option>
-
-                {bankCashAccounts.map((account, index) => {
-                  const bankName =
-                    getBankAccountName(account);
-
-                  if (!bankName) return null;
-
-                  return (
-                    <option
-                      key={
-                        account.id ||
-                        account._id ||
-                        account.accountCode ||
-                        `${bankName}-${index}`
-                      }
-                      value={bankName}
-                    >
-                      {bankName}
-                    </option>
-                  );
-                })}
+                {chequeBounceFormData.bankName && (
+                  <option value={chequeBounceFormData.bankName}>{chequeBounceFormData.bankName}</option>
+                )}
               </select>
             </div>
           </div>
@@ -15196,6 +14838,7 @@ setTransactionFormMode((prev) => ({
     pdcDocketAppliedFilters.houseBank,
     pdcDocketAppliedFilters.pdcType,
     pdcDocketAppliedFilters.docketNo,
+    pdcDocketAppliedFilters.status,
   ].filter((value) =>
     String(value || "").trim()
   ).length;
@@ -15253,12 +14896,11 @@ setTransactionFormMode((prev) => ({
 
   // PDC Docket List
   const renderPDCDocketList = () => {
-    const today = new Date()
-      .toISOString()
-      .split("T")[0];
+    const today = businessDateIST();
+    const activeDocketRows = pdcDocketListRows.filter((row) => docketStatus(row) !== "Cancelled");
 
     const todayDocketCount =
-      pdcDocketListRows.filter((docket) => {
+      activeDocketRows.filter((docket) => {
         const header =
           docket.header || docket || {};
 
@@ -15269,7 +14911,7 @@ setTransactionFormMode((prev) => ({
       }).length;
 
     const totalDocketAmount =
-      filteredPDCDocketList.reduce(
+      activeDocketRows.reduce(
         (total, docket) => {
           const header =
             docket.header || docket || {};
@@ -15283,7 +14925,7 @@ setTransactionFormMode((prev) => ({
       );
 
     const totalChequeCount =
-      filteredPDCDocketList.reduce(
+      activeDocketRows.reduce(
         (total, docket) => {
           const header =
             docket.header || docket || {};
@@ -15297,7 +14939,7 @@ setTransactionFormMode((prev) => ({
       );
 
     const clearedDocketCount =
-      filteredPDCDocketList.filter(
+      activeDocketRows.filter(
         (docket) => {
           const header =
             docket.header || docket || {};
@@ -15336,21 +14978,8 @@ setTransactionFormMode((prev) => ({
               New PDC Docket
             </button>
               )}
-            <button
-              type="button"
-              className="pdc-docket-main-button pdc-docket-excel-button"
-            >
-              <FileSpreadsheet size={16} />
-              Export Excel
-            </button>
-
-            <button
-              type="button"
-              className="pdc-docket-main-button pdc-docket-pdf-button"
-            >
-              <FileText size={16} />
-              Export PDF
-            </button>
+            {pdcDocketPermission.export && exportButtons("PDCDocket", "/transaction/pdc-docket/list", { search: pdcDocketListSearchDebounced, ...pdcDocketAppliedFilters },
+              "pdc-docket-main-button pdc-docket-excel-button", "pdc-docket-main-button pdc-docket-pdf-button", 16)}
 
             <button
               type="button"
@@ -15614,6 +15243,8 @@ setTransactionFormMode((prev) => ({
               />
             </div>
 
+            {statusFilter("pdc-docket-filter-field", pdcDocketDraftFilters.status, handlePDCDocketDraftFilterChange)}
+
             <div className="pdc-docket-filter-actions">
               <button
                 type="button"
@@ -15650,6 +15281,7 @@ setTransactionFormMode((prev) => ({
                   <th>Deposit Date</th>
                   <th>PDC Series</th>
                   <th>PDC No</th>
+                  <th>Status</th>
                   <th>House Bank</th>
                   <th>From Cheque Date</th>
                   <th>To Date</th>
@@ -15674,7 +15306,7 @@ setTransactionFormMode((prev) => ({
                 {pdcDocketListLoading ? (
                   <tr>
                     <td
-                      colSpan={11}
+                      colSpan={18}
                       className="pdc-docket-empty-row"
                     >
                       <span className="erp-loading-bar erp-loading-bar--inline" aria-hidden="true" /> Loading PDC Docket records...
@@ -15683,7 +15315,7 @@ setTransactionFormMode((prev) => ({
                 ) : paginatedPDCDocketList.length === 0 ? (
                   <tr>
                     <td
-                      colSpan="17"
+                      colSpan="18"
                       className="pdc-docket-empty-cell"
                     >
                       <strong>
@@ -15736,6 +15368,8 @@ setTransactionFormMode((prev) => ({
                               header.docVNo ||
                               "-"}
                           </td>
+
+                          <td title={header.presentedDate ? `Presented on ${header.presentedDate}` : undefined}>{statusBadge(docketStatus(header))}</td>
 
                           <td className="pdc-docket-bank">
                             {header.houseBank ||
@@ -15809,7 +15443,7 @@ setTransactionFormMode((prev) => ({
                               >
                                 <Eye size={16} />
                               </button>
-{pdcDocketPermission.edit && ( 
+{pdcDocketPermission.edit && header.documentStatus === "DRAFT" && voucherStatus(header) !== "Cancelled" && ( 
                               <button
                                 type="button"
                                 className="pdc-docket-action-button edit"
@@ -15839,10 +15473,13 @@ setTransactionFormMode((prev) => ({
                               >
                                 <Printer size={16} />
                               </button>
-{pdcDocketPermission.edit && header.documentStatus === "DRAFT" && (
-  <button type="button" disabled={pdcActionPending} onClick={() => presentPdcDocket(docket)}>Present</button>
+{pdcDocketPermission.edit && header.documentStatus === "DRAFT" && voucherStatus(header) !== "Cancelled" && (
+  <button type="button" disabled={pdcActionPending} className="pdc-docket-present-button" title="Mark this docket as presented to the bank" onClick={() => presentPdcDocket(docket)}>Present</button>
 )}
-{pdcDocketPermission.delete && (
+{["PRESENTED", "PARTIALLY_CLEARED", "CLOSED"].includes(header.documentStatus) && (
+  <small className="pdc-docket-locked" title="The cheques of this docket are with the bank, so it cannot be edited or cancelled. Record a returned cheque on the Cheque Bounce screen.">Locked</small>
+)}
+{pdcDocketPermission.delete && header.documentStatus === "DRAFT" && voucherStatus(header) !== "Cancelled" && (
                               <button
                                 type="button"
                                 className="pdc-docket-action-button delete"
@@ -16011,12 +15648,12 @@ setTransactionFormMode((prev) => ({
           <div className="pdc-billing-title-wrap">
             <h2>
               {editPDCDocketId
-                ? "Edit PDC Docket"
+                ? isFormReadOnly ? "PDC Docket" : "Edit PDC Docket"
                 : "PDC Docket Entry"}
             </h2>
 
             <span className="pdc-billing-badge">
-              {editPDCDocketId ? "Edit Docket" : "New Docket"}
+              {isFormReadOnly ? "View Docket" : editPDCDocketId ? "Edit Docket" : "New Docket"}
             </span>
           </div>
 
@@ -16540,6 +16177,7 @@ setTransactionFormMode((prev) => ({
     contraAppliedFilters.transactionType,
     contraAppliedFilters.voucherNo,
     contraAppliedFilters.narration,
+    contraAppliedFilters.status,
   ].filter((value) =>
     String(value || "").trim()
   ).length;
@@ -16597,12 +16235,11 @@ setTransactionFormMode((prev) => ({
 
   // Contra List
   const renderContraList = () => {
-    const today = new Date()
-      .toISOString()
-      .split("T")[0];
+    const today = businessDateIST();
+    const activeContraRows = contraListRows.filter((row) => voucherStatus(row) !== "Cancelled");
 
     const todayContraCount =
-      contraListRows.filter(
+      activeContraRows.filter(
         (transaction) =>
           String(
             transaction.transactionDate ||
@@ -16612,7 +16249,7 @@ setTransactionFormMode((prev) => ({
       ).length;
 
     const totalContraAmount =
-      filteredContraList.reduce(
+      activeContraRows.reduce(
         (total, transaction) =>
           total +
           (Number(transaction.amount) || 0),
@@ -16620,7 +16257,7 @@ setTransactionFormMode((prev) => ({
       );
 
     const depositTransactions =
-      filteredContraList.filter(
+      activeContraRows.filter(
         (transaction) => {
           const type =
             getContraType(transaction);
@@ -16634,7 +16271,7 @@ setTransactionFormMode((prev) => ({
       );
 
     const withdrawalTransactions =
-      filteredContraList.filter(
+      activeContraRows.filter(
         (transaction) => {
           const type =
             getContraType(transaction);
@@ -16667,7 +16304,7 @@ setTransactionFormMode((prev) => ({
       <div className="erp-transaction-list-page contra-premium-list-page">
         <div className="contra-premium-heading">
           <div className="contra-premium-title">
-            <h2>Bank Deposit / Withdrawal</h2>
+            <h2>Contra Voucher List</h2>
 
             <p>
               Manage bank deposits, withdrawals and
@@ -16690,21 +16327,25 @@ setTransactionFormMode((prev) => ({
               New Transaction
             </button>
             )}
-            <button
+            {contraPermission.export && <button
               type="button"
               className="contra-main-button contra-excel-button"
+              disabled={contraExporting}
+              onClick={() => exportContraList(exportContraToExcel)}
             >
               <FileSpreadsheet size={16} />
               Export Excel
-            </button>
+            </button>}
 
-            <button
+            {contraPermission.export && <button
               type="button"
               className="contra-main-button contra-pdf-button"
+              disabled={contraExporting}
+              onClick={() => exportContraList(exportContraToPdf)}
             >
               <FileText size={16} />
               Export PDF
-            </button>
+            </button>}
 
             <button
               type="button"
@@ -17007,6 +16648,8 @@ setTransactionFormMode((prev) => ({
               />
             </div>
 
+            {statusFilter("contra-filter-field", contraDraftFilters.status, handleContraDraftFilterChange)}
+
             <div className="contra-filter-actions">
               <button
                 type="button"
@@ -17179,10 +16822,7 @@ setTransactionFormMode((prev) => ({
                           </td>
 
                           <td>
-                            <span className="contra-status-badge">
-                              <CircleCheck size={12} />
-                              Posted
-                            </span>
+                            {statusBadge(voucherStatus(transaction))}
                           </td>
 
                           <td className="contra-actions-column">
@@ -17207,7 +16847,7 @@ setTransactionFormMode((prev) => ({
                               >
                                 <Eye size={16} />
                               </button>
-{contraPermission.edit && (
+{contraPermission.edit && voucherStatus(transaction) !== "Cancelled" && (
                               <button
                                 type="button"
                                 className="contra-action-button edit"
@@ -17228,7 +16868,7 @@ setTransactionFormMode((prev) => ({
                                 <Pencil size={16} />
                               </button>
 )}
-{contraPermission.delete && (
+{contraPermission.delete && voucherStatus(transaction) !== "Cancelled" && (
                               <button
                                 type="button"
                                 className="contra-action-button delete"
@@ -17409,7 +17049,7 @@ setTransactionFormMode((prev) => ({
 
         <header className="voucher-form-header">
           <div className="voucher-breadcrumb">Transactions <span>/</span> Contra Voucher</div>
-          <div className="voucher-title-row"><h2>Contra Voucher</h2><span className="voucher-new-badge">{editContraId ? "Edit Voucher" : "New Voucher"}</span></div>
+          <div className="voucher-title-row"><h2>Contra Voucher</h2><span className="voucher-new-badge">{isFormReadOnly ? "View Voucher" : editContraId ? "Edit Voucher" : "New Voucher"}</span></div>
           <div className="contra-header-actions">
             <button type="button" className="contra-save-header-btn" onClick={() => runTransactionSave(saveContra)} disabled={transactionSaveBusy}>
               <Save size={14} /> {editContraId ? "Update" : "Save"}
@@ -17554,6 +17194,26 @@ setTransactionFormMode((prev) => ({
               </div>
             </div>
 
+            {[["credit", "From Account", "from"], ["debit", "To Account", "to"]].map(([side, label, direction]) => (
+              <div className="contra-field contra-account-field" key={side}>
+                <label>{label} <span>*</span></label>
+                <PaymentAccountSelect
+                  endpoint="/transaction/contra/accounts"
+                  purpose={contraPurposes(contraFormData.transactionType)[direction]}
+                  name={`${side}Account`}
+                  label={label}
+                  placeholder="Search cash/bank"
+                  code={contraFormData[`${side}AccountCode`]}
+                  accountName={contraFormData[`${side}AccountName`]}
+                  onSelect={(account) => setContraFormData((previous) => ({
+                    ...previous,
+                    [`${side}AccountCode`]: account?.accountCode || "",
+                    [`${side}AccountName`]: account?.accountName || "",
+                  }))}
+                />
+              </div>
+            ))}
+
             <div className="contra-field contra-narration-field">
               <label>Narration</label>
 
@@ -17684,6 +17344,7 @@ setTransactionFormMode((prev) => ({
       collectionVoucherAppliedFilters.collectionType,
       collectionVoucherAppliedFilters.voucherNo,
       collectionVoucherAppliedFilters.minimumAmount,
+      collectionVoucherAppliedFilters.status,
     ].filter((value) =>
       String(value || "").trim()
     ).length;
@@ -17727,12 +17388,11 @@ setTransactionFormMode((prev) => ({
     };
   // Collection Voucher List
   const renderCollectionVoucherList = () => {
-    const today = new Date()
-      .toISOString()
-      .split("T")[0];
+    const today = businessDateIST();
+    const activeCollectionRows = collectionVoucherRows.filter((row) => voucherStatus(row) !== "Cancelled");
 
     const todayVoucherCount =
-      collectionVoucherRows.filter(
+      activeCollectionRows.filter(
         (voucher) =>
           String(
             voucher.collectionDate ||
@@ -17742,7 +17402,7 @@ setTransactionFormMode((prev) => ({
       ).length;
 
     const totalCollectionAmount =
-      filteredCollectionVoucherList.reduce(
+      activeCollectionRows.reduce(
         (total, voucher) =>
           total +
           (Number(
@@ -17755,7 +17415,7 @@ setTransactionFormMode((prev) => ({
       );
 
     const totalCollectedBills =
-      filteredCollectionVoucherList.reduce(
+      activeCollectionRows.reduce(
         (total, voucher) =>
           total +
           (Number(
@@ -17767,10 +17427,10 @@ setTransactionFormMode((prev) => ({
       );
 
     const averageCollectionAmount =
-      filteredCollectionVoucherList.length >
+      activeCollectionRows.length >
         0
         ? totalCollectionAmount /
-        filteredCollectionVoucherList.length
+        activeCollectionRows.length
         : 0;
 
     return (
@@ -17802,21 +17462,8 @@ setTransactionFormMode((prev) => ({
               New Collection Voucher
             </button>
             )}
-            <button
-              type="button"
-              className="collection-voucher-main-button collection-voucher-excel-button"
-            >
-              <FileSpreadsheet size={16} />
-              Export Excel
-            </button>
-
-            <button
-              type="button"
-              className="collection-voucher-main-button collection-voucher-pdf-button"
-            >
-              <FileText size={16} />
-              Export PDF
-            </button>
+            {collectionVoucherPermission.export && exportButtons("Collection", "/transaction/collection-voucher/list", { search: collectionVoucherSearchDebounced, ...collectionVoucherAppliedFilters },
+              "collection-voucher-main-button collection-voucher-excel-button", "collection-voucher-main-button collection-voucher-pdf-button", 16)}
 
             <button
               type="button"
@@ -18113,6 +17760,8 @@ setTransactionFormMode((prev) => ({
               />
             </div>
 
+            {statusFilter("collection-voucher-filter-field", collectionVoucherDraftFilters.status, handleCollectionVoucherFilterChange)}
+
             <div className="collection-voucher-filter-actions">
               <button
                 type="button"
@@ -18278,10 +17927,7 @@ setTransactionFormMode((prev) => ({
                             </td>
 
                             <td>
-                              <span className="collection-voucher-status-badge">
-                                <CircleCheck size={12} />
-                                Posted
-                              </span>
+                              {statusBadge(collectionStatus(voucher))}
                             </td>
 
                             <td className="collection-voucher-actions-column">
@@ -18307,7 +17953,7 @@ setTransactionFormMode((prev) => ({
                                 >
                                   <Eye size={16} />
                                 </button>
-{collectionVoucherPermission.edit && (
+{collectionVoucherPermission.edit && voucherStatus(voucher) !== "Cancelled" && (
                                 <button
                                   type="button"
                                   className="collection-voucher-action-button edit"
@@ -18329,7 +17975,7 @@ setTransactionFormMode((prev) => ({
                                   <Pencil size={16} />
                                 </button>
 )}
-{collectionVoucherPermission.delete && (
+{collectionVoucherPermission.delete && voucherStatus(voucher) !== "Cancelled" && (
                                 <button
                                   type="button"
                                   className="collection-voucher-action-button delete"
@@ -18555,10 +18201,7 @@ setTransactionFormMode((prev) => ({
             type="text"
             name="billNo"
             value={receiptFormData.billNo}
-            onChange={handleReceiptInput}
-            onKeyDown={handleReceiptBillKeyDown}
-            placeholder="Enter Bill No and press Enter"
-            autoComplete="off"
+            readOnly
           />
         </div>
 
@@ -18581,7 +18224,7 @@ setTransactionFormMode((prev) => ({
             onChange={handleReceiptInput}
           >
             <option value="">Select Salesman</option>
-            {receiptFormData.salesman && !salesmen.some((s) =>
+            {receiptFormData.salesman && !collectionLookups.salesmen.some((s) =>
               String(s.name || s.salesmanName || s.code || "").trim().toLowerCase() ===
               String(receiptFormData.salesman).trim().toLowerCase()
             ) && (
@@ -18589,7 +18232,7 @@ setTransactionFormMode((prev) => ({
                 {receiptFormData.salesman}
               </option>
             )}
-            {salesmen.map((s, i) => (
+            {collectionLookups.salesmen.map((s, i) => (
               <option key={i} value={s.name || s.salesmanName || s.code}>
                 {s.name || s.salesmanName || s.code}
               </option>
@@ -18614,13 +18257,50 @@ setTransactionFormMode((prev) => ({
           </select>
         </div>
 
+        {receiptFormData.bankCash && receiptFormData.bankCash !== "Cash" && <div className="labeled-input">
+          <label>Payment Mode</label>
+          <select name="receiptMode" value={receiptFormData.receiptMode || ""} onChange={handleReceiptInput}>
+            <option value="">Select Payment Mode</option>
+            {["Cheque", "UPI", "NEFT", "RTGS", "IMPS", "Bank Transfer", "Debit/Credit Card", "Other"].map((mode) => (
+              <option key={mode} value={mode}>{mode}</option>
+            ))}
+          </select>
+        </div>}
+
+        {receiptFormData.bankCash && receiptFormData.receiptMode && !/^(cash|cheque)$/i.test(receiptFormData.receiptMode) && <div className="labeled-input">
+          <label>Transaction Reference</label>
+          <input
+            type="text"
+            name="transactionNo"
+            maxLength={60}
+            autoComplete="off"
+            value={receiptFormData.transactionNo || ""}
+            onChange={handleReceiptInput}
+            placeholder={/card/i.test(receiptFormData.receiptMode) ? "Approval / slip no (never the card number)" : "UTR / transaction no"}
+          />
+        </div>}
+
         <div className="labeled-input">
           <label>Receipt Amount</label>
           <input
             type="number"
+            min="0"
+            step="0.01"
             name="receiptAmount"
             value={receiptFormData.receiptAmount}
-            onChange={handleReceiptInput}
+            onChange={(event) => handleCollectionReceiptAmount(event.target.value)}
+          />
+        </div>
+
+        <div className="labeled-input">
+          <label>Discount</label>
+          <input
+            type="number"
+            min="0"
+            step="0.01"
+            name="collectionReceiptDiscount"
+            value={receiptItems[0]?.discAmount || ""}
+            onChange={(event) => handleCollectionReceiptDiscount(event.target.value)}
           />
         </div>
 
@@ -18631,7 +18311,7 @@ setTransactionFormMode((prev) => ({
             name="chequeNo"
             value={receiptFormData.chequeNo}
             onChange={handleReceiptInput}
-            disabled={receiptFormData.bankCash === "Cash"}
+            disabled={receiptFormData.receiptMode !== "Cheque"}
           />
         </div>
 
@@ -18642,7 +18322,7 @@ setTransactionFormMode((prev) => ({
             name="chequeDate"
             value={receiptFormData.chequeDate}
             onChange={handleReceiptInput}
-            disabled={receiptFormData.bankCash === "Cash"}
+            disabled={receiptFormData.receiptMode !== "Cheque"}
           />
         </div>
         <div className="labeled-input">
@@ -18651,7 +18331,7 @@ setTransactionFormMode((prev) => ({
             name="drawerBank"
             value={receiptFormData.drawerBank}
             onChange={handleReceiptInput}
-            disabled={receiptFormData.bankCash === "Cash"}
+            disabled={receiptFormData.receiptMode !== "Cheque"}
           >
             <option value="">Select Customer Bank</option>
             {filteredCustomerBanks.map((bank, i) => (
@@ -18674,8 +18354,8 @@ setTransactionFormMode((prev) => ({
       </div>
 
       <div className="collection-receipt-actions">
-        <button className="btn-save" onClick={saveReceipt}>
-          Save Receipt
+        <button type="button" className="btn-save" onClick={() => runTransactionSave(saveReceipt)} disabled={transactionSaveBusy}>
+          {transactionSaveBusy ? "Saving..." : "Save Receipt"}
         </button>
 
         <button
@@ -18702,13 +18382,15 @@ setTransactionFormMode((prev) => ({
       });
 
     const allBillsSelected = billItems.length > 0 && billItems.every((item) => item.selected);
+    const collectionWithoutReceipt = selectedBills.filter((item) => !item.receiptMode).reduce((sum, item) => sum + (Number(item.collectionAmt) || 0), 0);
+    const onlineCollection = Math.max(totalCollectionAmount - totalCashCollection - totalChequeCollection - collectionWithoutReceipt, 0);
 
     return (
       <>
         <div className="master-section collection-voucher-section voucher-design voucher-collection" data-erp-editable-form="collection-voucher">
           <header className="voucher-form-header">
           <div className="voucher-breadcrumb">Transactions <span>/</span> Collection Voucher</div>
-          <div className="voucher-title-row"><h2>Collection Voucher</h2><span className="voucher-new-badge">{editCollectionVoucherId ? "Edit" : "New"}</span></div>
+          <div className="voucher-title-row"><h2>Collection Voucher</h2><span className="voucher-new-badge">{isFormReadOnly ? "View" : editCollectionVoucherId ? "Edit" : "New"}</span></div>
           <div className="voucher-footer-actions">
             <button
               type="button" className="voucher-primary-button"
@@ -18730,6 +18412,11 @@ setTransactionFormMode((prev) => ({
           </div>
         </header>
           <div className="collection-voucher-card">
+            {!isFormReadOnly && selectedBills.some((item) => !item.receiptId) && (
+              <p className="collection-pending-notice" role="status">
+                {selectedBills.filter((item) => !item.receiptId).length} of {selectedBills.length} selected bill(s) have no receipt. The voucher can be saved, but it stays Pending until each bill has its receipt. Click a bill's Collection amount to enter its receipt.
+              </p>
+            )}
             <section className="voucher-collection-details"><h3>Collection details</h3>
             <div className="collection-voucher-header-grid">
               <div className="collection-field">
@@ -18846,7 +18533,7 @@ setTransactionFormMode((prev) => ({
                             prev.map(item => ({
                               ...item,
                               selected: checked,
-                              collectionAmt: checked ? item.balance : 0
+                              collectionAmt: checked ? collectionAmountOf(item) : 0
                             }))
                           );
                         }}
@@ -18882,7 +18569,7 @@ setTransactionFormMode((prev) => ({
                               setBillItems(prev =>
                                 prev.map(bill =>
                                   bill.id === item.id
-                                    ? { ...bill, selected: newSelected, collectionAmt: newSelected ? bill.balance : 0 }
+                                    ? { ...bill, selected: newSelected, collectionAmt: newSelected ? collectionAmountOf(bill) : 0 }
                                     : bill
                                 )
                               );
@@ -18913,14 +18600,14 @@ setTransactionFormMode((prev) => ({
                           <input
                             type="number"
                             className="table-input"
+                            aria-label={`Discount for bill ${item.billNo}`}
                             value={item.discount ?? ""}
-                            onChange={(e) =>
-                              updateBillItem(
-                                item.id,
-                                "discount",
-                                Number(e.target.value) || 0
-                              )
-                            }
+                            readOnly={Boolean(item.receiptId)}
+                            onChange={(e) => {
+                              const discount = Math.min(Math.max(Number(e.target.value) || 0, 0), Number(item.balance) || 0);
+                              updateBillItem(item.id, "discount", discount);
+                              if (item.selected) updateBillItem(item.id, "collectionAmt", collectionAmountOf({ ...item, discount }));
+                            }}
                             step="0.01"
                             placeholder="0.00"
                             style={{ width: '80px' }}
@@ -18933,6 +18620,7 @@ setTransactionFormMode((prev) => ({
                             type="text"
                             className="table-input"
                             value={item.recSeries || ""}
+                            readOnly={Boolean(item.receiptId)}
                             onChange={(e) =>
                               updateBillItem(item.id, "recSeries", e.target.value)
                             }
@@ -18945,6 +18633,7 @@ setTransactionFormMode((prev) => ({
                             type="text"
                             className="table-input"
                             value={item.recVNo || ""}
+                            readOnly={Boolean(item.receiptId)}
                             onChange={(e) =>
                               updateBillItem(item.id, "recVNo", e.target.value)
                             }
@@ -18970,6 +18659,12 @@ setTransactionFormMode((prev) => ({
               </span>
               <span>
                 Cheque <b>₹{formatAmt(totalChequeCollection)}</b>
+              </span>
+              <span>
+                Online <b>₹{formatAmt(onlineCollection)}</b>
+              </span>
+              <span>
+                Without receipt <b>₹{formatAmt(collectionWithoutReceipt)}</b>
               </span>
               <span>
                 Selected bills <b>{selectedBills.length}</b>
@@ -19070,7 +18765,7 @@ setTransactionFormMode((prev) => ({
         }
       }}
     >
-      {openingBillsError && ['Receipt', 'Payment'].includes(activeTransaction) && <div role="alert" style={{ color: '#b91c1c', padding: 12 }}>{openingBillsError} <button type="button" onClick={loadOpeningBills}>Retry loading opening balances</button></div>}
+      {openingBillsError && activeTransaction === 'Receipt' && <div role="alert" style={{ color: '#b91c1c', padding: 12 }}>{openingBillsError} <button type="button" onClick={loadOpeningBills}>Retry loading opening balances</button></div>}
       {isFormReadOnly && (
         <div className="project-read-only-banner" role="status">
           <Eye size={15} />

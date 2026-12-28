@@ -8,11 +8,19 @@ const start = source.indexOf("  const handleSubMenuClick = async (item) => {");
 const end = source.indexOf("  // Replace the handlePlusClick", start);
 assert.ok(start >= 0 && end > start);
 const handler = source.slice(start, end);
+const previewStart = source.indexOf("const FEATURE_PREVIEW_MENU = Object.freeze({");
+const previewSetStart = source.indexOf("const FEATURE_PREVIEW_LIST_ITEMS = new Set([", previewStart);
+const previewEnd = source.indexOf("]);", previewSetStart) + 3;
+assert.ok(previewStart >= 0 && previewSetStart > previewStart && previewEnd > previewSetStart);
+// The real menu map, so an item wrongly routed to a preview still fails here.
+const previewMenu = vm.runInNewContext(`${source.slice(previewStart, previewEnd)}
+({ FEATURE_PREVIEW_MENU, FEATURE_PREVIEW_LIST_ITEMS });`);
 
 async function navigate(item, initial = {}) {
   const state = { ...initial, listLoads: 0, draftSaves: 0 };
   const context = new Proxy({
     ...state,
+    ...previewMenu,
     unfinishedSettleLoad: { current: initial.unfinished ?? false },
     refreshPermissions: async () => {},
     saveInvoiceDraft: () => { state.draftSaves++; },

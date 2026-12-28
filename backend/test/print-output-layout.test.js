@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { calculatePrintLoadTotal } from "../printLoadData.js";
+import { nearestWholeRupee, roundMoney } from "../../shared/moneyRounding.js";
 
 const dashboardSource = readFileSync(new URL("../../src/Dashboard.jsx", import.meta.url), "utf8");
 
@@ -10,14 +11,16 @@ const amountStart = dashboardSource.indexOf("const resolveSalesInvoicePrintNetAm
 const amountEnd = dashboardSource.indexOf("\n};", amountStart) + 3;
 assert.ok(amountStart >= 0 && amountEnd > amountStart);
 const resolveSalesInvoicePrintNetAmount = runInNewContext(
-  `${dashboardSource.slice(amountStart, amountEnd)}\nresolveSalesInvoicePrintNetAmount`
+  `${dashboardSource.slice(amountStart, amountEnd)}\nresolveSalesInvoicePrintNetAmount`,
+  { nearestWholeRupee, roundMoney }
 );
 
 const originalAmountStart = dashboardSource.indexOf("const resolveSalesInvoicePrintOriginalNetAmount =");
 const originalAmountEnd = dashboardSource.indexOf("\n};", originalAmountStart) + 3;
 assert.ok(originalAmountStart >= 0 && originalAmountEnd > originalAmountStart);
 const resolveSalesInvoicePrintOriginalNetAmount = runInNewContext(
-  `${dashboardSource.slice(originalAmountStart, originalAmountEnd)}\nresolveSalesInvoicePrintOriginalNetAmount`
+  `${dashboardSource.slice(originalAmountStart, originalAmountEnd)}\nresolveSalesInvoicePrintOriginalNetAmount`,
+  { nearestWholeRupee, roundMoney }
 );
 
 const roundingAmountStart = dashboardSource.indexOf("const resolveSalesInvoicePrintRoundingAmount =");
@@ -50,11 +53,11 @@ test("sales invoice print uses saved payable or the Sales screen rounding rule",
   assert.equal(resolveSalesInvoicePrintNetAmount({
     savedNetAmount: 472.5,
     calculatedNetAmount: 472.5,
-  }), 472.5);
+  }), 473);
   assert.equal(resolveSalesInvoicePrintNetAmount({
     savedNetAmount: 1000.49,
     calculatedNetAmount: 1000.49,
-  }), 1000.49);
+  }), 1000);
   assert.equal(resolveSalesInvoicePrintNetAmount({
     savedNetAmount: null,
     calculatedNetAmount: 1200.49,
@@ -67,7 +70,7 @@ test("sales invoice print uses saved payable or the Sales screen rounding rule",
     savedNetAmount: null,
     calculatedNetAmount: 1200.49,
     creditNoteAmount: 100.25,
-  }), 1100.24);
+  }), 1100);
   assert.equal(resolveSalesInvoicePrintOriginalNetAmount({
     savedOriginalNetAmount: null,
     calculatedNetAmount: 1200.49,
@@ -76,11 +79,17 @@ test("sales invoice print uses saved payable or the Sales screen rounding rule",
     savedOriginalNetAmount: null,
     calculatedNetAmount: 1200.49,
     creditNoteAmount: 100.25,
-  }), 1200.49);
+  }), 1200);
+  // Bills saved with paise before whole-rupee saving still print whole.
+  assert.equal(resolveSalesInvoicePrintNetAmount({
+    savedNetAmount: 371.3,
+    calculatedNetAmount: 556.95,
+    creditNoteAmount: 185.65,
+  }), 371);
   assert.equal(resolveSalesInvoicePrintOriginalNetAmount({
     savedOriginalNetAmount: 472.5,
     calculatedNetAmount: 472.5,
-  }), 472.5);
+  }), 473);
   assert.equal(resolveSalesInvoicePrintRoundingAmount({
     calculatedNetAmount: 472.5,
     payableAmount: 473,

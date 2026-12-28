@@ -5,11 +5,16 @@ const counterSchema = new mongoose.Schema({
   distributorId: { type: String, required: true }, firmId: { type: String, required: true },
   financialYear: { type: String, required: true }, documentType: { type: String, required: true },
   series: { type: String, default: "" }, value: { type: Number, default: 0 },
+  typedNumbers: { type: Number },
 }, { timestamps: true, collection: "Sys_DocumentCounter" });
 counterSchema.index({ distributorId: 1, firmId: 1, financialYear: 1, documentType: 1, series: 1 }, { unique: true });
 const DocumentCounter = mongoose.models.Sys_DocumentCounter || mongoose.model("Sys_DocumentCounter", counterSchema);
 const documentCounterFilter = ({ distributorId, firmId, documentType, series = "", documentDate }) =>
   ({ distributorId, firmId, financialYear: financialYearFor(documentDate), documentType, series });
+
+// Reads the counter without moving it.
+export const lastIssuedNumber = async (options) =>
+  Number((await DocumentCounter.findOne(documentCounterFilter(options)).select({ value: 1 }).lean())?.value || 0);
 
 export const nextDocumentNumber = async ({ distributorId, firmId, documentType, series = "", documentDate, session, minimumValue = 0, transactionValues }) => {
   const counterFilter = documentCounterFilter({ distributorId, firmId, documentType, series, documentDate });
@@ -44,6 +49,12 @@ export const nextDocumentNumber = async ({ distributorId, firmId, documentType, 
   knownValues?.set(counterKey, counter.value);
   return counter.value;
 };
+
+// Makes vouchers with typed numbers and new automatic numbers of one series wait
+// for each other inside their transactions. The counter's value does not move.
+export const lockDocumentCounter = ({ minimumValue = 0, session, ...options }) => DocumentCounter.updateOne(
+  documentCounterFilter(options), { $inc: { typedNumbers: 1 }, $setOnInsert: { value: Number(minimumValue || 0) } }, { upsert: true, session },
+);
 
 export async function reserveDocumentNumberRange(options, count) {
   const { session } = options;

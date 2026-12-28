@@ -32,5 +32,5 @@ test("sales bill payable rounds at fifty paise to whole rupees", () => {
   for (const [value, expected] of [[1250.49, 1250], [1250.50, 1251], [1250.60, 1251]]) {
     assert.deepEqual(totals(roundPaise, { originalNet: value, creditNote: 0 }), { invoiceNetBeforeCreditNote: expected, invoiceNetPayable: expected });
   }
-  assert.deepEqual(totals(roundPaise, { originalNet: 1250.49, creditNote: 0.51 }), { invoiceNetBeforeCreditNote: 1250.49, invoiceNetPayable: 1249.98 });
+  assert.deepEqual(totals(roundPaise, { originalNet: 1250.49, creditNote: 0.51 }), { invoiceNetBeforeCreditNote: 1250.51, invoiceNetPayable: 1250 });
 });

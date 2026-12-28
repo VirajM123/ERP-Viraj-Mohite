@@ -143,7 +143,9 @@ test("Batch 5 dashboard navigation preserves unsaved exit protection", async () 
 
 test("Batch 5 preview source retains working GRN edit and reorder summaries", async () => {
   const preview = await readFile(path.join(root, "src/features/uiPreview/FeaturePreview.jsx"), "utf8");
-  assert.match(preview, /const openEdit=\(index\)=>/);
-  assert.match(preview, /onView=\{openApproval\} onEdit=\{openEdit\}/);
-  assert.match(preview, /\{label:"Reorder Formula",value:"Not defined"\}/);
+  assert.match(preview, /const openRecord = async \(record, edit = false\) =>/);
+  assert.match(preview, /canEditRow=\{\(index\) => visibleRecords\[index\]\?\.status === "Draft"\}/);
+  assert.match(preview, /\/stock\/reorder/);
+  assert.match(preview, /reorderLevel/);
+  assert.doesNotMatch(preview, /All quantities and rates are illustrative/);
 });

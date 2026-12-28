@@ -15,6 +15,8 @@ assert.ok(lockStart >= 0 && lockEnd > lockStart && updateStart >= 0 && updateEnd
 test("editing a bill locks other actions but permits a receipt for its updated balance", async () => {
   const original = { billAmount: 100, originalBillAmount: 100, receiptAmount: 0, pending: "N", adjust: "N", cancel: "N", status: "Pending" };
   const context = {
+    dirtyMarks: 0,
+    markDashboardFormDirty: () => { context.dirtyMarks++; },
     isFormReadOnly: false,
     settleLoadItems: [original], settleAdjustRowIndex: 0, updatedBillAmount: 90, updatedBillType: "Credit",
     receiptFormData: { ourBankAccount: "cash", receiptAmount: 90 },
@@ -37,6 +39,7 @@ test("editing a bill locks other actions but permits a receipt for its updated b
   context.settleLoadItems = [context.edited];
   context.currentReceiptItem = { index: 0, item: context.edited };
   await vm.runInNewContext(`${source.slice(receiptStart, receiptEnd)}\nhandleReceiptSubmit();`, context);
+  assert.ok(context.dirtyMarks > 0);
   assert.equal(context.result[0].receiptAmount, 90);
   assert.equal(context.result[0].pendingAmount, 0);
   assert.equal(context.finalized(context.result[0], { allowBillEdit: true }), true);

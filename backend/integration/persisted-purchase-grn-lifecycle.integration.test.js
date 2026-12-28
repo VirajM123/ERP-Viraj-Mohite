@@ -64,6 +64,17 @@ async function startFixture(t, { name, scope, purchaseOrderEnabled, grnEnabled }
   await mongoose.connect(mongoUri);
   mongoConnected = true;
   const db = mongoose.connection.db;
+  await db.collection("Acc_ChartOfAccounts").insertOne({
+    ...scope,
+    accountCode: "ROUND_OFF",
+    accountName: "Round Off",
+    accountType: "EXPENSE",
+    normalSide: "DEBIT",
+    cashBankType: "NONE",
+    taxControlType: "NONE",
+    postingRole: "ROUND_OFF",
+    isActive: true,
+  });
   const { insertedId: supplierId } = await db.collection("Mas_OtherAccount").insertOne({
     ...scope,
     accountCode: "SUP-1",

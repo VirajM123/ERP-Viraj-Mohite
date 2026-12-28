@@ -32,7 +32,7 @@ const sources = {
   CRN: { collection: 'T_CreditNote_Header', series: 'CreditNoteSeries', no: 'CreditNoteNo', date: 'VDate', amount: 'NetAmount', party: 'PartyCode', sourceType: 'CREDIT_NOTE', side: 'Cr' },
   DRN: { collection: 'T_DebitNote_Header', series: 'DebitNoteSeries', no: 'DebitNoteNo', date: 'VDate', amount: 'NetAmount', party: 'SupplierCode', sourceType: 'DEBIT_NOTE', side: 'Dr' },
   REC: { collection: 'T_Receipt', series: 'billSeries', no: 'rno', date: 'receiptDate', amount: 'receiptAmount', party: 'partyId', sourceType: 'RECEIPT', side: 'Cr' },
-  PAY: { collection: 'T_Payment', series: null, no: 'vNo', date: 'vDate', amount: 'amount', party: 'partyCode', sourceType: 'PAYMENT', side: 'Dr' },
+  PAY: { collection: 'T_Payment', series: 'vSeries', no: 'vNo', date: 'vDate', amount: 'amount', party: 'partyCode', sourceType: 'PAYMENT', side: 'Dr' },
   JOU: { collection: 'T_JournalVoucher', series: null, no: 'vNo', date: 'vDate', sourceType: 'JOURNAL_VOUCHER' },
 };
 
@@ -48,7 +48,8 @@ export async function lookupOpeningSource(req, row, session) {
   if (!number) throw fail('Enter a transaction number.');
   const filter = openingTenant(req, {
     [config.no]: { $in: [number, ...(Number.isFinite(Number(number)) ? [Number(number)] : [])] },
-    ...(config.series ? { [config.series]: series || { $in: ['', null] } } : {}),
+    ...(row.transactionType === 'REC' && series ? { $or: [{ receiptSeries: series }, { billSeries: series }] }
+      : config.series ? { [config.series]: series || { $in: ['', null] } } : {}),
     isActive: { $ne: false }, IsBillCancelled: { $ne: true }, status: { $ne: 'REVERSED' },
   });
   const accountCode = text(row.accountCode || req.body?.accountCode || req.query?.accountCode);
@@ -56,8 +57,18 @@ export async function lookupOpeningSource(req, row, session) {
   const account = await mongoose.models.Mas_Account.findOne(openingTenant(req, { accountCode })).session(session || null).lean();
   if (config.party) filter[config.party] = { $in: [accountCode, ...(account ? [String(account._id)] : [])] };
   else filter['lines.accountCode'] = accountCode;
-  const matches = await mongoose.connection.collection(config.collection).find(filter, { session }).limit(2).toArray();
-  if (matches.length > 1) throw fail('Multiple transactions match this reference. Resolve the duplicate reference before using it.', 409);
+  let matches = await mongoose.connection.collection(config.collection).find(filter, { session }).limit(20).toArray();
+  if (matches.length > 1) {
+    // Numbers restart each financial year: the linked document, or else the
+    // entered date, decides which year is meant. It is never guessed.
+    const linked = matches.filter(item => String(item._id) === text(row.sourceId));
+    const dated = matches.filter(item => text(item[config.date]).slice(0, 10) === text(row.date));
+    const dates = [...new Set(matches.map(item => text(item[config.date]).slice(0, 10)).filter(Boolean))].sort();
+    if (linked.length === 1) matches = linked;
+    else if (dated.length === 1) matches = dated;
+    else if (dates.length === matches.length) throw fail(`This number is used on ${dates.join(', ')}. Enter the date of the one you need, then load it again.`, 409);
+    else throw fail('Multiple transactions match this reference. Resolve the duplicate reference before using it.', 409);
+  }
   if (!matches.length) return null;
   const document = matches[0];
   const journal = await Journal.findOne(openingTenant(req, { sourceType: config.sourceType, sourceId: String(document._id), status: 'POSTED', reversalOf: null })).session(session || null).lean();

@@ -1,5 +1,5 @@
 export default [
-  { ignores: ["dist/**", "node_modules/**", "backend/node_modules/**"] },
+  { ignores: ["dist/**", "node_modules/**", "backend/node_modules/**", "audit/**", "output/**", "erp-recovery/**", "ERP_PRODUCTION_PERFORMANCE_AUDIT/**", "ERP_REPORT_ACCURACY_AUDIT/**", ".browser-check-temp/**", ".cancel-nav-build/**", "tools/**"] },
   {
     files: ["src/**/*.{js,jsx}", "*.js"],
     languageOptions: {
