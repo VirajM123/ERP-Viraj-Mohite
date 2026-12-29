@@ -347,7 +347,7 @@ test("historical desktop credit notes do not reapply live sales-bill validation"
 test("zero-value historical sales remain editable without creating an invalid journal", () => {
   const server = fs.readFileSync(new URL("../server.js", import.meta.url), "utf8");
   assert.match(server, /const isZeroValueSalesEdit =/);
-  assert.match(server, /if \(!isZeroValueSalesEdit\) \{\s*await postBalancedJournal/);
+  assert.match(server, /if \(!isZeroValueSalesEdit\) \{(?:(?!\n    \})[\s\S])*?await postBalancedJournal/);
 });
 
 test("only desktop sales may retain zero-quantity historical items", () => {

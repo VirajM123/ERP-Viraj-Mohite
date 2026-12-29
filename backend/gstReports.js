@@ -157,13 +157,13 @@ Object.keys(GSTR1_COLUMNS).forEach((name) => {
   GSTR1_COLUMNS[name] = GSTR1_COLUMNS[name].map((entry) => Array.isArray(entry) ? gstr1Column(...entry) : entry);
 });
 
+// Made once: building it for every invoice took most of the time of a large return.
+const GSTR_DATE = new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
 const formatGstrDate = (value) => {
   const source = text(value).slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(source)) return text(value);
   const [year, month, day] = source.split("-").map(Number);
-  return new Date(Date.UTC(year, month - 1, day)).toLocaleDateString("en-GB", {
-    day: "2-digit", month: "short", year: "numeric", timeZone: "UTC",
-  }).replace(/ /g, "-");
+  return GSTR_DATE.format(new Date(Date.UTC(year, month - 1, day))).replace(/ /g, "-");
 };
 
 const itemQty = (item) => number(itemValue(item, "TotalQty", "totalQty"))

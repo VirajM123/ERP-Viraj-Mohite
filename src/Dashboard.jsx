@@ -44,6 +44,7 @@ import {
 } from "./SecuritySetup";
 import { ACCOUNT_STATES } from "./data/accountStates";
 import { API_URL } from "./api/config";
+import { SALES_REPORTS } from "../shared/salesReportDefinitions.js";
 
 const dashLogo = "/TotalSolution.ico";
 
@@ -1359,7 +1360,6 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
 
   const [selectedReport, setSelectedReport] =
     useState(null);
-  const [reportPickerCollapsed, setReportPickerCollapsed] = useState(false);
 
   /* ===== My Reports page states (merged from old Dashboard) ===== */
   const [showMyReports, setShowMyReports] =
@@ -1630,6 +1630,31 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     setExpandedReportCategory(category);
   };
 
+  // Every way into a report (Reports menu, report list, search) comes through here,
+  // so an entry with unsaved changes is never closed without asking.
+  const openReport = (reportName) => {
+    const open = () => handleReportClick(reportName);
+    // These names have their own screens, which already ask.
+    if (FEATURE_PREVIEW_MENU[reportName]) { open(); return; }
+    const saving = invoiceSaving || invoiceSaveInFlightRef.current || dashboardSaveBusy;
+    if ((openFormFor || featurePreviewKey) && (dashboardFormDirty || saving)) {
+      requestDashboardFormExit(async () => {
+        if (openFormFor === "Billing" || openFormFor === "Quotation") {
+          await (isSettleAdjustMode ? closeSettleAdjustInvoice() : closeForm());
+        }
+        open();
+      }, saving);
+      return;
+    }
+    leaveTransactionEntry(open);
+  };
+
+  // Reports opens on Party Wise Sales, or on the first Sales Report this user may see.
+  const openReportWorkspace = () => {
+    const permitted = SALES_REPORTS.find((report) => hasPermission("REPORTS", report.permission, "view"));
+    openReport((permitted || SALES_REPORTS[0]).title);
+  };
+
   const openFeaturePreview = (item, view) => {
     const menuKey = FEATURE_PREVIEW_MENU[item];
     if (!menuKey) return;
@@ -1692,41 +1717,10 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
     const report = allReportItems.find((item) => item.name === reportName);
     if (report) setReportCategoryFilter(getReportCatalogCategory(report));
     setSelectedReport(reportName);
-    setReportPickerCollapsed(true);
     setActiveSubMenu(reportName);
     setOpenFormFor("Report");
     setShowDashboard(false);
     setShowMyReports(true);
-
-    setShowSalesList(false);
-    setShowPurchaseList(false);
-    setShowCreditNoteList(false);
-    setShowDebitNoteList(false);
-    setShowCreateLoadList(false);
-    setShowSettleLoadList(false);
-    setShowPrintPreview(false);
-  };
-
-  /* =========================================================
-    MY REPORTS NAVIGATION (merged from old Dashboard)
-    ========================================================= */
-
-  const openMyReportsPage = () => {
-    setSidebarCollapsed(true);
-    setExpandedNavMenu(null);
-    setActiveMenu("reports");
-    setActiveSubMenu("My Reports");
-
-    setSelectedReport("Party Wise Sales Report");
-    setReportPickerCollapsed(true);
-    setOpenFormFor("Report");
-    setExpandedReportCategory(null);
-
-    setShowMyReports(true);
-    setShowDashboard(false);
-
-    setReportSearchText("");
-    setReportCategoryFilter("sales");
 
     setShowSalesList(false);
     setShowPurchaseList(false);
@@ -1853,36 +1847,6 @@ const debitNotePermission = usePermission("VOUCHERS", "DEBIT_NOTE");
   const quickAccessReports = allReportItems.filter((report) =>
     favoriteReports.includes(report.name)
   );
-
-  const activeReportCatalogCategory =
-    reportCatalogCategories.find(
-      (category) => category.id === reportCategoryFilter
-    ) || reportCatalogCategories[0];
-
-  const ActiveReportCatalogIcon =
-    activeReportCatalogCategory.icon;
-
-  const reportCatalogSearch =
-    normalizeReportText(reportSearchText);
-
-  const visibleReportCatalogItems =
-    allReportItems.filter((report) => {
-      const belongsToSelectedCategory =
-        getReportCatalogCategory(report) ===
-        activeReportCatalogCategory.id;
-
-      if (!belongsToSelectedCategory) {
-        return false;
-      }
-
-      if (!reportCatalogSearch) {
-        return true;
-      }
-
-      return normalizeReportText(
-        `${report.name} ${report.description}`
-      ).includes(reportCatalogSearch);
-    });
 
   /* =========================================================
   LOAD TRANSFER STATES
@@ -48535,6 +48499,7 @@ else if (item === 'Import Data From Desktop') {
     setOtherAccountForm({
       accountCode: account.accountCode || "",
       accountName: account.accountName || "",
+      openingDate: account.openingDate || "",
       accountGroup: account.accountGroup || "INCOMES DIRECT",
       defaultPaymentMode: account.defaultPaymentMode || "",
       bankAccountNo: account.bankAccountNo || "",
@@ -63541,12 +63506,18 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       return;
                     }
 
+                    if (key === "reports") {
+                      const reportOpen = activeMenu === "reports" && selectedReport && openFormFor === "Report";
+                      if (!reportOpen) openReportWorkspace();
+                      // Stay open so another report can be chosen; it closes when the mouse leaves.
+                      setExpandedNavMenu("reports");
+                      return;
+                    }
+
                     handleMenuClick(key);
 
-                    if (key !== "reports") {
-                      setExpandedReportCategory(null);
-                      setSelectedReport(null);
-                    }
+                    setExpandedReportCategory(null);
+                    setSelectedReport(null);
                   }}
                 >
                   <span className="nav-icon">{React.createElement(sidebarIconComponents[key] || LayoutDashboard, { size: 23, strokeWidth: 2 })}</span>
@@ -63612,7 +63583,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                                         }`}
                                       onClick={(event) => {
                                         event.stopPropagation();
-                                        handleReportClick(reportName);
+                                        openReport(reportName);
                                       }}
                                     >
                                       <span className="report-subreport-dot" />
@@ -63786,7 +63757,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                 <Search size={21} aria-hidden="true" />
                 <input ref={headerSearchRef} type="search" value={headerSearch} onChange={(event) => setHeaderSearch(event.target.value)} placeholder="Search anything... (e.g. product, party, invoice...)" aria-label="Search modules" />
                 <span className="dashboard-search-shortcut" aria-hidden="true">Ctrl + K</span>
-                {headerSearch.trim() && <div className="dashboard-search-results" role="listbox">{Object.entries(menuItems).flatMap(([key, menu]) => menu.items.map((item) => ({ key, item }))).filter(({ item }) => item.toLowerCase().includes(headerSearch.trim().toLowerCase())).slice(0, 8).map(({ key, item }) => <button type="button" key={`${key}-${item}`} onClick={() => { setHeaderSearch(""); if (FEATURE_PREVIEW_MENU[item]) { requestFeaturePreview(item, FEATURE_PREVIEW_LIST_ITEMS.has(item) ? "list" : "report"); return; } setShowDashboard(false); if (key === "transactions") { navigateTransaction(item); } else { setActiveMenu(key); handlePlusClick(item); } }}>{item}</button>)}</div>}
+                {headerSearch.trim() && <div className="dashboard-search-results" role="listbox">{Object.entries(menuItems).flatMap(([key, menu]) => (key === "reports" ? Object.values(reportMenuItems).flat() : menu.items).map((item) => ({ key, item }))).filter(({ item }) => item.toLowerCase().includes(headerSearch.trim().toLowerCase())).slice(0, 8).map(({ key, item }) => <button type="button" key={`${key}-${item}`} onClick={() => { setHeaderSearch(""); if (key === "reports") { openReport(item); return; } if (FEATURE_PREVIEW_MENU[item]) { requestFeaturePreview(item, FEATURE_PREVIEW_LIST_ITEMS.has(item) ? "list" : "report"); return; } setShowDashboard(false); if (key === "transactions") { navigateTransaction(item); } else { setActiveMenu(key); handlePlusClick(item); } }}>{item}</button>)}</div>}
               </div>
             </div>
 
@@ -63851,111 +63822,10 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
               </div>
             )}
             {activeMenu === "reports" &&
-              (showMyReports || selectedReport) && (
+              selectedReport && openFormFor === "Report" && (
                 <main className="report-catalog-page">
-                  {!selectedReport && (
-                    <section
-                    className="report-catalog-categories"
-                    aria-label="Report categories"
-                  >
-                    {reportCatalogCategories.map((category) => {
-                      const isActive =
-                        category.id === activeReportCatalogCategory.id;
-
-                      return (
-                        <button
-                          type="button"
-                          key={category.id}
-                          className={`report-catalog-category ${isActive ? "active" : ""}`}
-                          onClick={() => {
-                            setReportCategoryFilter(category.id);
-                            setReportSearchText("");
-                            setShowReportSearchDropdown(false);
-                            const firstReport = allReportItems.find((report) => getReportCatalogCategory(report) === category.id);
-                            setSelectedReport(firstReport?.name || null);
-                            setReportPickerCollapsed(Boolean(firstReport));
-                            setOpenFormFor(firstReport ? "Report" : null);
-                            setExpandedNavMenu(null);
-                          }}
-                        >
-                          <strong>{category.name}</strong>
-                        </button>
-                      );
-                    })}
-                    </section>
-                  )}
-
-                  <div className={`report-catalog-workspace ${reportPickerCollapsed && selectedReport ? "report-catalog-workspace-expanded" : ""}`}>
-                  {!reportPickerCollapsed && (
-                  <section className="report-catalog-list-card">
-                    <div className="report-catalog-list-header">
-                      <div className="report-catalog-list-title">
-                        <span className="report-catalog-list-icon">
-                          <ActiveReportCatalogIcon size={21} />
-                        </span>
-
-                        <div>
-                          <h2>{activeReportCatalogCategory.name}</h2>
-                          <p>Select a report below to set its export criteria.</p>
-                        </div>
-                      </div>
-
-                      <label className="report-catalog-search">
-                        <Search size={15} />
-                        <input
-                          type="text"
-                          value={reportSearchText}
-                          onChange={(event) =>
-                            setReportSearchText(event.target.value)
-                          }
-                          placeholder={`Search ${activeReportCatalogCategory.name.toLowerCase()}...`}
-                          aria-label={`Search in ${activeReportCatalogCategory.name}`}
-                        />
-                      </label>
-                    </div>
-
-                    {visibleReportCatalogItems.length > 0 ? (
-                      <div className="report-catalog-links">
-                        {visibleReportCatalogItems.map((report) => {
-                          const ReportIcon = report.icon || FileText;
-
-                          return (
-                            <button
-                              type="button"
-                              key={report.name}
-                              className={`report-catalog-link ${selectedReport === report.name ? "active" : ""}`}
-                              onClick={() => handleReportClick(report.name)}
-                              title={report.description}
-                            >
-                              <ReportIcon size={14} />
-                              <span>{report.name}</span>
-                              <ChevronRight size={15} className="report-catalog-link-arrow" />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <div className="report-catalog-empty">
-                        <FileText size={25} />
-                        <strong>
-                          {reportCatalogSearch
-                            ? "No matching reports found"
-                            : "No reports are currently available in this category"}
-                        </strong>
-                        <span>Choose another category or clear the search.</span>
-                      </div>
-                    )}
-
-                    <footer className="report-catalog-footer">
-                      <HelpCircle size={17} />
-                      <span>
-                        Select a category above and click the report you want to export.
-                      </span>
-                    </footer>
-                  </section>
-                  )}
-                  <section className="report-catalog-detail" aria-label="Selected report">
-                    {selectedReport && openFormFor === "Report" ? (
+                  <div className="report-catalog-workspace report-catalog-workspace-expanded">
+                    <section className="report-catalog-detail" aria-label="Selected report">
                       <Report
                         key={selectedReport}
                         selectedReport={selectedReport}
@@ -63963,22 +63833,18 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                         accounts={accounts}
                         products={products}
                         godowns={godowns}
+                        reportMenu={reportMenuItems}
+                        onSelectReport={openReport}
                         onBack={() => {
                           setSelectedReport(null);
-                          setReportPickerCollapsed(false);
                           setOpenFormFor(null);
-                          setActiveSubMenu("My Reports");
-                          setShowMyReports(true);
+                          setActiveMenu(null);
+                          setActiveSubMenu(null);
+                          setShowMyReports(false);
+                          setShowDashboard(true);
                         }}
                       />
-                    ) : (
-                      <div className="report-catalog-detail-empty">
-                        <FileBarChart size={34} />
-                        <h2>Select a report</h2>
-                        <p>Choose a report from the list to set its export criteria.</p>
-                      </div>
-                    )}
-                  </section>
+                    </section>
                   </div>
                 </main>
               )}
@@ -76292,7 +76158,7 @@ IMPORTANT: KEEP OUTSIDE renderVoucherList()
                       <input
                         name="openingDate"
                         type="date"
-                        value={otherAccountForm.openingDate || businessDateIST()}
+                        value={otherAccountForm.openingDate || (editOtherAccountId ? "" : businessDateIST())}
                         onChange={handleOtherAccountInput}
                       />
                     </div>

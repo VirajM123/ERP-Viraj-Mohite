@@ -1,5 +1,7 @@
 import { ensureConnection } from "./server.js";
 import express from "express";
+import createSalesReportsRouter from "./salesReportRoutes.js";
+import createErpReportsRouter from "./erpReports/routes.js";
 
 // Keep the alias order used by getProductDetails and getItemValue below. An
 // empty first alias is significant: the old calculation did not try later keys.
@@ -117,6 +119,11 @@ export const buildProductSalesSummaryPipeline = (match, selectedProductCodes, or
 
 const createProductSalesReportRouter = (securityRouter) => {
   const router = express.Router();
+
+  // Every report in the Sales Reports category, at /api/reports/sales/...
+  router.use("/sales", createSalesReportsRouter(securityRouter));
+  // Every other report, at /api/reports/erp/...
+  router.use("/erp", createErpReportsRouter(securityRouter));
 
   // Models will be imported from server.js
   let Product, SalesHeader, Stock, Account, Area, Salesman;

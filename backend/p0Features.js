@@ -27,6 +27,14 @@ const stockMovementSchema = new mongoose.Schema({
 }, { timestamps: true, collection: "Inv_StockMovement" });
 stockMovementSchema.index({ distributorId: 1, firmId: 1, sourceType: 1, sourceId: 1, productCode: 1, batch: 1, quantityIn: 1, quantityOut: 1 }, { unique: true });
 stockMovementSchema.index({ distributorId: 1, firmId: 1, movementDate: 1, productCode: 1 });
+
+/** What customers owed at the start. A supplier's debit opening is an advance to them, not money due from a customer. */
+async function customerOpenings(req) {
+  const rows = await openingOutstanding(req, 'Dr'); if (!rows.length) return rows;
+  const others = await mongoose.connection.collection("Mas_OtherAccount").distinct("accountCode", { distributorId: req.auth.distributorId, firmId: req.auth.firmId, accountCode: { $in: rows.map(row => row.accountCode) } });
+  const customers = await mongoose.connection.collection("Mas_Account").distinct("accountCode", { distributorId: req.auth.distributorId, firmId: req.auth.firmId, accountCode: { $in: others } });
+  return rows.filter(row => !others.includes(row.accountCode) || customers.includes(row.accountCode));
+}
 export const StockMovement = mongoose.models.Inv_StockMovement || mongoose.model("Inv_StockMovement", stockMovementSchema);
 
 const journalVoucherSchema = new mongoose.Schema({
@@ -204,14 +212,17 @@ export const buildStockMovementReportRows = (movements = [], { fromDate = "", to
   return rows;
 };
 
-export const recordStockMovements = async ({ distributorId, firmId, godown, items, movementDate, sourceType, sourceId, documentNo, direction, userId, session, replaceExisting = false }) => {
+export const recordStockMovements = async ({ distributorId, firmId, godown, items, movementDate, sourceType, sourceId, documentNo, direction, userId, session, replaceExisting = false, adjustmentType = "" }) => {
   const damageSourceType = sourceType + "_DAMAGE_RETURN";
   const isReturn = returnMovementTypes.has(sourceType);
+  // Damage vouchers use the marker that damaged returns already carry. Self Damage (DAMAGE_IN)
+  // takes the goods out of the saleable stock and into the damaged stock, so it is two movements.
+  const damageVoucher = String(adjustmentType || "").toUpperCase(); const isDamageVoucher = damageVoucher.startsWith("DAMAGE_");
   if (replaceExisting) {
     await StockMovement.deleteMany({
       distributorId,
       firmId,
-      sourceType: isReturn ? { $in: [sourceType, damageSourceType] } : sourceType,
+      sourceType: isReturn || isDamageVoucher ? { $in: [sourceType, damageSourceType] } : sourceType,
       sourceId: String(sourceId),
     }).session(session);
   }
@@ -223,13 +234,14 @@ export const recordStockMovements = async ({ distributorId, firmId, godown, item
       ? number(item.salesUnitBasis?.basicQuantity ?? item.qty ?? item.quantity ?? item.Qty)
         + number(item.salesUnitBasis?.freeBasicQuantity ?? item.free ?? item.Free ?? item.freeQty)
       : itemQty(item);
-    const damaged = isReturn && String(item.TRN || item.trn || "").trim().toUpperCase() === "DGR";
+    const damaged = isDamageVoucher || (isReturn && String(item.TRN || item.trn || "").trim().toUpperCase() === "DGR");
     return {
       distributorId, firmId, godown: String(godown || ""), productCode: itemCode(item), productName: itemName(item),
       batch: stockKey?.batchNo ?? itemBatch(item), mrp: stockKey?.mrp ?? itemMrp(item), movementDate: String(movementDate || ""), sourceType: damaged ? damageSourceType : sourceType, sourceId: String(sourceId),
       documentNo: String(documentNo || ""), quantityIn: direction > 0 ? qty : 0, quantityOut: direction < 0 ? qty : 0, userId: String(userId || "system"),
     };
   }).filter((row) => row.productCode && (row.quantityIn > 0 || row.quantityOut > 0));
+  if (damageVoucher === "DAMAGE_IN") rows.push(...rows.map((row) => ({ ...row, sourceType, quantityIn: row.quantityOut, quantityOut: row.quantityIn })));
 
   if (!rows.length) return [];
 
@@ -1514,6 +1526,9 @@ export default function createP0FeaturesRouter(securityRouter) {
     const previousMonthKey = previousMonth.toISOString().slice(0, 7);
     const salesMatch = { ...scope, ...activeSales };
     const numeric = (field) => ({ $convert: { input: field, to: "double", onError: 0, onNull: 0 } });
+    // Quantity x purchase rate of one batch, rounded to the paisa as the stock reports round it.
+    const exact = (field, places) => ({ $round: [{ $convert: { input: { $convert: { input: field, to: "string", onError: "0", onNull: "0" } }, to: "decimal", onError: 0, onNull: 0 } }, places] });
+    const batchValue = { $let: { vars: { units: { $multiply: [exact("$Qty", 4), exact("$PRate", 6), 100] } }, in: { $toDouble: { $multiply: [{ $cond: [{ $lt: ["$$units", 0] }, -1, 1] }, { $floor: { $add: [{ $abs: "$$units" }, 0.5] } }] } } } };
     const pending = salesPendingExpression;
     const pendingEInvoiceMatch = {
       BillDate: { $lte: selectedDate },
@@ -1586,16 +1601,16 @@ export default function createP0FeaturesRouter(securityRouter) {
       Stock ? Stock.aggregate([
         { $match: scope },
         { $facet: {
-          totals: [{ $group: { _id: null, stockValue: { $sum: { $multiply: [numeric("$Qty"), numeric("$PRate")] } }, lowStock: { $sum: { $cond: [{ $and: [{ $gt: [numeric("$Qty"), 0] }, { $lte: [numeric("$Qty"), 10] }] }, 1, 0] } }, expiry: { $sum: { $cond: [{ $and: [{ $gt: [numeric("$Qty"), 0] }, { $ne: [{ $ifNull: ["$ExpDt", ""] }, ""] }, { $lte: ["$ExpDt", today] }] }, 1, 0] } } } }],
+          totals: [{ $group: { _id: null, stockValue: { $sum: batchValue }, lowStock: { $sum: { $cond: [{ $and: [{ $gt: [numeric("$Qty"), 0] }, { $lte: [numeric("$Qty"), 10] }] }, 1, 0] } }, expiry: { $sum: { $cond: [{ $and: [{ $gt: [numeric("$Qty"), 0] }, { $ne: [{ $ifNull: ["$ExpDt", ""] }, ""] }, { $lte: ["$ExpDt", today] }] }, 1, 0] } } } }],
           lowStockItems: [{ $match: { Qty: { $gt: 0, $lte: 10 } } }, { $limit: 10 }, { $project: { _id: 0, product: "$ProdCode", stock: "$Qty", unit: { $literal: "Units" } } }],
         } },
       ]) : Promise.resolve([{ totals: [], lowStockItems: [] }]),
-      openingOutstanding(req, 'Dr'),
+      customerOpenings(req),
       CreditNote ? CreditNote.aggregate([{ $match: { ...scope, isActive: { $ne: false }, Status: { $ne: "Cancelled" } } }, { $group: { _id: null,
         today: { $sum: { $cond: [{ $eq: ["$VDate", selectedDate] }, numeric("$NetAmount"), 0] } },
         month: { $sum: { $cond: [{ $eq: [{ $substrBytes: [{ $ifNull: ["$VDate", ""] }, 0, 7] }, selectedMonth] }, numeric("$NetAmount"), 0] } },
       } }]) : [],
-      DamageStock ? DamageStock.aggregate([{ $match: scope }, { $group: { _id: null, value: { $sum: { $multiply: [numeric("$Qty"), numeric("$PRate")] } } } }]) : [],
+      DamageStock ? DamageStock.aggregate([{ $match: scope }, { $group: { _id: null, value: { $sum: batchValue } } }]) : [],
       DebitNote ? DebitNote.aggregate([{ $match: { ...scope, isActive: { $ne: false }, Status: { $ne: "Cancelled" } } }, { $group: { _id: null,
         month: { $sum: { $cond: [{ $eq: [{ $substrBytes: [{ $ifNull: ["$VDate", ""] }, 0, 7] }, selectedMonth] }, numeric("$NetAmount"), 0] } },
       } }]) : [],
@@ -1635,7 +1650,7 @@ export default function createP0FeaturesRouter(securityRouter) {
       accountCount, productCount,
       totalSales: number(salesTotals.totalSales), totalPurchase: number(purchaseTotals[0]?.total), collection: number(receiptTotals[0]?.total),
       outstanding: number(salesTotals.outstanding) + openingOutstandingAmount, overdue: number(salesTotals.overdue) + openingOverdue,
-      stockValue: number(stockTotals.stockValue), lowStock: number(stockTotals.lowStock), lowStockItems: stockData.lowStockItems || [],
+      stockValue: number(stockTotals.stockValue) / 100, lowStock: number(stockTotals.lowStock), lowStockItems: stockData.lowStockItems || [],
       expiry: number(stockTotals.expiry), totalInvoices: number(salesTotals.totalInvoices), recentInvoices,
       pendingEInvoices: salesData.pendingEInvoices || [],
       generateEInvoices: salesData.generateEInvoices || [], generateEInvoiceCount: number(salesData.generateEInvoiceCount?.[0]?.total),
@@ -1649,7 +1664,7 @@ export default function createP0FeaturesRouter(securityRouter) {
         previousMonthPurchase: number(flashPurchase[0]?.previousMonth),
         todaySalesReturns: number(flashCredit[0]?.today), monthlySalesReturns: number(flashCredit[0]?.month),
         monthlyPurchaseReturns: number(flashDebit[0]?.month),
-        currentStockValue: number(stockTotals.stockValue), damageStockValue: number(flashDamage[0]?.value),
+        currentStockValue: number(stockTotals.stockValue) / 100, damageStockValue: number(flashDamage[0]?.value) / 100,
         totalReceipts: number(receiptTotals[0]?.total), totalPayments: number(flashPayment[0]?.total),
         partyOutstanding: number(salesTotals.outstanding) + openingOutstandingAmount },
     } });

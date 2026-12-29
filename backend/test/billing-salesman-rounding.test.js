@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { nearestWholeRupee } from "../../shared/moneyRounding.js";
 
 const source = readFileSync(new URL("../../src/Dashboard.jsx", import.meta.url), "utf8");
 const salesmanStart = source.indexOf('    if (name === "salesman") {');
@@ -25,7 +26,7 @@ test("choosing salesman first still enables the existing mapped-area filtering",
 
 const totalsStart = source.indexOf("  const invoiceNetBeforeCreditNote =");
 const totalsEnd = source.indexOf("  const getActiveInvoiceEntryType", totalsStart);
-const totals = new Function("invoiceRound", "invoiceSummary", `${source.slice(totalsStart, totalsEnd)}\nreturn { invoiceNetBeforeCreditNote, invoiceNetPayable };`);
+const totals = new Function("nearestWholeRupee", "invoiceRound", "invoiceSummary", `${source.slice(totalsStart, totalsEnd)}\nreturn { invoiceNetBeforeCreditNote, invoiceNetPayable };`).bind(null, nearestWholeRupee);
 const roundPaise = (value) => Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;
 
 test("sales bill payable rounds at fifty paise to whole rupees", () => {

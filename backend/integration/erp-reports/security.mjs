@@ -1,0 +1,35 @@
+// Who may read what: sign-in, permission, other firms, forged ids and odd input, asked directly at the server.
+//   node security.mjs <state.json> <evidence.json>
+import { writeFileSync } from "node:fs";
+import mongoose from "mongoose";
+import { API_PORT } from "../sales-reports/environment.mjs";
+import { FIRMS, connect, signIn } from "./fixtures.mjs";
+import { ERP_REPORTS, NEEDED, filtersFor } from "./helpers.mjs";
+
+const db = await connect(process.argv[2]); const base = `http://127.0.0.1:${API_PORT}/api/reports/erp`; const failures = []; let checks = 0; const is = (what, ok, got) => { checks += 1; if (!ok) failures.push(`${what}: ${JSON.stringify(got).slice(0, 200)}`); };
+const [books, twin, rival, nobody, buyer] = await Promise.all([signIn("books"), signIn("twin"), signIn("rival"), signIn("nobody", "F8", "D8"), signIn("buyer", "F8", "D8")]);
+const search = (call, slug, more = {}, body = {}) => call("POST", `/reports/erp/${slug}/search`, { filters: { ...filtersFor(slug, NEEDED[slug]), ...more }, pageSize: "all", ...body });
+const count = async () => { const all = {}; for (const { name } of await db.listCollections().toArray()) all[name] = await db.collection(name).countDocuments(); return JSON.stringify(all); }; const before = await count();
+for (const { slug, permissions } of ERP_REPORTS) {
+  const open = !permissions.length; const purchase = permissions.length === 1 && permissions[0][1] === "PURCHASE_REPORT";
+  for (const [method, path] of [["GET", "lookup"], ["POST", "search"]]) { const answer = await fetch(`${base}/${slug}/${path}`, { method, headers: { "content-type": "application/json" }, body: method === "POST" ? "{}" : undefined }); is(`${slug} ${path} without sign-in`, answer.status === 401, answer.status); const forged = await fetch(`${base}/${slug}/${path}`, { method, headers: { "content-type": "application/json", authorization: `Bearer ${books.token.slice(0, -3)}abc` }, body: method === "POST" ? "{}" : undefined }); is(`${slug} ${path} forged sign-in`, forged.status === 401, forged.status); }
+  if (!open) { is(`${slug} without permission`, (await search(nobody, slug)).status === 403, "allowed"); is(`${slug} lookup without permission`, (await nobody("GET", `/reports/erp/${slug}/lookup`)).status === 403, "allowed"); }
+  const limited = await search(buyer, slug, {}, { pageSize: 50 }); const copy = await search(buyer, slug); is(`${slug} complete copy without the Export right`, open ? [200, 409].includes(copy.status) : copy.status === 403, copy.status); is(`${slug} for a purchase user`, purchase || open ? [200, 409].includes(limited.status) : limited.status === 403, limited.status);
+  const own = await search(books, slug); is(`${slug} own firm`, own.status === 200, own.json.message); is(`${slug} holds nothing of other firms`, !JSON.stringify(own.json).includes("SECRET") && !JSON.stringify(own.json).includes("777777"), "found");
+  const lookup = await books("GET", `/reports/erp/${slug}/lookup`); is(`${slug} lists hold nothing of other firms`, !JSON.stringify(lookup.json).includes("SECRET"), "found");
+  // Another firm named in the address or the body is refused; inside the filters it changes nothing.
+  const other = await books("POST", `/reports/erp/${slug}/search?distributorId=D9&firmId=F8`, { filters: filtersFor(slug, NEEDED[slug]), distributorId: "D9", firmId: "F8", pageSize: "all" }); is(`${slug} forged firm is refused`, other.status === 403 && !other.json.rows, other.status); const named = await books("GET", `/reports/erp/${slug}/lookup?distributorId=D9&firmId=F8`); is(`${slug} forged firm in lists is refused`, named.status === 403 && !named.json.lookups, named.status);
+  const quiet = await search(books, slug, { distributorId: "D9", firmId: "F8B", $where: "1" }); is(`${slug} forged firm inside the filters`, quiet.status === 403 || JSON.stringify(quiet.json.rows) === JSON.stringify(own.json.rows), quiet.status);
+  for (const call of [twin, rival]) { const answer = await search(call, slug); const text = JSON.stringify(answer.json.rows || []); is(`${slug} other firm sees no books data`, !/SHREE TRADERS|SAME NAME SUPPLY|XTRA SOAP|Main Cash/.test(text), text.slice(0, 150)); }
+}
+// Same codes in two firms of one distributor: each sees only its own amounts.
+const mine = await search(twin, "purchase-register"); is("second firm sees its own purchase", mine.json.rows?.length === 1 && JSON.stringify(mine.json.rows).includes("SECRET D8F8B") && !JSON.stringify(mine.json.rows).includes("D9"), mine.json.rows);
+const odd = [["purchase-register", { fromDate: "2026-02-31" }], ["purchase-register", { fromDate: "2027-01-01", toDate: "2026-01-01" }], ["purchase-register", { companyCode: { $ne: "" } }], ["purchase-register", { supplierCodes: { $gt: "" } }], ["purchase-register", { withDebitNote: "maybe" }], ["purchase-register", { godownCode: "NONE" }], ["load-collection", { loadNo: "7 or 1" }], ["near-expiry", { expiryDays: "-5" }], ["product-ledger", { productCode: "" }], ["account-ledger", { accountCode: "NOT-THERE" }], ["purchase-register", { supplierCodes: Array.from({ length: 20001 }, (_, i) => `x${i}`) }]];
+for (const [slug, more] of odd) { const answer = await search(books, slug, more); is(`${slug} refuses ${JSON.stringify(more).slice(0, 60)}`, answer.status === 400 && answer.json.message && !/mongo|cast|stack/i.test(answer.json.message), [answer.status, answer.json.message]); }
+for (const body of [{ page: 0 }, { pageSize: 5000 }, { page: "x" }, { toggled: "x" }, { toggled: [{ $gt: 1 }] }]) { const answer = await search(books, "purchase-register", {}, body); is(`view ${JSON.stringify(body)}`, answer.status === 400, answer.status); }
+for (const chequeNo of [".*", "(", "112233|445566", "$where"]) { const answer = await search(books, "find-cheque", { chequeNo }); is(`cheque pattern ${chequeNo}`, answer.status === 200 && answer.json.rows.length === 0, answer.json.rows?.length); }
+is("unknown report name", (await books("POST", "/reports/erp/not-a-report/search", {})).status === 404, "found"); is("sections need permission", (await nobody("POST", "/reports/erp/gstr1/sections", {})).status === 403, "allowed"); const sections = await books("POST", "/reports/erp/gstr1/sections", { filters: filtersFor("gstr1") }); is("sections of own firm", sections.status === 200 && !JSON.stringify(sections.json).includes("SECRET"), sections.status);
+// A kept result of one firm is never given to another, even with its snapshot.
+const kept = await search(books, "customer-list"); const stolen = await search(rival, "customer-list", {}, { snapshot: kept.json.generatedAt }); is("snapshot of another firm", !JSON.stringify(stolen.json).includes("SHREE"), stolen.json);
+is("nothing was written by any report", before === await count(), "changed");
+writeFileSync(process.argv[3], JSON.stringify({ checks, failed: failures.length, failures, firms: FIRMS }, null, 1)); console.log("security", checks, "failed", failures.length); failures.slice(0, 15).forEach((row) => console.log(row)); await mongoose.disconnect(); process.exitCode = failures.length ? 1 : 0;

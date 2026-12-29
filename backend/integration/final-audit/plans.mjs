@@ -1,0 +1,7 @@
+// Explain plans of the lookups the classifier adds. Read-only.   node plans.mjs <state.json> <out.json>
+import { writeFileSync } from "node:fs"; import { FIRMS, connect } from "../erp-reports/fixtures.mjs";
+const db = await connect(process.argv[2]); const scope = FIRMS.vast; const codes = Array.from({ length: 50 }, (_, i) => `CU${i}`); const out = [];
+const stages = (plan, list = []) => { if (plan?.stage) list.push(plan.stage + (plan.indexName ? `(${plan.indexName})` : "")); for (const next of [plan?.inputStage, ...(plan?.inputStages || [])]) if (next) stages(next, list); return list; };
+for (const [name, field, label] of [["T_Sal_Header", "PartyCode", "PartyName"], ["T_CreditNote_Header", "PartyCode", "PartyName"], ["T_Pur_Header", "supplierCode", "supplierName"], ["T_DebitNote_Header", "SupplierCode", "SupplierName"]]) for (const query of [{ ...scope, [field]: { $in: codes } }, { ...scope, [field]: { $in: ["", null] }, [label]: { $in: codes } }]) {
+  const answer = await db.collection(name).find(query).explain("executionStats"); out.push({ collection: name, query: Object.keys(query).join("+"), stages: stages(answer.queryPlanner.winningPlan), examined: answer.executionStats.totalDocsExamined, returned: answer.executionStats.nReturned, ms: answer.executionStats.executionTimeMillis }); }
+writeFileSync(process.argv[3], JSON.stringify(out, null, 1)); for (const row of out) console.log(JSON.stringify(row)); process.exit(0);

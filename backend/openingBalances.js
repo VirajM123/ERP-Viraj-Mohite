@@ -3,6 +3,7 @@ import mongoose from 'mongoose';
 import { Journal, postBalancedJournal, reverseSourceJournal } from './accounting.js';
 import { writeAuditEvent } from './audit.js';
 import { businessDateIST } from './businessDate.js';
+import { requireOpenVoucherPeriod } from './financialPeriods.js';
 import { validateOpeningTransactions } from '../shared/openingTransactions.js';
 
 const fail = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
@@ -20,6 +21,9 @@ const schema = new mongoose.Schema({
   company: String, salesman: String, areaName: String, adjusted: String, appeared: String,
   mode: { type: String, enum: ['OPENING', 'EXISTING'], required: true }, sourceType: String, sourceId: String,
   allocatedAmount: { type: Number, default: 0, min: 0 },
+  // Set for openings entered in Other Account. They are never a customer's bill, and
+  // only a supplier's opening is a bill at all: a bank, asset or capital opening is ledgerOnly.
+  otherAccount: Boolean, ledgerOnly: Boolean,
   status: { type: String, enum: ['POSTED', 'REVERSED'], default: 'POSTED' }, createdBy: String,
 }, { timestamps: true, collection: 'T_OpeningTransaction' });
 schema.index({ distributorId: 1, firmId: 1, accountId: 1, referenceKey: 1 }, { unique: true });
@@ -104,9 +108,9 @@ export function openingJournalLines(row, accountCode) {
 
 // The account, bill-wise opening records, journals and audit event commit together.
 // Calls from old clients that do not supply openingTransactions keep the old path.
-export async function saveAccountWithOpenings(req, save) {
-  if (req.body.openingTransactions === undefined) return save(null);
-  const message = validateOpeningTransactions(req.body.openingTransactions);
+export async function saveAccountWithOpenings(req, save, { openings = req.body.openingTransactions, about, beforePosting } = {}) {
+  if (openings === undefined) return save(null);
+  const message = validateOpeningTransactions(openings);
   if (message) throw fail(message);
   const session = await mongoose.startSession();
   let account;
@@ -118,7 +122,7 @@ export async function saveAccountWithOpenings(req, save) {
       const previous = await OpeningTransaction.find(openingTenant(req, { accountId: account._id })).session(session).lean();
       const byKey = new Map(previous.map(row => [row.referenceKey, row]));
       const seen = new Set(), normalized = [];
-      for (const input of req.body.openingTransactions) {
+      for (const input of openings) {
         let row = { ...Object.fromEntries(rowFields.map(key => [key, input[key]])), transactionSeries: text(input.transactionSeries), transactionNo: text(input.transactionNo), originalAmount: money(input.originalAmount), balanceAmount: money(input.balanceAmount) };
         const source = await lookupOpeningSource(req, row, session);
         if (source) {
@@ -138,8 +142,9 @@ export async function saveAccountWithOpenings(req, save) {
           throw fail('An opening transaction has receipt/payment allocations. Reverse those allocations before changing its amount, side or posting date.', 409);
         }
         normalized.push({ ...row, ...openingTenant(req), accountId: account._id, accountCode: account.accountCode, accountName: account.accountName,
-          referenceKey: key, postingDate: account.openingDate, allocatedAmount: old?.allocatedAmount || 0, status: 'POSTED', createdBy: req.auth.userId });
+          referenceKey: key, postingDate: account.openingDate, allocatedAmount: old?.allocatedAmount || 0, status: 'POSTED', createdBy: req.auth.userId, ...about?.(account) });
       }
+      await beforePosting?.(previous, normalized, session);
       for (const old of previous.filter(row => row.status === 'POSTED' && !seen.has(row.referenceKey))) {
         if (old.allocatedAmount > 0) throw fail('An allocated opening transaction cannot be removed. Reverse its receipts/payments first.', 409);
         await OpeningTransaction.updateOne({ _id: old._id }, { $set: { status: 'REVERSED' } }, { session });
@@ -171,8 +176,39 @@ export async function saveAccountWithOpenings(req, save) {
   } finally { await session.endSession(); }
 }
 
+/**
+ * Other Account keeps one opening amount, not a list of bills. It is posted as a
+ * single brought-forward row through the same path as a customer's openings.
+ * An account saved before this existed is not posted by an unrelated edit: its
+ * opening is posted only when the amount or side is changed.
+ */
+export async function saveOtherAccountWithOpening(req, save, saved = null) {
+  const amount = Number((req.body.openingBal ?? saved?.openingBal) || 0), type = text(req.body.openingBalType ?? saved?.openingBalType) || 'Dr';
+  const date = text(req.body.openingDate ?? saved?.openingDate);
+  if (!Number.isFinite(amount) || amount < 0) throw fail('Enter the opening balance as a positive amount and choose Dr or Cr.');
+  if (amount && !['Dr', 'Cr'].includes(type)) throw fail('Select Dr or Cr for the opening balance.');
+  const managed = Boolean(saved && await OpeningTransaction.exists(openingTenant(req, { accountId: saved._id })));
+  const changed = !saved || money(saved.openingBal) !== money(amount) || (amount > 0 && (text(saved.openingBalType) || 'Dr') !== type);
+  if (!managed && !(changed && amount > 0)) return save(null);
+  if (amount && (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)))) throw fail('Enter the Opening Date of this account. The opening balance is posted on that date.');
+  const openings = amount ? [{ transactionType: 'OPB', transactionSeries: '', transactionNo: 'OPENING', date, originalAmount: amount, balanceAmount: amount, balanceType: type, adjusted: 'N', appeared: '', mode: 'OPENING' }] : [];
+  return saveAccountWithOpenings(req, save, {
+    openings,
+    about: account => ({ otherAccount: true, ledgerOnly: !/creditor|supplier/i.test(text(account.accountGroup)) }),
+    // A closed period refuses a change of the posting, not a change of the address.
+    beforePosting: async (previous, normalized, session) => {
+      const posting = rows => rows.filter(row => row.status === 'POSTED' && row.balanceAmount > 0).map(row => JSON.stringify([row.postingDate, row.balanceAmount, row.balanceType, row.accountCode]));
+      const before = posting(previous), after = posting(normalized);
+      const dates = [...before.filter(row => !after.includes(row)), ...after.filter(row => !before.includes(row))].map(row => JSON.parse(row)[0]);
+      if (dates.length) await requireOpenVoucherPeriod(req, dates, session, 'opening balance');
+    },
+  });
+}
+
 export async function openingOutstanding(req, side, session, accountCode) {
   return OpeningTransaction.find(openingTenant(req, { status: 'POSTED', mode: 'OPENING', ...(side ? { balanceType: side } : {}),
+    // The debit side is asked for by the customer screens: an advance to a supplier is not due from a customer.
+    ledgerOnly: { $ne: true }, ...(side === 'Dr' ? { otherAccount: { $ne: true } } : {}),
     ...(accountCode ? { accountCode } : {}),
     postingDate: { $lte: businessDateIST() },
     $expr: { $gt: ['$balanceAmount', '$allocatedAmount'] } })).session(session || null).lean();

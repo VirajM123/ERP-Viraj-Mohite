@@ -1,0 +1,14 @@
+import { ERP_REPORTS, defaultErpFilters, erpReportBySlug } from "../../../shared/erpReportDefinitions.js";
+export { ERP_REPORTS };
+export const YEAR = { fromDate: "2026-04-01", toDate: "2027-03-31" };
+// The day in India, as the reports use it.
+export const TODAY = new Date(Date.now() + 5.5 * 3_600_000).toISOString().slice(0, 10);
+/** Default filters of a report, over the whole test year, with the given changes. */
+export const filtersFor = (slug, changes = {}) => { const report = erpReportBySlug(slug); const all = { ...defaultErpFilters(report, TODAY), ...YEAR, ...changes }; return Object.fromEntries(report.filters.map((name) => [name, all[name]])); };
+export const lookup = async (call, slug, companyCode = "") => (await call("GET", `/reports/erp/${slug}/lookup?companyCode=${encodeURIComponent(companyCode)}`)).json;
+/** Every row of a report as objects: { status, columns, rows, totals, … }. */
+export const report = async (call, slug, changes = {}, view = {}) => {
+  const { status, json } = await call("POST", `/reports/erp/${slug}/search`, { filters: filtersFor(slug, changes), pageSize: "all", ...view });
+  return { status, ...json, rows: (json.rows || []).map((values) => Object.fromEntries(json.keys.map((key, index) => [key, values[index]]))) };
+};
+export const NEEDED = { "product-ledger": { productCode: "X" }, "party-ledger": { accountCode: "P1" }, "customer-statement": { accountCode: "P1" }, "supplier-statement": { accountCode: "V1" }, "account-ledger": { accountCode: "HDFC01" }, "find-cheque": { chequeNo: "112233" } };

@@ -23,7 +23,7 @@ test("reverses later inventory movements to the selected To Date balance", () =>
     ["IN", 12, 488],
     ["OUT", 7, 507],
     ["DAMAGE_IN", 2, 502],
-    ["DAMAGE_OUT", 1, 499],
+    ["DAMAGE_OUT", 1, 500],
   ];
 
   historical.forEach(([type, quantity, expected]) => {

@@ -6,7 +6,7 @@ const laterMovementStockEffect = {
   IN: 1,
   OUT: -1,
   DAMAGE_IN: -1,
-  DAMAGE_OUT: 1,
+  DAMAGE_OUT: 0, // Taken from the damaged stock, never from the saleable stock.
 };
 
 export const stockReportLineQuantities = (item = {}) => {

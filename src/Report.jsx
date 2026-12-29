@@ -45,6 +45,10 @@ import { csvCell } from "../shared/spreadsheetSafety.js";
 import CatalogReport, { CATALOG_REPORTS } from "./CatalogReport";
 import CommonReportGrid from "./CommonReportGrid";
 import LoadWiseReport, { LOAD_REPORT_NAMES } from "./LoadWiseReport";
+import SalesReportWorkspace from "./features/salesReports/SalesReportWorkspace.jsx";
+import { salesReportByTitle } from "../shared/salesReportDefinitions.js";
+import ErpReportWorkspace from "./features/erpReports/ErpReportWorkspace.jsx";
+import { erpReportByTitle } from "../shared/erpReportDefinitions.js";
 import ReportLoading from "./components/ReportLoading";
 import AccountLedger from "./AccountLedger";
 
@@ -10871,4 +10875,14 @@ const Report = ({
   );
 };
 
-export default Report;
+// Every report opens in the same workspace design. Anything without a definition keeps its old screen.
+const ReportScreen = ({ reportMenu, onSelectReport, ...props }) => {
+  const salesReport = salesReportByTitle(props.selectedReport);
+  const erpReport = salesReport ? null : erpReportByTitle(props.selectedReport);
+  if (erpReport) return <ErpReportWorkspace key={erpReport.slug} report={erpReport} onBack={props.onBack} reportMenu={reportMenu} onSelectReport={onSelectReport} />;
+  return salesReport
+    ? <SalesReportWorkspace report={salesReport} onBack={props.onBack} reportMenu={reportMenu} onSelectReport={onSelectReport} />
+    : <Report {...props} />;
+};
+
+export default ReportScreen;

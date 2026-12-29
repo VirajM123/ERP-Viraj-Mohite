@@ -4,7 +4,7 @@ import express from "express";
 import crypto from "node:crypto";
 import { validateOpeningTransactions } from "../shared/openingTransactions.js";
 import { isBoxLikeSalesUnit, salesBillingHeaderError } from "../shared/salesBillingRules.js";
-import createOpeningBalancesRouter, { saveAccountWithOpenings } from "./openingBalances.js";
+import createOpeningBalancesRouter, { saveAccountWithOpenings, saveOtherAccountWithOpening } from "./openingBalances.js";
 import mongoose from "mongoose";
 import cors from "cors";
 import dotenv from "dotenv";
@@ -63,6 +63,7 @@ import createPurchaseOrdersRouter, {
 import createGrnRouter, { isGrnEnabled } from "./grn.js";
 import { allocateGrnPurchase, releaseGrnPurchaseAllocation } from "./grnPurchase.js";
 import { assertMasterNotUsed } from "./masterUsageGuard.js";
+import { creditNoteAmountsToRestore } from "./creditNoteTax.js";
 import { apiErrorHandler } from "./apiError.js";
 import { buildAllowedOrigins, corsOriginAllowed } from "./corsOrigins.js";
 import { commitTransactionReliably, runRetryableTransaction } from "./transactionCommit.js";
@@ -1863,6 +1864,7 @@ const SalesmanAreaMapping = mongoose.model(
 app.get(
   "/api/reports/party-sales/criteria",
   ensureConnection,
+  authorizeReadFor(["REPORTS", "PARTY_WISE_SALES", "view"], ["REPORTS", "PRODUCT_WISE_SALES", "view"]),
   async (req, res) => {
     try {
       const distributorId = String(
@@ -7741,7 +7743,7 @@ app.post(
       });
     }
 
-    const otherAccount = await OtherAccount.create({
+    const otherAccount = await saveOtherAccountWithOpening(req, async session => (await OtherAccount.create([{
       ...req.body,
       accountCode,
       accountName,
@@ -7754,7 +7756,7 @@ app.post(
       openingBal: Number(req.body.openingBal || 0),
       tcsPercent: Number(req.body.tcsPercent || 0),
       isActive: true,
-    });
+    }], { session }))[0]);
 
     res.status(201).json({
       success: true,
@@ -17850,6 +17852,23 @@ app.put(
         await StockAdjustment.updateOne({ _id: savedLine._id }, { $set: { Status: "COMPLETED", BalanceAfter: Number(stockRow.Qty || 0) } }, { session });
         replacementLines.push({ ...replacement, _id: String(savedLine._id), BalanceAfter: Number(stockRow.Qty || 0) });
       }
+      // An edited voucher takes its recorded movements back and records the new lines.
+      // A line that was never recorded has nothing to take back.
+      const recorded = new Set(await StockMovement.distinct("sourceId", {
+        distributorId, firmId, sourceType: /^STOCK_ADJUSTMENT/, sourceId: { $in: originalLines.map((line) => String(line._id)) },
+      }).session(session));
+      const movements = [
+        ...originalLines.filter((line) => recorded.has(String(line._id))).map((line) => ({ line, sourceType: "STOCK_ADJUSTMENT_EDIT_REVERSE", sign: -1 })),
+        ...replacementLines.map((line) => ({ line, sourceType: "STOCK_ADJUSTMENT_EDIT_APPLY", sign: 1 })),
+      ];
+      for (const { line, sourceType, sign } of movements) {
+        await recordStockMovements({
+          distributorId, firmId, godown: line.GDCode,
+          items: [{ productCode: line.ProdCode, productName: line.ProductName, batch: line.Batch, mrp: line.MRP, quantity: line.TotalQty, free: 0 }],
+          movementDate: businessDateIST(), sourceType, sourceId: String(line._id), documentNo: voucherNo,
+          direction: isStockInAdjustment(adjustmentType) ? sign : -sign, adjustmentType, userId: req.auth.userId, session,
+        });
+      }
       await StockAdjustment.updateMany({
         distributorId, firmId,
         _id: { $in: originalLines.map((line) => line._id).filter(Boolean) },
@@ -17973,14 +17992,14 @@ app.put(
       distributorId, firmId, godown: originalAdjustment.GDCode,
       items: [movementItem(originalAdjustment)], movementDate: businessDateIST(),
       sourceType: "STOCK_ADJUSTMENT_EDIT_REVERSE", sourceId: movementId,
-      documentNo: originalAdjustment.VoucherNo, direction: isStockInAdjustment(originalAdjustment.AdjustmentType) ? -1 : 1,
+      documentNo: originalAdjustment.VoucherNo, direction: isStockInAdjustment(originalAdjustment.AdjustmentType) ? -1 : 1, adjustmentType: originalAdjustment.AdjustmentType,
       userId: req.auth.userId, session,
     });
     await recordStockMovements({
       distributorId, firmId, godown: replacementAdjustment.GDCode,
       items: [movementItem(replacementAdjustment)], movementDate: businessDateIST(),
       sourceType: "STOCK_ADJUSTMENT_EDIT_APPLY", sourceId: movementId,
-      documentNo: replacementAdjustment.VoucherNo, direction: isStockInAdjustment(replacementAdjustment.AdjustmentType) ? 1 : -1,
+      documentNo: replacementAdjustment.VoucherNo, direction: isStockInAdjustment(replacementAdjustment.AdjustmentType) ? 1 : -1, adjustmentType: replacementAdjustment.AdjustmentType,
       userId: req.auth.userId, session,
     });
     await writeAuditEvent(req, {
@@ -18080,7 +18099,7 @@ app.delete(
         distributorId, firmId, godown: voucher.GDCode,
         items: voucherLines.map((line) => ({ productCode: line.ProdCode, productName: line.ProductName, batch: line.Batch, mrp: line.MRP, quantity: line.Qty, free: line.FreeQty })),
         movementDate: businessDateIST(), sourceType: "STOCK_ADJUSTMENT_CANCEL", sourceId: String(voucher._id),
-        documentNo: voucher.VoucherNo, direction: isStockInAdjustment(voucher.AdjustmentType) ? -1 : 1,
+        documentNo: voucher.VoucherNo, direction: isStockInAdjustment(voucher.AdjustmentType) ? -1 : 1, adjustmentType: voucher.AdjustmentType,
         userId: req.auth.userId, session,
       });
       await writeAuditEvent(req, {
@@ -18139,7 +18158,7 @@ app.delete(
       distributorId, firmId, godown: adjustment.GDCode,
       items: voucherLines.map(line => ({ productCode: line.ProdCode, productName: line.ProductName, batch: line.Batch, mrp: line.MRP, quantity: line.Qty, free: line.FreeQty })),
       movementDate: businessDateIST(), sourceType: "STOCK_ADJUSTMENT_CANCEL", sourceId: String(adjustment._id),
-      documentNo: adjustment.VoucherNo, direction: isStockInAdjustment(adjustment.AdjustmentType) ? -1 : 1,
+      documentNo: adjustment.VoucherNo, direction: isStockInAdjustment(adjustment.AdjustmentType) ? -1 : 1, adjustmentType: adjustment.AdjustmentType,
       userId: req.auth.userId, session,
     });
     await writeAuditEvent(req, {
@@ -18315,7 +18334,7 @@ const applyStockAdjustmentRow = async (req, body, session, batch, voucherContext
     distributorId, firmId, godown: GDCode,
     items: [{ productCode: ProdCode, productName: adjustment.ProductName, batch: Batch, mrp: MRP, quantity, free: freeQuantity }],
     movementDate: adjustment.VoucherDate, sourceType: "STOCK_ADJUSTMENT", sourceId: String(adjustment._id),
-    documentNo: adjustment.VoucherNo, direction: isStockInAdjustment(adjustmentType) ? 1 : -1,
+    documentNo: adjustment.VoucherNo, direction: isStockInAdjustment(adjustmentType) ? 1 : -1, adjustmentType,
     userId: req.auth.userId, session,
   });
   await writeAuditEvent(req, {
@@ -28677,10 +28696,11 @@ const validNoteSaveOperationId = (value) =>
   typeof value === "string" &&
   /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value);
 
+// Every GST address needs the GST right. The other reports below check their own.
+app.use("/api/reports/gst", ensureConnection, securityRouter.authorizeRequest("REPORTS", "GST_REPORTS", "view"));
 app.use(
   "/api/reports",
   ensureConnection,
-  securityRouter.authorizeRequest("REPORTS", "GST_REPORTS", "view"),
   createGstReportsRouter({
     SalesHeader,
     PurchaseHeader,
@@ -30957,44 +30977,28 @@ const applyCreditNoteStockMovement =
     }
   };
 
-const getCreditNoteAmounts = (
-  source = {}
+// The amounts a saved Credit Note gives back to its Sales Bill.
+const getCreditNoteAmounts = async (
+  source,
+  salesBill,
+  session
 ) => {
+  // A note without a link may never have been deducted from the bill, so what
+  // the linked notes deducted is not its to give back.
+  const linkedNotes = source.salesInvoiceId ? [] : await CreditNote.find({
+    _id: { $ne: source._id }, distributorId: source.distributorId, firmId: source.firmId,
+    salesInvoiceId: salesBill._id, isActive: true,
+  }).select("NetAmount").session(session).lean();
+  const amounts = creditNoteAmountsToRestore(source, salesBill,
+    linkedNotes.reduce((sum, note) => sum + creditNoteNumber(note.NetAmount), 0));
+
   return {
-    creditAmount:
-      creditNoteNumber(
-        source.NetAmount ??
-        source.amount
-      ),
-
-    grossAmount:
-      creditNoteNumber(
-        source.GrossAmount
-      ),
-
-    taxableValue:
-      creditNoteNumber(
-        source.TaxableValue ??
-        source.taxableValue
-      ),
-
-    cgstAmount:
-      creditNoteNumber(
-        source.CGSTAmount ??
-        source.cgstAmount
-      ),
-
-    sgstAmount:
-      creditNoteNumber(
-        source.SGSTAmount ??
-        source.sgstAmount
-      ),
-
-    igstAmount:
-      creditNoteNumber(
-        source.IGSTAmount ??
-        source.igstAmount
-      ),
+    creditAmount: amounts.CreditAmount,
+    grossAmount: amounts.GrossAmount,
+    taxableValue: amounts.TaxableValue,
+    cgstAmount: amounts.CGSTAmount,
+    sgstAmount: amounts.SGSTAmount,
+    igstAmount: amounts.IGSTAmount,
   };
 };
 
@@ -32055,8 +32059,10 @@ app.put(
             oldSalesBill,
 
           amounts:
-            getCreditNoteAmounts(
-              oldCreditNote
+            await getCreditNoteAmounts(
+              oldCreditNote,
+              oldSalesBill,
+              session
             ),
 
           direction:
@@ -33718,11 +33724,16 @@ app.put(
     delete updateData.distributorId;
     delete updateData.firmId;
 
-    const updatedOtherAccount = await OtherAccount.findOneAndUpdate(
-      { _id: id, distributorId: req.auth.distributorId, firmId: req.auth.firmId },
+    const otherAccountFilter = { _id: id, distributorId: req.auth.distributorId, firmId: req.auth.firmId };
+    const savedOtherAccount = await OtherAccount.findOne(otherAccountFilter).lean();
+    if (!savedOtherAccount) {
+      return res.status(404).json({ success: false, message: "Other Account not found" });
+    }
+    const updatedOtherAccount = await saveOtherAccountWithOpening(req, session => OtherAccount.findOneAndUpdate(
+      otherAccountFilter,
       updateData,
-      { new: true, runValidators: true }
-    );
+      { new: true, runValidators: true, session }
+    ), savedOtherAccount);
 
     if (!updatedOtherAccount) {
       return res.status(404).json({ success: false, message: "Other Account not found" });
@@ -35225,8 +35236,10 @@ app.delete(
           salesBill,
 
           amounts:
-            getCreditNoteAmounts(
-              creditNote
+            await getCreditNoteAmounts(
+              creditNote,
+              salesBill,
+              session
             ),
 
           direction:
@@ -39705,9 +39718,10 @@ app.get(
 
       const baseFilter = { distributorId, firmId };
       const [companies, godowns, products] = await Promise.all([
-        Company.find({ ...baseFilter, isActive: true }).select("companyCode companyName").lean(),
-        GodownModel.find({ ...baseFilter, isActive: true }).select("godownCode godownName").lean(),
-        Product.find({ ...baseFilter, isActive: true }).lean(),
+        // Stock and old bills of a product that is no longer active still belong to its company.
+        Company.find(baseFilter).select("companyCode companyName").lean(),
+        GodownModel.find(baseFilter).select("godownCode godownName").lean(),
+        Product.find(baseFilter).lean(),
       ]);
 
       const companyNames = new Map(companies.map((row) => [String(row.companyCode || ""), String(row.companyName || row.companyCode || "")]));
@@ -39745,7 +39759,7 @@ app.get(
         BillStatus: { $ne: "CANCELLED" },
         BillDate: { $gte: fromDate, $lte: toDate },
       };
-      if (companyCode) salesFilter.CompanyCode = companyCode;
+      // The company is the product's own, checked line by line: stock belongs to it whichever company a document names.
       if (godownCode) salesFilter.$or = [{ GDCode: godownCode }, { Godown: godownCode }];
       const laterSalesFilter = {
         ...salesFilter,
@@ -39770,7 +39784,6 @@ app.get(
           isActive: { $ne: false },
           Status: { $ne: "CANCELLED" },
           VDate: { $gte: fromDate, $lte: toDate },
-          ...(companyCode ? { CompanyCode: companyCode } : {}),
           ...(godownCode ? { GDCode: godownCode } : {}),
         }).select("CompanyCode CompanyName GDCode Godown items").lean(),
         DebitNote.find({
@@ -39778,7 +39791,6 @@ app.get(
           isActive: { $ne: false },
           Status: { $ne: "CANCELLED" },
           VDate: { $gte: fromDate, $lte: toDate },
-          ...(companyCode ? { CompanyCode: companyCode } : {}),
           ...(godownCode ? { GDCode: godownCode } : {}),
         }).select("CompanyCode CompanyName GDCode Godown items").lean(),
         SalesHeader.find(laterSalesFilter).select("CompanyCode CompanyName GDCode Godown items").lean(),
@@ -39797,7 +39809,6 @@ app.get(
           isActive: { $ne: false },
           Status: { $ne: "CANCELLED" },
           VDate: { $gt: toDate },
-          ...(companyCode ? { CompanyCode: companyCode } : {}),
           ...(godownCode ? { GDCode: godownCode } : {}),
         }).select("CompanyCode CompanyName GDCode Godown items").lean(),
         DebitNote.find({
@@ -39805,7 +39816,6 @@ app.get(
           isActive: { $ne: false },
           Status: { $ne: "CANCELLED" },
           VDate: { $gt: toDate },
-          ...(companyCode ? { CompanyCode: companyCode } : {}),
           ...(godownCode ? { GDCode: godownCode } : {}),
         }).select("CompanyCode CompanyName GDCode Godown items").lean(),
       ]);
@@ -39825,16 +39835,20 @@ app.get(
         }
         return "";
       };
+      // Old lines hold only the text "CODE - NAME", which the other Sales Reports read as well.
+      const lineProductCode = (item) => String(itemValue(item, "productCode", "ProductCode", "ProdCode", "prodCode", "code") || "").trim() ||
+        String(item?.product || "").split(" - ")[0].trim();
       const movementQty = (item) => stockReportLineQuantities(item).total;
       const lastPurchaseByProduct = new Map();
       for (const purchase of purchaseBills) {
         for (const item of Array.isArray(purchase.items) ? purchase.items : []) {
-          const code = String(itemValue(item, "productCode", "ProductCode", "ProdCode", "prodCode", "code") || "").trim();
+          const code = lineProductCode(item);
           if (!code) continue;
           const purchaseCompanyCode = String(
+            resolveProductCompanyCode(resolveProductByCode(code)) ||
             purchase.companyCode ||
             companyCodesByName.get(String(purchase.company || purchase.companyName || "").trim().toLowerCase()) ||
-            resolveProductCompanyCode(resolveProductByCode(code))
+            ""
           );
           const purchaseGodownCode = String(purchase.gdCode || item.GDCode || "").trim();
           const purchaseValue = {
@@ -39859,7 +39873,9 @@ app.get(
             : `${rowCompanyCode}|${productCode}|${unit}`;
         return reportWith === "details" ? `${levelKey}|${rowGodownCode}` : levelKey;
       };
-      const ensureRow = ({ rowCompanyCode, rowCompanyName, productCode, productName, unit, rowGodownCode, product = {} }) => {
+      const ensureRow = ({ rowCompanyCode, rowCompanyName, productCode, productName, unit: lineUnit, rowGodownCode, product = {} }) => {
+        // Quantities are in the basic unit, whichever unit the bill line was typed in.
+        const unit = product.basicUnit || lineUnit;
         const key = rowKey({ rowCompanyCode, productCode, unit, rowGodownCode });
         if (!aggregates.has(key)) {
           const lastPurchase = lastPurchaseByProduct.get(
@@ -39868,7 +39884,7 @@ app.get(
           const isCompanyLevel = reportLevel === "company";
           aggregates.set(key, {
             CompanyCode: rowCompanyCode,
-            CompanyName: rowCompanyName || companyNames.get(rowCompanyCode) || rowCompanyCode || "Unassigned",
+            CompanyName: companyNames.get(rowCompanyCode) || rowCompanyName || rowCompanyCode || "Unassigned",
             ProductCode: isCompanyLevel ? "" : productCode,
             ProductName: isCompanyLevel ? "All Products" : productName || productCode,
             ShortCode: isCompanyLevel ? "" : String(product.shortCode || product.ShortCode || product.productShortCode || product.ProductShortCode || ""),
@@ -39929,10 +39945,10 @@ app.get(
 
       for (const bill of salesBills) {
         for (const item of Array.isArray(bill.items) ? bill.items : []) {
-          const productCode = String(itemValue(item, "productCode", "ProductCode", "ProdCode", "prodCode", "code") || "").trim();
+          const productCode = lineProductCode(item);
           const rowCompanyCode = String(bill.CompanyCode || "").trim();
           const product = resolveProductByCode(productCode, rowCompanyCode);
-          const resolvedCompanyCode = rowCompanyCode || resolveProductCompanyCode(product);
+          const resolvedCompanyCode = resolveProductCompanyCode(product) || rowCompanyCode;
           if (companyCode && resolvedCompanyCode !== companyCode) continue;
           const enteredQty = numberFrom(itemValue(item, "qty", "Qty", "quantity", "Quantity"));
           const { paid, free } = stockReportLineQuantities(item);
@@ -39959,14 +39975,14 @@ app.get(
       for (const purchase of purchaseBills) {
         if (String(purchase.invoiceDate || "") < fromDate) continue;
         for (const item of Array.isArray(purchase.items) ? purchase.items : []) {
-          const productCode = String(itemValue(item, "productCode", "ProductCode", "ProdCode", "prodCode", "code") || "").trim();
+          const productCode = lineProductCode(item);
           const purchaseCompanyCode = String(
             purchase.companyCode ||
             companyCodesByName.get(String(purchase.company || purchase.companyName || "").trim().toLowerCase()) ||
             ""
           );
           const product = resolveProductByCode(productCode, purchaseCompanyCode);
-          const rowCompanyCode = purchaseCompanyCode || resolveProductCompanyCode(product);
+          const rowCompanyCode = resolveProductCompanyCode(product) || purchaseCompanyCode;
           if (companyCode && rowCompanyCode !== companyCode) continue;
           const rowGodownCode = String(purchase.gdCode || item.GDCode || "").trim();
           if (godownCode && rowGodownCode !== godownCode) continue;
@@ -39990,7 +40006,7 @@ app.get(
             const productCode = String(itemValue(item, "ProductCode", "productCode", "ProdCode", "code") || "").trim();
             const rowCompanyCode = String(note.CompanyCode || "").trim();
             const product = resolveProductByCode(productCode, rowCompanyCode);
-            const resolvedCompanyCode = rowCompanyCode || resolveProductCompanyCode(product);
+            const resolvedCompanyCode = resolveProductCompanyCode(product) || rowCompanyCode;
             if (companyCode && resolvedCompanyCode !== companyCode) continue;
             const rowGodownCode = String(note.GDCode || note.Godown || "").trim();
             if (godownCode && rowGodownCode !== godownCode) continue;
@@ -40017,7 +40033,7 @@ app.get(
         const productCode = String(adjustment.ProdCode || adjustment.productCode || "").trim();
         const rowCompanyCode = String(adjustment.CompanyCode || "").trim();
         const product = resolveProductByCode(productCode, rowCompanyCode);
-        const resolvedCompanyCode = rowCompanyCode || resolveProductCompanyCode(product);
+        const resolvedCompanyCode = resolveProductCompanyCode(product) || rowCompanyCode;
         if (companyCode && resolvedCompanyCode !== companyCode) continue;
         const targetGodown = String(adjustment.GDCode || adjustment.ToGDCode || adjustment.toGDCode || "").trim();
         if (godownCode && targetGodown !== godownCode) continue;
@@ -40061,9 +40077,9 @@ app.get(
         if (godownCode && rowGodownCode !== godownCode) continue;
         const rowCompanyCode = String(bill.CompanyCode || "").trim();
         for (const item of Array.isArray(bill.items) ? bill.items : []) {
-          const productCode = String(itemValue(item, "productCode", "ProductCode", "ProdCode", "prodCode", "code") || "").trim();
+          const productCode = lineProductCode(item);
           const product = resolveProductByCode(productCode, rowCompanyCode);
-          const resolvedCompanyCode = rowCompanyCode || resolveProductCompanyCode(product);
+          const resolvedCompanyCode = resolveProductCompanyCode(product) || rowCompanyCode;
           if (companyCode && resolvedCompanyCode !== companyCode) continue;
           const row = ensureHistoricalMovementRow({
             company: resolvedCompanyCode,
@@ -40081,14 +40097,14 @@ app.get(
         const rowGodownCode = String(purchase.gdCode || "").trim();
         if (godownCode && rowGodownCode !== godownCode) continue;
         for (const item of Array.isArray(purchase.items) ? purchase.items : []) {
-          const productCode = String(itemValue(item, "productCode", "ProductCode", "ProdCode", "prodCode", "code") || "").trim();
+          const productCode = lineProductCode(item);
           const rowCompanyCode = String(
             purchase.companyCode ||
             companyCodesByName.get(String(purchase.company || purchase.companyName || "").trim().toLowerCase()) ||
             ""
           );
           const product = resolveProductByCode(productCode, rowCompanyCode);
-          const resolvedCompanyCode = rowCompanyCode || resolveProductCompanyCode(product);
+          const resolvedCompanyCode = resolveProductCompanyCode(product) || rowCompanyCode;
           if (companyCode && resolvedCompanyCode !== companyCode) continue;
           const row = ensureHistoricalMovementRow({
             company: resolvedCompanyCode,
@@ -40111,7 +40127,7 @@ app.get(
             if (String(item.TRN || item.trn || "GDR").toUpperCase() !== "GDR") continue;
             const productCode = String(itemValue(item, "ProductCode", "productCode", "ProdCode", "code") || "").trim();
             const product = resolveProductByCode(productCode, rowCompanyCode);
-            const resolvedCompanyCode = rowCompanyCode || resolveProductCompanyCode(product);
+            const resolvedCompanyCode = resolveProductCompanyCode(product) || rowCompanyCode;
             if (companyCode && resolvedCompanyCode !== companyCode) continue;
             const row = ensureHistoricalMovementRow({
               company: resolvedCompanyCode,
@@ -40140,7 +40156,7 @@ app.get(
         const productCode = String(adjustment.ProdCode || adjustment.productCode || "").trim();
         const rowCompanyCode = String(adjustment.CompanyCode || "").trim();
         const product = resolveProductByCode(productCode, rowCompanyCode);
-        const resolvedCompanyCode = rowCompanyCode || resolveProductCompanyCode(product);
+        const resolvedCompanyCode = resolveProductCompanyCode(product) || rowCompanyCode;
         if (companyCode && resolvedCompanyCode !== companyCode) continue;
         const row = ensureHistoricalMovementRow({
           company: resolvedCompanyCode,
@@ -40176,9 +40192,8 @@ app.get(
         Closing: Number(row.StockQty.toFixed(3)),
         Opening: Number((
           row.StockQty - row.Purchase - row.CreditNote - row.Increase - row.MFI - row.FromGDTransfer +
-          row.SalesQty + row.FreeQty + row.DebitNote + row.Decrease + row.Damage + row.MFO + row.ToGDTransfer -
-          row.DamageOut
-        ).toFixed(3)),
+          row.SalesQty + row.FreeQty + row.DebitNote + row.Decrease + row.Damage + row.MFO + row.ToGDTransfer
+        ).toFixed(3)), // Damage Out leaves the damaged stock, so it does not change this balance.
       }));
 
       if (rowFilter === "stock") rows = rows.filter((row) => row.StockQty !== 0);

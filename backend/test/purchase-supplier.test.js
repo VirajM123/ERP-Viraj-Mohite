@@ -1,3 +1,4 @@
+import { nearestWholeRupee, roundMoney, wholeRupeeRounding } from "../../shared/moneyRounding.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -87,7 +88,7 @@ for (const method of ["post", "put"]) {
       app: { [method](...args) { handler = args.at(-1); } },
       ensureConnection() {}, securityRouter: { authorizeRequest() {} },
       authorizeLinkedPurchaseOrderConversion, authorizeLinkedPurchaseOrderMutation,
-      mongoose: { startSession: async () => session }, purchaseSupplierFilter, validateFinancialEnvelope,
+      mongoose: { startSession: async () => session }, purchaseSupplierFilter, validateFinancialEnvelope, roundMoney, wholeRupeeRounding, nearestWholeRupee,
       applyProductMasterTaxRates: async () => {}, nextDocumentNumber: async () => 1,
       loadFirmGeneralSetup: async () => ({}), assertSalesDateAllowed, runRetryableTransaction,
       checkInvoicePeriods: async (_req, transaction) => { assert.equal(transaction, session); },
