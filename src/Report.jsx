@@ -239,6 +239,7 @@ const REPORT_INFORMATION = {
   "Bank Book": { title: "Bank Book", category: "Financial Report", description: "Posted bank account movements.", icon: Building2 },
   "Day Book": { title: "Day Book", category: "Financial Report", description: "Chronological journal activity.", icon: CalendarDays },
   "Profit & Loss": { title: "Profit & Loss", category: "Financial Report", description: "Income and expense balances.", icon: BarChart3 },
+  "Bill Wise Profit": { title: "Bill Wise Profit", category: "Financial Report", description: "Sales, cost and gross profit of every bill.", icon: BarChart3 },
   "Balance Sheet": { title: "Balance Sheet", category: "Financial Report", description: "Balance sheet account positions.", icon: FileBarChart },
   "Stock Movement Ledger": { title: "Stock Movement Ledger", category: "Stock Report", description: "Immutable stock inward and outward entries.", icon: Warehouse },
   "Credit Control Report": { title: "Credit Control Report", category: "Control Report", description: "Customer credit exposure, limits and overdue status.", icon: Users },

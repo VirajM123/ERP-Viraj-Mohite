@@ -1,9 +1,10 @@
 import { isTotalled } from "../../../shared/salesReportTable.js";
-import { bridgeLines, showNumber } from "./format.js";
+import { bridgeLines, isStrong, showNumber } from "./format.js";
 
 /** The column that carries the words "Subtotal" and "TOTAL": the name kept in view on the screen. */
 export const labelColumn = (columns) => Math.max(columns.findIndex((column) => column.pin), Math.min(1, columns.length - 1));
 
+const LINE_KIND = { title: "subtotal", subtotal: "subtotal", total: "total" };
 /** Every line of a file in order: group headings, rows, subtotals and the grand total. */
 export function* exportLines({ data, columns, search }) {
   const label = labelColumn(columns);
@@ -20,10 +21,12 @@ export function* exportLines({ data, columns, search }) {
       if (group) yield { kind: "group", text: `${group.label}  (${showNumber(group.count)} ${group.count === 1 ? "row" : "rows"})` };
       open = group;
     }
-    yield { kind: "row", values: columns.map((column) => read(row, column.key) ?? null) };
+    const values = columns.map((column) => read(row, column.key) ?? null);
+    // A statement has its own totals among its rows; its headings and totals keep their weight in the file.
+    if (data.statement) { const about = { kind: read(row, "kind"), bold: read(row, "bold") }; yield { kind: LINE_KIND[about.kind] || "row", values, strong: columns.map((column) => isStrong(about, column)) }; } else yield { kind: "row", values };
   }
   if (open) yield totals("subtotal", open.totals, `Subtotal: ${open.label}`);
-  yield totals("total", data.totals, search ? "TOTAL of rows found" : "TOTAL");
+  if (!data.statement) yield totals("total", data.totals, search ? "TOTAL of rows found" : "TOTAL");
 }
 
 /** The lines every output is made from, so that all of them carry the same figures. */

@@ -2,8 +2,8 @@
 import { ChartAccount } from "../chartOfAccounts.js";
 import { cashGroup, exactKey, loadLedgerIdentity } from "../ledgerIdentity.js";
 import { receiptVoucherSeries } from "../receiptIdentity.js";
-import { TYPE_NAMES, classifyAccounts, explainOpen } from "./classify.js";
-import { NAME, byIds, byText, collection, column, day, money, numbered, paise, refuse, rupees, text, upTo, within } from "./common.js";
+import { byIds, byText, collection, column, day, money, numbered, paise, refuse, rupees, text, within } from "./common.js";
+import { balanceSheet, profitAndLoss, trialBalance } from "./statements.js";
 
 // A cancelled voucher keeps its first posting and gets a second one that takes it back.
 // An edited opening balance has no second one, so only its present posting counts.
@@ -86,7 +86,7 @@ export async function financialReport({ slug, scope, filters }) {
     return { columns: [column("code", "Account Code", "text", { startHidden: true }), ...(type ? LEDGER("Receipts (Dr)", "Payments (Cr)") : LEDGER("Debit", "Credit"))], rows: ledgerRows(accounts, filters.fromDate), groupKey: "code", groupName: "Account", info: true, notices: type ? [`${type === "CASH" ? "Cash" : "Bank"} opening ${side(opening)}, closing ${side(closing)}. The totals include the opening balances.`] : ["The totals include the opening balances."] };
   }
   if (slug === "day-book") return dayBook({ scope, filters, books });
-  return statement({ slug, scope, filters, books });
+  return { "trial-balance": trialBalance, "profit-loss": profitAndLoss, "balance-sheet": balanceSheet }[slug]({ scope, filters, books });
 }
 
 async function usedCodes(scope, books) { const used = await collection("Acc_Journal").distinct("lines.accountCode", scope); return [...new Set([...used, ...books.others.filter((row) => /cash|bank/i.test(text(row.accountGroup))).map((row) => row.accountCode)].map((code) => books.canonical(code)).filter(Boolean))]; }
@@ -98,33 +98,6 @@ async function dayBook({ scope, filters, books }) {
   }
   await withSeries(scope, rows);
   return { columns: [column("date", "Date", "date"), column("type", "Voucher Type"), column("document", "Voucher No."), column("code", "Account Code"), column("name", "Account Name", "text", { wide: true }), money("debit", "Debit"), money("credit", "Credit"), column("narration", "Narration", "text", { wide: true })], rows: rows.map(({ source, ...row }) => row) };
-}
-
-const TYPES = TYPE_NAMES;
-const STOCK_NOTE = "Closing stock is not worked out by this report. Its value is included only where it has been posted to an account.";
-async function statement({ slug, scope, filters, books }) {
-  const period = slug === "profit-loss"; const totals = await sums(scope, { documentDate: period ? within(filters) : upTo(filters.asOnDate) }, books);
-  const used = [...totals].filter(([, sum]) => sum.debit || sum.credit); const kinds = await classifyAccounts(scope, used.map(([code]) => code), books);
-  const accounts = used.map(([code, sum]) => ({ code, name: books.name(code), type: "", ...kinds.get(code), ...sum, net: sum.debit - sum.credit })).sort(byText("name", "code"));
-  const open = accounts.filter((row) => !row.type); const differs = accounts.filter((row) => row.differs);
-  const differing = differs.length ? [`Chart of Accounts Setup is followed for ${differs.length} ${differs.length === 1 ? "account" : "accounts"} that the masters place elsewhere: ${differs.slice(0, 5).map((row) => `${row.name} (${row.code}) as ${TYPES[row.type]}, not ${TYPES[row.differs]}`).join("; ")}${differs.length > 5 ? ` and ${differs.length - 5} more` : ""}.`] : [];
-  if (slug === "trial-balance") {
-    const difference = accounts.reduce((sum, row) => sum + row.net, 0);
-    return { columns: [column("code", "Account Code"), column("name", "Account Name", "text", NAME), column("type", "Classification"), money("debit", "Total Debit"), money("credit", "Total Credit"), money("closingDr", "Closing Debit"), money("closingCr", "Closing Credit")],
-      rows: accounts.map((row) => ({ code: row.code, name: row.name, type: TYPES[row.type] || "Not classified", debit: rupees(row.debit), credit: rupees(row.credit), closingDr: rupees(Math.max(row.net, 0)), closingCr: rupees(Math.max(-row.net, 0)) })),
-      notices: [...(difference ? [`Debit and credit differ by ${side(difference)}.`] : []), ...(open.length ? [`${open.length} ${open.length === 1 ? "account is" : "accounts are"} not classified. ${explainOpen(open)}`] : []), ...differing] };
-  }
-  // An account whose debit and credit cancel out changes neither side, so it does not stop the report.
-  const blocking = open.filter((row) => row.net);
-  if (blocking.length) throw refuse(`${blocking.length} ${blocking.length === 1 ? "account" : "accounts"} could not be placed in this report. ${explainOpen(blocking)} Correct the account in its master, or choose its type in Chart of Accounts Setup, then generate again.`, 409);
-  const profit = -accounts.filter((row) => ["INCOME", "EXPENSE"].includes(row.type)).reduce((sum, row) => sum + row.net, 0);
-  const left = period ? ["EXPENSE"] : ["LIABILITY", "EQUITY"]; const right = period ? ["INCOME"] : ["ASSET"];
-  const rows = [...left, ...right].flatMap((type) => accounts.filter((row) => row.type === type && row.net).map((row) => { const onLeft = left.includes(type); const debitSide = ["EXPENSE", "ASSET"].includes(type) ? row.net : -row.net; return { section: TYPES[type], code: row.code, name: row.name, left: onLeft ? rupees(debitSide) : 0, right: onLeft ? 0 : rupees(debitSide) }; }));
-  // Shown only, never posted: the result that makes the two sides equal.
-  if (profit) rows.push(period ? { section: "Result", code: "", name: profit > 0 ? "Net Profit" : "Net Loss", left: rupees(Math.max(profit, 0)), right: rupees(Math.max(-profit, 0)) } : { section: "Capital", code: "", name: profit > 0 ? "Profit to date" : "Loss to date", left: rupees(profit), right: 0 });
-  const gap = rows.reduce((sum, row) => sum + paise(row.left) - paise(row.right), 0);
-  return { columns: [column("section", "Section"), column("code", "Account Code"), column("name", "Account Name", "text", NAME), money("left", period ? "Expenses" : "Liabilities and Capital"), money("right", period ? "Income" : "Assets")], rows, info: !gap,
-    notices: [...(gap ? [`The two sides differ by ${rupees(Math.abs(gap)).toFixed(2)}.`] : []), period ? `${profit < 0 ? "Net loss" : "Net profit"} of the period: ${rupees(Math.abs(profit)).toLocaleString("en-IN", { minimumFractionDigits: 2 })}.` : "Profit or loss to date is worked out from the posted income and expenses; it is not a posted entry.", STOCK_NOTE, ...differing] };
 }
 
 async function journalRegister({ scope, filters }) {

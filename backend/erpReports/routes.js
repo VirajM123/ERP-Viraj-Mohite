@@ -6,6 +6,7 @@ import { erpReportBySlug, readErpFilters } from "../../shared/erpReportDefinitio
 import { viewTable } from "../../shared/salesReportTable.js";
 import { adminReport } from "./admin.js";
 import { ACTIVE_BILL, collection, column, compareText, loadMasters, refuse, text } from "./common.js";
+import { billProfitReport } from "./billProfit.js";
 import { duesReport } from "./dues.js";
 import { financialReport, loadBooks } from "./financial.js";
 import { gstReport, gstr1Sections } from "./gst.js";
@@ -15,7 +16,7 @@ import { stockReport } from "./stock.js";
 
 const SOURCES = { "Purchase Reports": purchaseReport, "Load Reports": loadReport, "Inventory and Stock": stockReport, "Customers and Receivables": duesReport, "Suppliers and Payables": duesReport, "GST and Tax": gstReport, "Financial and Accounting": financialReport, "Banking and Cheques": adminReport, "Distribution and Delivery": loadReport, "Product and Master Data": adminReport, Administration: adminReport };
 const LEDGERS = ["party-ledger", "customer-statement", "supplier-statement"];
-const sourceOf = (report) => (LEDGERS.includes(report.slug) ? financialReport : report.slug === "supplier-debit-notes" ? purchaseReport : SOURCES[report.category]);
+const sourceOf = (report) => (LEDGERS.includes(report.slug) ? financialReport : report.slug === "supplier-debit-notes" ? purchaseReport : report.slug === "bill-profit" ? billProfitReport : SOURCES[report.category]);
 
 async function generate(req, scope, report, filters) {
   for (const [field, source, key] of [["companyCode", "Mas_Company", "companyCode"], ["godownCode", "Mas_Godown", "godownCode"]]) {
@@ -120,12 +121,12 @@ export default function createErpReportsRouter(securityRouter) {
     const everything = body.pageSize === "all"; const pageSize = everything ? 0 : Number(body.pageSize ?? 50); const page = Number(body.page ?? 1); const { toggled = [] } = body;
     if (!Number.isInteger(page) || page < 1 || !Number.isInteger(pageSize) || pageSize < 0 || pageSize > 250 || (!everything && pageSize === 0)) throw refuse("Page and rows per page are not valid.");
     if (!Array.isArray(toggled) || toggled.length > 5000 || toggled.some((key) => typeof key !== "string")) throw refuse("The opened and closed groups are not valid.");
-    const result = await resultFor(req, scope, report, filters, text(body.snapshot)); const { columns, lineLevel = false, partialBills = false, bridge = null, notices = [], info = false, groupName = "", generatedAt } = result; const groupKey = body.group === "none" ? "" : result.groupKey || "";
+    const result = await resultFor(req, scope, report, filters, text(body.snapshot)); const { columns, lineLevel = false, partialBills = false, bridge = null, notices = [], info = false, statement = false, groupName = "", generatedAt } = result; const groupKey = body.group === "none" ? "" : result.groupKey || "";
     // A file always gets every row, whatever is closed on the screen.
     const groups = groupKey && !everything ? { collapseAll: body.collapseAll === true, toggled, focusGroup: text(body.focusGroup) } : {};
-    const { rows, ...view } = viewTable({ rows: result.rows, columns, groupKey, ...groups, search: String(body.search || "").slice(0, 200), sortKey: text(body.sortKey), sortDirection: body.sortDirection === -1 ? -1 : 1, page, pageSize });
-    const keys = [...new Set([...columns.map((entry) => entry.key), ...(groupKey ? [groupKey] : [])])];
-    return { ...view, columns, groupKey, groupable: Boolean(result.groupKey), groupName, lineLevel, partialBills, bridge, notices, info, generatedAt, firmName: req.auth.firmName || "", filters, keys, rows: rows.map((row) => keys.map((key) => row[key] ?? null)) };
+    const { rows, ...view } = viewTable({ rows: result.rows, columns, groupKey, ...groups, search: String(body.search || "").slice(0, 200), sortKey: statement ? "" : text(body.sortKey), sortDirection: body.sortDirection === -1 ? -1 : 1, page, pageSize });
+    const keys = [...new Set([...columns.map((entry) => entry.key), ...(statement ? ["kind", "bold", "section"] : []), ...(groupKey ? [groupKey] : [])])];
+    return { ...view, columns, groupKey, groupable: Boolean(result.groupKey), groupName, lineLevel, partialBills, bridge, notices, info, statement, generatedAt, firmName: req.auth.firmName || "", filters, keys, rows: rows.map((row) => keys.map((key) => row[key] ?? null)) };
   }));
   return router;
 }

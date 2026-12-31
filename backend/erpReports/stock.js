@@ -11,7 +11,7 @@ export const ADJUSTMENT = { IN: "Stock In", OUT: "Stock Out", DAMAGE_IN: "Self D
 const EFFECT = { IN: [1, 0], OUT: [-1, 0], DAMAGE_IN: [-1, 1], DAMAGE_OUT: [0, -1] };
 
 /** Every line that moved stock on the given dates, from the documents themselves. */
-export async function readMoves(scope, dates, { godownCode = "", product = "" } = {}) {
+export async function readMoves(scope, dates, { godownCode = "", product = "", only = "" } = {}) {
   const moves = []; const wanted = (code) => !product || code === product;
   const projection = { BillDate: 1, BillSeries: 1, BillNo: 1, PartyCode: 1, PartyName: 1, GDCode: 1, invoiceDate: 1, vouSer: 1, vouNo: 1, supplierCode: 1, supplierName: 1, gdCode: 1, invoiceNumber: 1, VDate: 1, CreditNoteSeries: 1, CreditNoteNo: 1, DebitNoteSeries: 1, DebitNoteNo: 1, SupplierCode: 1, SupplierName: 1, createdAt: 1, items: 1 };
   const sources = [
@@ -26,17 +26,17 @@ export async function readMoves(scope, dates, { godownCode = "", product = "" } 
       for (const item of itemsOf(document)) {
         const line = readItem(item); const total = line.baseQty + line.baseFree; if (!line.productCode || !wanted(line.productCode) || !total) continue;
         const damaged = line.damaged && (kind === "Credit Note" || kind === "Debit Note"); const stockKey = kind === "Sale" ? item.salesStockKey : null;
-        moves.push({ kind, date: day(date), document: number, partyCode: text(partyCode), partyName: text(partyName), godown: text(godown), productCode: line.productCode, productName: line.productName, batch: batchOf(stockKey?.batchNo ?? line.batch), mrp: Number(stockKey?.mrp ?? line.mrp) || 0, saleable: damaged ? 0 : sign * total, damaged: damaged ? sign * total : 0, paid: line.baseQty, free: line.baseFree, at: document.createdAt, sourceId: String(document._id) });
+        moves.push({ kind, date: day(date), document: number, partyCode: text(partyCode), partyName: text(partyName), godown: text(godown), productCode: line.productCode, productName: line.productName, batch: batchOf(stockKey?.batchNo ?? line.batch), mrp: Number(stockKey?.mrp ?? line.mrp) || 0, saleable: damaged ? 0 : sign * total, damaged: damaged ? sign * total : 0, paid: line.baseQty, free: line.baseFree, rate: kind === "Purchase" ? Number(line.basis?.basicRate) || numberOf(item, "purRate", "purchaseRate", "PRate") : kind === "Sale" ? numberOf(item, "purchaseRate", "PRate") || numberOf(line.batchRow, "PRate", "purchaseRate") : 0, at: document.createdAt, sourceId: String(document._id) });
       }
     }
   };
   const adjustments = async () => {
     for await (const row of collection("T_Stock_Adjustment").find({ ...scope, Status: "COMPLETED", VoucherDate: dates, ...(godownCode ? { GDCode: godownCode } : {}), ...(product ? { ProdCode: product } : {}) })) {
       const [saleable, damaged] = EFFECT[text(row.AdjustmentType).toUpperCase()] || [0, 0]; const total = adjustmentQty(row);
-      moves.push({ kind: ADJUSTMENT[text(row.AdjustmentType).toUpperCase()] || text(row.AdjustmentType), date: day(row.VoucherDate), document: text(row.VoucherNo), partyCode: "", partyName: text(row.Narration), godown: text(row.GDCode), productCode: text(row.ProdCode), productName: text(row.ProductName), batch: batchOf(row.Batch), mrp: Number(row.MRP) || 0, saleable: saleable * total, damaged: damaged * total, paid: Number(row.Qty) || total, free: Number(row.FreeQty) || 0, at: row.createdAt, sourceId: String(row._id) });
+      moves.push({ kind: ADJUSTMENT[text(row.AdjustmentType).toUpperCase()] || text(row.AdjustmentType), date: day(row.VoucherDate), document: text(row.VoucherNo), partyCode: "", partyName: text(row.Narration), godown: text(row.GDCode), productCode: text(row.ProdCode), productName: text(row.ProductName), batch: batchOf(row.Batch), mrp: Number(row.MRP) || 0, saleable: saleable * total, damaged: damaged * total, paid: Number(row.Qty) || total, free: Number(row.FreeQty) || 0, rate: Number(row.PRate) || 0, at: row.createdAt, sourceId: String(row._id) });
     }
   };
-  await Promise.all([...sources.map(read), adjustments()]);
+  await Promise.all([...sources.filter(([name]) => !only || name === only).map(read), ...(only ? [] : [adjustments()])]);
   return moves;
 }
 
@@ -48,9 +48,21 @@ export const expiryDay = (value) => {
   return found ? `${found[3]}-${found[2].padStart(2, "0")}-${found[1].padStart(2, "0")}` : whole;
 };
 
-const loadStock = async (scope, filters, { damaged = false } = {}) => {
+export const loadStock = async (scope, filters, { damaged = false } = {}) => {
   const rows = await collection(damaged ? "Mas_DamStock" : "Mas_Stock").find({ ...scope, ...(damaged ? { isActive: { $ne: false } } : {}), ...(filters.godownCode ? { GDCode: filters.godownCode } : {}), ...(filters.productCodes?.length ? { ProdCode: { $in: filters.productCodes } } : {}) }).toArray();
   return rows.map((row) => ({ godownCode: text(row.GDCode), productCode: text(row.ProdCode), batch: batchOf(row.Batch), mrp: Number(row.MRP) || 0, prate: Number(row.PRate) || 0, srate: Number(row.SRate) || 0, quantity: Number(row.Qty) || 0, expiry: expiryDay(row.ExpDt), made: expiryDay(row.MfgDt), boxPack: Number(row.BoxPack) || 1, locked: /^y/i.test(text(row.IsLocked)) }));
+};
+
+/** The stock record that a document line belongs to: by godown, product, batch and MRP, or by batch alone when that is one record. */
+export const stockFinder = (stocks) => {
+  const byKey = new Map(); const byBatch = new Map();
+  for (const stock of stocks) { const key = keyOf(stock.godownCode, stock.productCode, stock.batch, stock.mrp); if (!byKey.has(key)) byKey.set(key, stock); const loose = keyOf(stock.godownCode, stock.productCode, stock.batch, 0); byBatch.set(loose, byBatch.has(loose) ? null : stock); }
+  return (move) => {
+    const key = keyOf(move.godown, move.productCode, move.batch, move.mrp); const found = byKey.get(key) || byBatch.get(keyOf(move.godown, move.productCode, move.batch, 0)); if (found) return { stock: found, added: false };
+    // A document can name a batch that has no stock record; its quantity still has to be taken back.
+    const stock = { godownCode: move.godown, productCode: move.productCode, batch: move.batch, mrp: move.mrp, prate: 0, srate: 0, quantity: 0, expiry: "", made: "", boxPack: 1, note: "Not in the stock record" };
+    byKey.set(key, stock); stocks.push(stock); return { stock, added: true };
+  };
 };
 
 const C = {
@@ -69,14 +81,10 @@ export async function stockReport({ slug, scope, filters }) {
   const repeated = [...same.values()].filter((count) => count > 1).length;
   if (repeated) notices.push(`${repeated} stock ${repeated === 1 ? "record is" : "records are"} saved more than once for the same godown, product, batch and MRP. All of them are listed and counted.`);
   if (slug === "stock-as-on") { // Today as well: a document can carry a later date.
-    const byKey = new Map(); const byBatch = new Map(); const wanted = new Set(filters.productCodes);
-    for (const stock of stocks) { const key = keyOf(stock.godownCode, stock.productCode, stock.batch, stock.mrp); if (!byKey.has(key)) byKey.set(key, stock); const loose = keyOf(stock.godownCode, stock.productCode, stock.batch, 0); byBatch.set(loose, byBatch.has(loose) ? null : stock); }
-    let unmatched = 0;
+    const wanted = new Set(filters.productCodes); const stockOf = stockFinder(stocks); let unmatched = 0;
     for (const move of await readMoves(scope, after(filters.asOnDate), { godownCode: filters.godownCode })) {
       if (!move.saleable || (wanted.size && !wanted.has(move.productCode))) continue;
-      const key = keyOf(move.godown, move.productCode, move.batch, move.mrp); let stock = byKey.get(key) || byBatch.get(keyOf(move.godown, move.productCode, move.batch, 0));
-      // A later document can name a batch that has no stock record; its quantity still has to be taken back.
-      if (!stock) { stock = { godownCode: move.godown, productCode: move.productCode, batch: move.batch, mrp: move.mrp, prate: 0, srate: 0, quantity: 0, expiry: "", made: "", boxPack: 1, note: "Not in the stock record" }; byKey.set(key, stock); stocks.push(stock); unmatched += 1; }
+      const { stock, added } = stockOf(move); if (added) unmatched += 1;
       stock.quantity -= move.saleable;
     }
     if (unmatched) notices.push(`${unmatched} batch ${unmatched === 1 ? "line" : "lines"} moved after this date without a stock record. They are listed with the note "Not in the stock record" and have no purchase rate.`);

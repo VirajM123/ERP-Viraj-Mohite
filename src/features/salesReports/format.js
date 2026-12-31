@@ -6,6 +6,8 @@ const quantities = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 3 });
 export const NUMERIC = new Set(["money", "rate", "qty", "int", "percent", "serial"]);
 export const isRight = (column) => NUMERIC.has(column.type) || column.type === "right";
 export const showDate = (value) => (/^\d{4}-\d{2}-\d{2}/.test(value || "") ? value.slice(0, 10).split("-").reverse().join("/") : String(value ?? ""));
+/** In a statement: the cells of a heading or total. row.bold names the side of a two-sided statement that is one. */
+export const isStrong = (row, column) => Boolean(row.kind) || (row.bold ? !column.side || row.bold.includes(column.side) : false);
 export const showNumber = (value) => quantities.format(value);
 
 export const showCell = (column, value) => {

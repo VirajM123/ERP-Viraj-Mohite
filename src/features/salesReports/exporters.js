@@ -35,7 +35,7 @@ export const buildPdf = (JsPdf, autoTable, layout) => {
     head: [columns.map((column) => column.label)],
     body: layout.lines.map((line) => (line.kind === "group"
       ? [{ content: line.text, colSpan: columns.length, styles: { fontStyle: "bold", fillColor: [237, 244, 252], halign: "left" } }]
-      : line.values.map((value, index) => ({ content: showCell(columns[index], value), ...(line.kind === "row" ? {} : { styles: { fontStyle: "bold", fillColor: line.kind === "total" ? [217, 231, 248] : [237, 244, 252] } }) })))),
+      : line.values.map((value, index) => ({ content: showCell(columns[index], value), ...(line.kind === "row" ? (line.strong?.[index] ? { styles: { fontStyle: "bold" } } : {}) : { styles: { fontStyle: "bold", fillColor: line.kind === "total" ? [217, 231, 248] : [237, 244, 252] } }) })))),
     styles: { fontSize: columns.length > 22 ? 5.5 : columns.length > 11 ? 6.5 : 8, cellPadding: 1, overflow: "linebreak", lineColor: [203, 213, 225], lineWidth: 0.1, textColor: 20 },
     headStyles: { fillColor: [36, 84, 154], textColor: 255 },
     // Figures keep to one line; names take the room that is left and wrap.
@@ -53,13 +53,13 @@ export const buildPdf = (JsPdf, autoTable, layout) => {
 
 const escape = (value) => String(value ?? "").replace(/[&<>"]/g, (letter) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[letter]);
 export const buildPrintHtml = (layout) => {
-  const { columns } = layout; const cells = (line) => line.values.map((value, index) => `<td${isRight(columns[index]) ? ' class="r"' : ""}>${escape(showCell(columns[index], value))}</td>`).join("");
+  const { columns } = layout; const cells = (line) => line.values.map((value, index) => `<td${isRight(columns[index]) ? ` class="r${line.strong?.[index] ? " b" : ""}"` : line.strong?.[index] ? ' class="b"' : ""}>${escape(showCell(columns[index], value))}</td>`).join("");
   const size = columns.length > 22 ? 5.5 : columns.length > 15 ? 6.5 : columns.length > 10 ? 7.5 : 9;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${escape(layout.title)}</title><style>
 @page{size:A4 ${columns.length > 7 ? "landscape" : "portrait"};margin:8mm}*{box-sizing:border-box}body{margin:0;font:${size}pt Arial,"Nirmala UI",sans-serif;color:#111;-webkit-print-color-adjust:exact;print-color-adjust:exact}
 h1{margin:0;font-size:14pt;color:#24549a}h2{margin:2px 0;font-size:10pt}p{margin:2px 0 6px;font-size:8pt}table{width:100%;border-collapse:collapse}thead{display:table-header-group}tr{break-inside:avoid}
 th,td{border:.4pt solid #b8c4d6;padding:1.5pt 2.5pt;text-align:left;vertical-align:top;overflow-wrap:break-word}th{background:#24549a;color:#fff}.r{text-align:right;font-variant-numeric:tabular-nums}td.r{white-space:nowrap}
-.group td{font-weight:700;background:#edf4fc;break-after:avoid}.subtotal td{font-weight:700;background:#edf4fc}.total td{font-weight:700;background:#d9e7f8}</style></head><body>
+.b{font-weight:700}.group td{font-weight:700;background:#edf4fc;break-after:avoid}.subtotal td{font-weight:700;background:#edf4fc}.total td{font-weight:700;background:#d9e7f8}</style></head><body>
 <h1>${escape(layout.title)}</h1><h2>${escape(layout.firm)}</h2><p>${layout.about.map(escape).join(" &nbsp;|&nbsp; ")}</p>
 <table><thead><tr>${columns.map((column) => `<th${isRight(column) ? ' class="r"' : ""}>${escape(column.label)}</th>`).join("")}</tr></thead><tbody>${layout.lines.map((line) => (line.kind === "group" ? `<tr class="group"><td colspan="${columns.length}">${escape(line.text)}</td></tr>` : `<tr class="${line.kind}">${cells(line)}</tr>`)).join("")}</tbody></table>
 ${layout.reconciliation.length ? `<p>${escape(bridgeText(layout.reconciliation))}</p>` : ""}</body></html>`;

@@ -97,6 +97,7 @@
 .sr-grid .sr-group.is-closed td { height: 28px; background: #eaf1fb; font-weight: 600; } .sr-grid .sr-group.is-closed td:not(:first-child) { padding: 0 8px; } .sr-grid .sr-group.is-closed:hover td { background: #dce8f8; }
 .sr-grid .sr-brief { color: var(--erp-text-secondary); font-weight: 400 !important; } .sr-brief > span { margin-right: 16px; } .sr-brief b { color: var(--erp-text); font-weight: 600; }
 .sr-grid .sr-subtotal td { background: #edf4fc; font-weight: 600; }
+.sr-grid .is-strong { font-weight: 600; } .sr-grid .sr-row.is-title td { background: #dce8f8; color: #0b2453; } .sr-grid .sr-row.is-subtotal td { background: #edf4fc; } .sr-grid .sr-row.is-total td { background: #d3e3f7; } .sr-grid th > button:disabled { cursor: default; opacity: 1; color: #fff; }
 .sr-grid tfoot td { position: sticky; z-index: 4; bottom: 0; border-top: 1px solid #86a9d6; border-bottom: 0; background: #d3e3f7; font-weight: 600; } .sr-grid tfoot .is-pinned { z-index: 6; }
 
 .sr-pages { display: flex; flex: none; align-items: center; gap: 6px; min-height: 34px; padding: 2px 8px; border-top: 1px solid var(--erp-border); color: var(--erp-text-secondary); font-size: 12px; white-space: nowrap; } .sr-pages em { font-style: normal; }

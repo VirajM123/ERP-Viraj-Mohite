@@ -16,7 +16,7 @@ export const readPurchaseLine = (item) => {
   const savedNet = pick(item, "amount", "Amount", "netAmount", "NetAmount");
   return {
     ...line, rate, baseRate: Number(line.basis?.basicRate) || (line.basis?.rateBasis === "SELECTED" && Number(line.basis.factor) > 0 ? rate / Number(line.basis.factor) : rate),
-    hsn: text(item.hsn, item.HSNCode, item.hsnCode), gstRate: numberOf(item, "gst", "GST", "gstPercent", "tax"), boxPack: numberOf(item, "boxPack", "BoxPack") || numberOf(line.batchRow, "BoxPack") || 1,
+    cess: paise(numberOf(item, "CessAmount", "cessAmount", "cessAmt")), hsn: text(item.hsn, item.HSNCode, item.hsnCode), gstRate: numberOf(item, "gst", "GST", "gstPercent", "tax"), boxPack: numberOf(item, "boxPack", "BoxPack") || numberOf(line.batchRow, "BoxPack") || 1,
     paise: { gross, tpr, scheme, cd, otherDiscount: gross - taxable - tpr - scheme - cd, taxable, cgst, sgst, igst, gst, net: savedNet === undefined ? taxable + gst : paise(savedNet) },
   };
 };
@@ -35,6 +35,7 @@ export const readPurchase = (bill, masters) => {
   return finish({
     kind: "PURCHASE", sign: 1, id: String(bill._id), date: day(bill.invoiceDate), series: text(bill.vouSer), number: bill.vouNo ?? "", document: numbered(bill.vouSer, bill.vouNo), invoiceNo: text(bill.invoiceNumber), against: "", isIgst: /^y/i.test(text(bill.isIgst)),
     supplierCode: text(bill.supplierCode), supplierName: text(bill.supplierName), companyCode: company.code, companyName: company.name, godownCode: text(bill.gdCode), godownName: masters.godown(bill.gdCode, bill.godownName), narration: text(bill.narration), status: "",
+    head: { mrp: paise(bill.mrpTotal), cess: paise(bill.ceBsAmt), tcs: paise(bill.tcbAmount), tds: paise(bill.tdsAmount), otherLess: paise(bill.diBc1) + paise(bill.diBc2) + paise(bill.diBc3), surcharge: paise(bill.surcharge) },
     net, roundOff, addLess,
     lines: items.length ? items.map(readPurchaseLine) : [{ ...readItem(), productName: "(Bill saved without product lines)", rate: 0, baseRate: 0, hsn: "", gstRate: 0, boxPack: 1, paise: { gross, tpr: 0, scheme: 0, cd: 0, otherDiscount: gross + gst - lineNet, taxable: lineNet - gst, cgst, sgst, igst, gst, net: lineNet } }],
   });

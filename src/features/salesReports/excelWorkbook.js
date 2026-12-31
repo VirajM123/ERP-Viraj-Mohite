@@ -17,7 +17,7 @@ const FONTS = {
   head: '<b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Calibri"/>', group: `<b/><sz val="10"/><color rgb="${BLUE}"/><name val="Calibri"/>`,
 };
 const FILLS = { none: "", grey: "", head: BLUE, group: "FFDCE8F8", subtotal: "FFEDF4FC", total: "FFC9DDF5" };
-const ROW_FONT = { row: "body", group: "group", subtotal: "bold", total: "bold" };
+const ROW_FONT = { row: "body", strong: "bold", group: "group", subtotal: "bold", total: "bold" };
 
 // Characters that XML cannot hold are left out.
 const xml = (text) => String(text).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -78,21 +78,21 @@ export const buildWorkbook = (context) => {
   sheet.write(`<row r="3">${words("A", 3, brief(period), style("bold"))}</row><row r="4" ht="18" customHeight="1">${words("A", 4, [brief(others), ...(search ? [`Search: ${search}`] : []), `Rows: ${showNumber(data.count)}`].filter(Boolean).join("   |   "), style())}</row>`);
   sheet.write(`<row r="${HEAD}" ht="30" customHeight="1">${columns.map((column, index) => words(names[index], HEAD, column.label, style("head", { fill: "head", right: isRight(column), wrap: true, middle: true, indent: true }))).join("")}</row>`);
   const wraps = columns.map((column) => !isRight(column) && column.type !== "date");
-  const plain = Object.fromEntries(Object.keys(ROW_FONT).map((kind) => [kind, columns.map((column, index) => style(ROW_FONT[kind], { fill: kind === "row" ? "none" : kind, format: FORMATS[column.type] ? column.type : "", right: isRight(column), wrap: kind === "row" && wraps[index], indent: true }))]));
+  const plain = Object.fromEntries(Object.keys(ROW_FONT).map((kind) => [kind, columns.map((column, index) => style(ROW_FONT[kind], { fill: kind === "row" || kind === "strong" ? "none" : kind, format: FORMATS[column.type] ? column.type : "", right: isRight(column), wrap: (kind === "row" || kind === "strong") && wraps[index], indent: true }))]));
   // Excel would write a whole quantity as "1." in the format that allows decimals.
-  const wholeQty = Object.fromEntries(Object.keys(ROW_FONT).map((kind) => [kind, style(ROW_FONT[kind], { fill: kind === "row" ? "none" : kind, format: "int", right: true })]));
-  const beside = Object.fromEntries(Object.keys(ROW_FONT).map((kind) => [kind, style(ROW_FONT[kind], { fill: kind === "row" ? "none" : kind, indent: true })]));
-  let at = HEAD;
+  const wholeQty = Object.fromEntries(Object.keys(ROW_FONT).map((kind) => [kind, style(ROW_FONT[kind], { fill: kind === "row" || kind === "strong" ? "none" : kind, format: "int", right: true })]));
+  const beside = Object.fromEntries(Object.keys(ROW_FONT).map((kind) => [kind, style(ROW_FONT[kind], { fill: kind === "row" || kind === "strong" ? "none" : kind, indent: true })]));
+  const bold = plain.strong; let at = HEAD;
   for (const line of exportLines(context)) {
     at += 1; const s = plain[line.kind]; let cells = ""; let tall = 1;
     if (line.kind === "group") cells = names.map((name, index) => (index ? `<c r="${name}${at}" s="${beside.group}"/>` : words(name, at, line.text, beside.group))).join("");
     else for (let index = 0; index < columns.length; index += 1) {
-      const value = line.values[index]; const column = columns[index];
+      const value = line.values[index]; const column = columns[index]; const own = line.kind === "row" && line.strong?.[index] ? bold[index] : s[index];
       if (value === null || value === "") { if (line.kind !== "row") cells += `<c r="${names[index]}${at}" s="${s[index]}"/>`; }
-      else if (typeof value === "number") cells += figure(names[index], at, value, column.type === "qty" && Number.isInteger(value) ? wholeQty[line.kind] : s[index]);
+      else if (typeof value === "number") cells += figure(names[index], at, value, column.type === "qty" && Number.isInteger(value) ? wholeQty[line.kind] : own);
       else if (column.type === "date" && isDay(value)) cells += figure(names[index], at, dayNumber(value), s[index]);
       else {
-        const shown = column.type === "month" ? showCell(column, value) : value; cells += words(names[index], at, shown, line.kind === "row" ? s[index] : beside[line.kind]);
+        const shown = column.type === "month" ? showCell(column, value) : value; cells += words(names[index], at, shown, line.kind === "row" ? own : beside[line.kind]);
         if (line.kind === "row" && wraps[index]) tall = Math.max(tall, Math.ceil((String(shown).length * WIDE) / (widths[index] - 1)));
       }
     }

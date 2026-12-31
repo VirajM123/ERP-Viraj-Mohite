@@ -426,6 +426,7 @@ const allReportItems = [
   { name: "Bank Book", category: "Financial", description: "Bank account transactions from posted journals.", icon: Landmark },
   { name: "Day Book", category: "Financial", description: "Chronological daily accounting entries.", icon: CalendarDays },
   { name: "Profit & Loss", category: "Financial", description: "Income and expense summary from posted journals.", icon: TrendingUp },
+  { name: "Bill Wise Profit", category: "Financial", description: "Sales, cost and gross profit of every bill, at the purchase rate saved on the bill.", icon: TrendingUp },
   { name: "Balance Sheet", category: "Financial", description: "Account balances for assets and liabilities.", icon: Scale },
   { name: "Stock Movement Ledger", category: "Stock", description: "Immutable inward and outward movement history.", icon: ArrowLeftRight },
   { name: "Credit Control Report", category: "Control", description: "Credit limits, blacklisting, overdue and outstanding exposure.", icon: ShieldAlert },

@@ -209,6 +209,11 @@ const billIrn = (bill) => text(bill.IRNNo, bill.irnNo, bill.IrnNo, bill.historic
 const billNumber = (bill) => text(bill.BillNo, bill.VNo);
 const placeOfSupply = (account, document) => text(account?.state, document.PlaceOfSupply, document.placeOfSupply);
 
+// B2C Large: an inter-state invoice to an unregistered buyer above 2.5 lakh, and above 1 lakh for
+// invoices from August 2024 (Notification 12/2024 - Central Tax).
+export const largeInvoiceLimit = (date) => (text(date).slice(0, 10) >= "2024-08-01" ? 100000 : 250000);
+export const isLargeInvoice = (bill) => salesDocumentValue(bill) > largeInvoiceLimit(bill.BillDate);
+
 const makeSupplyRateRow = (bill, account, group) => ({
   InvoiceNo: billNumber(bill),
   InvoiceDate: formatGstrDate(bill.BillDate),
@@ -285,7 +290,7 @@ export const buildGstr1Sections = (bills, creditNotes, accountMap, filters = {})
       if (isRegistered(account)) {
         b2b.push({ ...base, GSTNo: text(account.gstNo), ReverseCharge: "N", InvoiceType: "Regular", IRNNo: billIrn(bill) });
       } else {
-        const interstateLarge = Boolean(group.igst) && salesDocumentValue(bill) > 250000;
+        const interstateLarge = Boolean(group.igst) && isLargeInvoice(bill);
         if (interstateLarge) b2cl.push(base);
         else b2csDetails.push({ ...base, Type: "OE" });
       }
@@ -303,6 +308,9 @@ export const buildGstr1Sections = (bills, creditNotes, accountMap, filters = {})
     }
   });
 
+  // largeCredits: the notes that belong to a B2C Large invoice. The credit notes of all other unregistered
+  // buyers then lower B2CS, as minus rows of their own. Without it every such note is listed in Cdnur.
+  const smallCredits = new Map();
   const registeredCredits = [];
   const unregisteredCredits = [];
   creditDocuments.filter(active).forEach((note) => {
@@ -319,8 +327,13 @@ export const buildGstr1Sections = (bills, creditNotes, accountMap, filters = {})
         BillSeries: text(note.BillSeries), BillNo: text(note.BillNo), IRNNo: billIrn(note),
       };
       if (isRegistered(account)) registeredCredits.push(common);
-      else unregisteredCredits.push({
-        URType: "B2CS", ReceiptNo: common.ReceiptNo, ReceiptDate: common.ReceiptDate, DocumentType: "C",
+      else if (filters.largeCredits && !filters.largeCredits.has(note)) {
+        const values = { Taxable: group.taxable, CessAmt: group.cess, IGSTValue: group.igst, CGSTValue: group.cgst, SGSTValue: group.sgst, DeemedTaxableValue: group.taxable, MRPValue: group.mrpValue, InvoiceValue: creditNoteValue };
+        const key = `${common.PlaceOfSupply}|${group.rate}|${common.SalesType}`;
+        if (!smallCredits.has(key)) smallCredits.set(key, { Details: "Credit notes", Type: "OE", PlaceOfSupply: common.PlaceOfSupply, ApplicableTaxRate: "", Rate: group.rate, ECommerceGSTIN: "", SalesType: common.SalesType });
+        const target = smallCredits.get(key); Object.entries(values).forEach(([field, value]) => { target[field] = round(number(target[field]) - number(value)); });
+      } else unregisteredCredits.push({
+        URType: filters.largeCredits ? "B2CL" : "B2CS", ReceiptNo: common.ReceiptNo, ReceiptDate: common.ReceiptDate, DocumentType: "C",
         CreditNoteNo: common.CreditNoteNo, CreditNoteDate: common.CreditNoteDate, Reason: common.Reason,
         PlaceOfSupply: common.PlaceOfSupply, CreditNoteValue: common.CreditNoteValue, Rate: common.Rate,
         Taxable: common.Taxable, CessAmt: common.CessAmt, PreGST: common.PreGST, Narration: common.Narration,
@@ -348,7 +361,7 @@ export const buildGstr1Sections = (bills, creditNotes, accountMap, filters = {})
   return [
     section("B2B", numberRows(addTotalsRow(b2b, "InvoiceNo", ["Taxable", "CessAmt", "IGSTValue", "CGSTValue", "SGSTValue"]))),
     section("B2CL", numberRows(addTotalsRow(b2cl, "InvoiceNo", ["Taxable", "CessAmt"]))),
-    section("B2CS", numberRows(addTotalsRow([...b2csAggregates.values()], "PlaceOfSupply", ["Taxable", "CessAmt", "IGSTValue", "CGSTValue", "SGSTValue", "DeemedTaxableValue", "MRPValue", "InvoiceValue"]))),
+    section("B2CS", numberRows(addTotalsRow([...b2csAggregates.values(), ...smallCredits.values()], "PlaceOfSupply", ["Taxable", "CessAmt", "IGSTValue", "CGSTValue", "SGSTValue", "DeemedTaxableValue", "MRPValue", "InvoiceValue"]))),
     section("Cdnr", numberRows(addTotalsRow(registeredCredits, "CreditNoteNo", ["Taxable", "CessAmt"]))),
     section("Cdnur", numberRows(addTotalsRow(unregisteredCredits, "CreditNoteNo", ["Taxable", "CessAmt"]))),
     section("HSN", hsnRows(null)),

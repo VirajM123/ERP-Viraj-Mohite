@@ -1,17 +1,23 @@
 import React, { useEffect, useMemo, useRef } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { isTotalled } from "../../../shared/salesReportTable.js";
-import { isRight, showCell, showNumber } from "./format.js";
+import { isRight, isStrong, showCell, showNumber } from "./format.js";
 
 const WIDTH = { money: 104, rate: 92, qty: 88, int: 78, percent: 88, serial: 56, date: 88, month: 96, right: 80, text: 96 };
 const BRIEF = [["baseQty", "Qty", "qty"], ["baseFree", "Free", "qty"], ["taxable", "Taxable", "money"], ["net", "Net (incl. GST)", "money"]];
 // Wide enough for the heading and for the total, which is the longest figure.
+// A statement has no footer: its own figures decide, and its names are short enough for a narrower column.
+const statementWidth = (column, rows) => Math.max(rows.reduce((longest, row) => Math.max(longest, row[column.key] === null || row[column.key] === undefined ? 0 : showCell(column, row[column.key]).length), 0) * 8 + 22, column.side && column.wide ? 210 : 0);
 const widthOf = (column, custom, total) => custom[column.key] || Math.max(isTotalled(column) ? showCell(column, total).length * 7.4 + 20 : 0, column.wide ? 270 : column.medium ? 150 : WIDTH[column.type] || 96, Math.round(column.label.length * 7.4) + 26);
 
 export default function ReportGrid({ data, columns, view, onSort, widths, onWidths, searching, onToggle, focusGroup }) {
   const grid = useRef(null);
   const drag = useRef(null);
-  const sizes = columns.map((column) => Math.ceil(widthOf(column, widths, data.totals[column.key])));
+  const sizes = columns.map((column) => {
+    if (!data.statement || widths[column.key]) return Math.ceil(widthOf(column, widths, data.totals[column.key]));
+    if (column.type === "money") return Math.ceil(Math.max(88, statementWidth(column, data.rows), Math.round(column.label.length * 7.4) + 26));
+    return Math.ceil(column.side && column.wide ? Math.min(300, statementWidth(column, data.rows)) : widthOf(column, widths));
+  });
   const full = sizes.reduce((sum, width) => sum + width, 0);
   // Everything up to the identifying column stays in view while scrolling sideways.
   const pinned = columns.findIndex((column) => column.pin);
@@ -66,7 +72,7 @@ export default function ReportGrid({ data, columns, view, onSort, widths, onWidt
               const sorted = view.sortKey === column.key;
               return (
                 <th key={column.key} style={place(index)} className={`${isRight(column) ? "is-right" : ""}${pinClass(index)}`} aria-sort={sorted ? (view.sortDirection > 0 ? "ascending" : "descending") : "none"}>
-                  <button type="button" title={`Sort by ${column.label}`} onClick={() => onSort(column.key)}>{column.label}{sorted && <i>{view.sortDirection > 0 ? "▲" : "▼"}</i>}</button>
+                  <button type="button" title={data.statement ? column.label : `Sort by ${column.label}`} disabled={data.statement} onClick={() => onSort(column.key)}>{column.label}{sorted && <i>{view.sortDirection > 0 ? "▲" : "▼"}</i>}</button>
                   <span className="sr-resize" onPointerDown={(event) => resize(event, column, sizes[index])} onPointerMove={move} onPointerUp={() => { drag.current = null; }} />
                 </th>
               );
@@ -86,10 +92,10 @@ export default function ReportGrid({ data, columns, view, onSort, widths, onWidt
               )}
               {group && !inline && <tr className="sr-group"><td colSpan={columns.length}>{heading(group)}</td></tr>}
               {rows.map((row) => (
-                <tr key={row.sr ?? row.SrNo} className="sr-row">
+                <tr key={row.sr ?? row.SrNo} className={`sr-row${data.statement && row.kind ? ` is-${row.kind}` : ""}`}>
                   {columns.map((column, index) => {
                     const text = showCell(column, row[column.key]);
-                    return <td key={column.key} style={place(index)} title={text} className={`${isRight(column) ? "is-right" : ""}${typeof row[column.key] === "number" && row[column.key] < 0 ? " is-negative" : ""}${pinClass(index)}`}>{text}</td>;
+                    return <td key={column.key} style={place(index)} title={text} className={`${isRight(column) ? "is-right" : ""}${typeof row[column.key] === "number" && row[column.key] < 0 ? " is-negative" : ""}${data.statement && isStrong(row, column) ? " is-strong" : ""}${pinClass(index)}`}>{text}</td>;
                   })}
                 </tr>
               ))}
@@ -97,7 +103,7 @@ export default function ReportGrid({ data, columns, view, onSort, widths, onWidt
             </tbody>
           );
         })}
-        <tfoot>{totals(data.totals, searching ? `TOTAL of ${showNumber(data.count)} found` : "TOTAL", "sr-total")}</tfoot>
+        {!data.statement && <tfoot>{totals(data.totals, searching ? `TOTAL of ${showNumber(data.count)} found` : "TOTAL", "sr-total")}</tfoot>}
       </table>
     </div>
   );

@@ -27,6 +27,21 @@ const POSTED = new Map(Object.entries({
   SUNDRY_DEBTORS: "ASSET", SUNDRY_CREDITORS: "LIABILITY", OPENING_BALANCE_EQUITY: "EQUITY", Cash: "ASSET",
 }));
 
+// The groups under which Trial Balance, Trading and Profit & Loss and Balance Sheet list the accounts,
+// in the order of the Desktop reports. The code is the Desktop group code, where one is known.
+export const GROUP_ORDER = [
+  ["CASH IN HAND", "A1A3A1"], ["BANK ACCOUNTS", "A1A3A2"], ["SUNDRY DEBTORS", "A1A3A3"], ["CURRENT ASSETS", "A1A3"], ["INPUT GST", "L1L5L2"], ["FIXED ASSETS", "A1A1"], ["ASSETS", ""],
+  ["CAPITAL ACCOUNT", "L1L1"], ["OPENING BALANCES", ""], ["SUNDRY CREDITORS", "L1L5L1"], ["TAXES & DUTIES", "L1L5L2"], ["CURRENT LIABILITIES", "L1L5"], ["LIABILITIES", ""],
+  ["SALES ACCOUNTS", "I1I1I1"], ["PURCHASE RETURN", "I1I1"], ["INCOMES DIRECT", "I1I1"], ["INCOMES INDIRECT", "I1I2"], ["INCOMES", ""],
+  ["PURCHASE ACCOUNTS", "E1E1E1E1"], ["SALES RETURN", "E1E1E1"], ["TRADING EXPENSES", "E1E1E1"], ["EXPENSES DIRECT", "E1E1"], ["EXPENSES INDIRECT", "E1E2"], ["EXPENSES", ""], ["NOT CLASSIFIED", ""],
+];
+const SAME_GROUP = { "BANK ACCOUNT": "BANK ACCOUNTS", CAPITAL: "CAPITAL ACCOUNT", "CAPITAL ACCOUNTS": "CAPITAL ACCOUNT" };
+const POSTED_GROUP = new Map(Object.entries({
+  SALES: "SALES ACCOUNTS", PURCHASE_RETURN: "PURCHASE RETURN", PURCHASE: "PURCHASE ACCOUNTS", SALES_RETURN: "SALES RETURN", CREDIT_NOTE_ALLOWED: "SALES RETURN", DISCOUNT_ALLOWED: "EXPENSES INDIRECT",
+  INPUT_GST: "INPUT GST", INPUT_GST_REVERSAL: "INPUT GST", OUTPUT_GST: "TAXES & DUTIES", OUTPUT_GST_REVERSAL: "TAXES & DUTIES", SUNDRY_DEBTORS: "SUNDRY DEBTORS", SUNDRY_CREDITORS: "SUNDRY CREDITORS", OPENING_BALANCE_EQUITY: "OPENING BALANCES", Cash: "CASH IN HAND",
+}));
+const TYPE_GROUP = { ASSET: "ASSETS", LIABILITY: "LIABILITIES", EQUITY: "CAPITAL ACCOUNT", INCOME: "INCOMES", EXPENSE: "EXPENSES" };
+
 // Round-offs are only ever posted to an Expenses Indirect account with one of these codes (or that name);
 // the code still says what it was when the account has since left Account Master.
 const ROUND_OFF = new Set(["ROUND_OFF", "ROUNDING", "ROUNDOFF"]);
@@ -35,7 +50,7 @@ export const TYPE_NAMES = { ASSET: "Assets", LIABILITY: "Liabilities", EQUITY: "
 const CUSTOMER_VOUCHERS = new Set(["SALES", "CREDIT_NOTE", "RECEIPT", "CHEQUE_BOUNCE"]);
 const SUPPLIER_VOUCHERS = new Set(["PURCHASE", "DEBIT_NOTE", "PAYMENT"]);
 
-/** codes: ledger codes as the report shows them. Returns code -> { type } or { reason }; `differs` is the type the masters give when the setup says otherwise. */
+/** codes: ledger codes as the report shows them. Returns code -> { type, group } or { reason }; `differs` is the type the masters give when the setup says otherwise. */
 export async function classifyAccounts(scope, codes, books) {
   const byCode = new Map(); const byName = new Map();
   const put = (map, value, row) => { const at = key(value); if (!at) return; if (!map.has(at)) map.set(at, []); map.get(at).push(row); };
@@ -63,6 +78,14 @@ export async function classifyAccounts(scope, codes, books) {
     }
   }
   await Promise.all([settleShared(scope, shared, books, result), findOnBills(scope, unknown, result)]);
+  // The group never decides the side of an account: one that the setup places elsewhere takes the general group of its type.
+  for (const code of codes) {
+    const entry = result.get(code); if (!entry?.type) { entry.group = "NOT CLASSIFIED"; continue; } const posted = POSTED_GROUP.get(code); const owners = byCode.get(key(code)) || byName.get(key(code)) || []; const chart = books.mapping(code);
+    if (posted && !entry.differs && POSTED.get(code) === entry.type) { entry.group = posted; continue; }
+    const owner = owners.find((row) => typeOf(row) === entry.type); const own = owner && groupKey(owner.group);
+    entry.group = owner ? SAME_GROUP[own] || own || "SUNDRY DEBTORS" : chart?.cashBankType === "CASH" ? "CASH IN HAND" : chart?.cashBankType === "BANK" ? "BANK ACCOUNTS" : chart?.taxControlType === "GST_INPUT" ? "INPUT GST" : chart?.taxControlType === "GST_OUTPUT" ? "TAXES & DUTIES"
+      : ROUND_OFF.has(code) ? "EXPENSES INDIRECT" : unknown.includes(code) ? (entry.type === "ASSET" ? "SUNDRY DEBTORS" : "SUNDRY CREDITORS") : TYPE_GROUP[entry.type];
+  }
   return result;
 }
 

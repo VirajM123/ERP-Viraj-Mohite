@@ -6902,7 +6902,9 @@ app.post(
     "add"
   ), async (req, res) => {
   try {
-    const { distributorId, firmId, firmName, code, name } = req.body;
+    const { distributorId, firmId, firmName } = req.body;
+    const code = String(req.body.code ?? "").trim();
+    const name = String(req.body.name ?? "").trim();
 
     if (!distributorId || !firmId || !code || !name) {
       return res.status(400).json({
@@ -6912,9 +6914,9 @@ app.post(
     }
 
     const product = await Product.create({
-      productCode: code.trim(),
-      productName: name.trim(),
       ...req.body,
+      productCode: code,
+      productName: name,
       distributorId,
       firmId,
       firmName: firmName || "",
@@ -6927,10 +6929,28 @@ app.post(
       data: product,
     });
   } catch (error) {
+    if (error.code === 11000 && error.keyPattern?.productCode) {
+      // A deleted product keeps its code and is not shown in Product Master, so the message has to say it.
+      const productCode = String(req.body.code ?? "").trim();
+      const existing = await Product.findOne({ distributorId: req.body.distributorId, firmId: req.body.firmId, productCode })
+        .select("productName isActive").lean().catch(() => null);
+      return res.status(409).json({
+        success: false,
+        message: existing?.isActive === false
+          ? `Product code ${productCode} belongs to a deleted product (${existing.productName || "no name"}). Use another product code.`
+          : `Product code ${productCode} already exists for this firm${existing?.productName ? ` (${existing.productName})` : ""}. Use another product code.`,
+      });
+    }
+    if (error.name === "ValidationError") {
+      return res.status(400).json({
+        success: false,
+        message: `Enter a valid value for: ${Object.keys(error.errors || {}).join(", ")}.`,
+      });
+    }
+    console.error("Product creation error:", error);
     res.status(500).json({
       success: false,
       message: "Product creation failed",
-      error: error.message,
     });
   }
 });
